@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Synthetic-mailbox tests for mail_case_manager.
+
+Run:  python -m unittest discover -s tests -v
+"""
+
+import base64
+import json
+import sys
+import tempfile
+import types
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import mail_case_manager as mcm  # noqa: E402
+
+
+def make_mail(message_id, subject, body, references=None, date="Mon, 7 Dec 2026 10:00:00 +0900"):
+    headers = [
+        "From: Sender <sender@example.jp>",
+        "To: me@example.jp",
+        f"Subject: {subject}",
+        f"Date: {date}",
+        f"Message-ID: <{message_id}>",
+    ]
+    if references:
+        headers.append("References: " + " ".join(f"<{r}>" for r in references))
+        headers.append(f"In-Reply-To: <{references[-1]}>")
+    headers += ["Content-Type: text/plain; charset=utf-8", ""]
+    return ("\r\n".join(headers) + "\r\n" + body + "\r\n").encode("utf-8")
+
+
+class MailCaseManagerTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = mcm.Store(self.root / "data")
+
+    def tearDown(self):
+        self.store.conn.close()
+        self.tmp.cleanup()
+
+    def add(self, type_, path, name=""):
+        source_id = self.store.add_source(name or type_, type_, str(path))
+        return self.store.get_source(source_id)
+
+    def test_sylpheed_move_to_subfolder_is_followed(self):
+        mailbox = self.root / "sylpheed"
+        inbox = mailbox / "inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "1").write_bytes(make_mail("a1@example.jp", "依頼A", "本文Aです"))
+        (inbox / "2").write_bytes(make_mail(
+            "a2@example.jp", "Re: 依頼A", "返信です", references=["a1@example.jp"],
+            date="Mon, 7 Dec 2026 11:00:00 +0900"))
+        source = self.add("sylpheed", mailbox)
+        result = self.store.scan_source(source)
+        self.assertEqual(result["found"], 2)
+        self.assertEqual(result["new"], 2)
+        cases = self.store.list_cases()
+        self.assertEqual(len(cases), 1)  # one thread = one case
+        case_id = int(cases[0]["id"])
+        self.store.update_case(case_id, "対応中", "高", "2026-12-20", "メモ", "仕事")
+
+        # Move the original mail to a subfolder, as in the mail client.
+        sub = inbox / "案件"
+        sub.mkdir()
+        (inbox / "1").rename(sub / "1")
+        result = self.store.scan_source(source)
+        self.assertEqual(result["new"], 0)
+        case = self.store.get_case(case_id)
+        self.assertEqual(case["status"], "対応中")  # case data preserved
+        self.assertEqual(case["memo"], "メモ")
+        messages = self.store.case_messages(case_id)
+        first = [m for m in messages if m["message_id"] == "a1@example.jp"][0]
+        locations = self.store.message_locations(int(first["id"]))
+        present = [loc for loc in locations if loc["present"]]
+        self.assertEqual(len(present), 1)
+        self.assertEqual(present[0]["folder_path"], "inbox/案件")
+        raw = mcm.read_original_raw(json.loads(present[0]["locator_json"]))
+        self.assertIn("本文Aです", mcm.parse_raw_mail(raw).body_text)
+
+    def test_thunderbird_mbox_and_dedupe_with_sylpheed(self):
+        profile = self.root / "thunderbird"
+        local = profile / "Mail" / "Local Folders"
+        local.mkdir(parents=True)
+        mail_a = make_mail("a1@example.jp", "依頼A", "本文Aです")
+        mail_b = make_mail("b1@example.jp", "依頼B", "本文Bです")
+        deleted = make_mail("c1@example.jp", "削除済み", "消えたメール")
+        deleted = deleted.replace(
+            b"Content-Type:", b"X-Mozilla-Status: 0009\r\nContent-Type:")
+        mbox = (b"From - Mon Dec  7 10:00:00 2026\n" + mail_a + b"\n"
+                b"From - Mon Dec  7 10:05:00 2026\n" + mail_b + b"\n"
+                b"From - Mon Dec  7 10:06:00 2026\n" + deleted + b"\n")
+        (local / "Inbox").write_bytes(mbox)
+        (local / "Inbox.msf").write_bytes(b"junk")
+        tb_source = self.add("thunderbird", profile)
+        result = self.store.scan_source(tb_source)
+        self.assertEqual(result["found"], 2)  # expunged message skipped
+
+        mailbox = self.root / "sylpheed"
+        (mailbox / "inbox").mkdir(parents=True)
+        (mailbox / "inbox" / "1").write_bytes(mail_a)
+        sy_source = self.add("sylpheed", mailbox)
+        result = self.store.scan_source(sy_source)
+        self.assertEqual(result["new"], 0)  # same Message-ID merged
+        stats = self.store.stats()
+        self.assertEqual(stats["messages"], 2)
+        cases = self.store.list_cases(query="依頼A")
+        self.assertEqual(len(cases), 1)
+
+    def test_becky_bmf_with_include_attachment(self):
+        data = self.root / "becky"
+        inbox = data / "work.mb" / "!!!!Inbox"
+        attach_dir = inbox / "#Attach"
+        attach_dir.mkdir(parents=True)
+        payload = base64.b64encode("添付の中身".encode("utf-8")).decode()
+        (attach_dir / "file1.txt").write_text(payload + "\r\n", encoding="ascii")
+        boundary = "BOUNDARY"
+        message = "\r\n".join([
+            "From: Sender <sender@example.jp>",
+            "To: me@example.jp",
+            "Subject: Becky依頼",
+            "Date: Mon, 7 Dec 2026 10:00:00 +0900",
+            "Message-ID: <becky1@example.jp>",
+            "X-Becky-Status: 00000001, 00000000",
+            f'Content-Type: multipart/mixed; boundary="{boundary}"',
+            "",
+            f"--{boundary}",
+            "Content-Type: text/plain; charset=utf-8",
+            "",
+            "Becky本文です",
+            "..ドットで始まる行",
+            f"--{boundary}",
+            'Content-Type: text/plain; name="file1.txt"',
+            "Content-Transfer-Encoding: base64",
+            'Content-Disposition: attachment; filename="file1.txt"',
+            "",
+            "X-Becky-Include: file1.txt",
+            f"--{boundary}--",
+            ".",
+            "From: Sender <sender@example.jp>",
+            "To: me@example.jp",
+            "Subject: Becky2通目",
+            "Date: Mon, 7 Dec 2026 12:00:00 +0900",
+            "Message-ID: <becky2@example.jp>",
+            "Content-Type: text/plain; charset=utf-8",
+            "",
+            "2通目の本文",
+            ".",
+            "",
+        ])
+        (inbox / "abc123.bmf").write_bytes(message.encode("utf-8"))
+        source = self.add("becky", data)
+        result = self.store.scan_source(source)
+        self.assertEqual(result["found"], 2)
+        cases = self.store.list_cases(query="Becky依頼")
+        self.assertEqual(len(cases), 1)
+        messages = self.store.case_messages(int(cases[0]["id"]))
+        self.assertIn(".ドットで始まる行", messages[0]["body_text"])
+        attachments = json.loads(messages[0]["attachments_json"])
+        self.assertEqual(len(attachments), 1)
+        locations = self.store.message_locations(int(messages[0]["id"]))
+        present = [loc for loc in locations if loc["present"]][0]
+        self.assertEqual(present["folder_path"], "work/Inbox")
+        got = mcm.read_original_attachment(json.loads(present["locator_json"]), 0)
+        self.assertIsNotNone(got)
+        self.assertEqual(got[2].decode("utf-8"), "添付の中身")
+
+    def test_outlook_eml_folder_and_missing_original(self):
+        folder = self.root / "outlook" / "受信トレイ"
+        folder.mkdir(parents=True)
+        (folder / "mail1.eml").write_bytes(
+            make_mail("o1@example.jp", "Outlook依頼", "Outlook本文"))
+        source = self.add("outlook", self.root / "outlook")
+        result = self.store.scan_source(source)
+        self.assertEqual(result["found"], 1)
+        (folder / "mail1.eml").unlink()
+        result = self.store.scan_source(source)
+        self.assertEqual(result["found"], 0)
+        self.assertEqual(self.store.stats()["missing_messages"], 1)
+        # Stored body text remains searchable even though the original is gone.
+        self.assertEqual(len(self.store.list_cases(query="Outlook本文")), 1)
+
+    def test_outlook_pst_via_fake_pypff(self):
+        class FakeAttachment:
+            name = "report.pdf"
+            size = 4
+
+            def seek_offset(self, _offset):
+                pass
+
+            def read_buffer(self, _size):
+                return b"PDF!"
+
+        class FakeMessage:
+            subject = "PST依頼"
+            sender_name = "Sender"
+            sender_email_address = "sender@example.jp"
+            delivery_time = datetime(2026, 12, 7, 1, 0, tzinfo=timezone.utc)
+            plain_text_body = "PST本文です"
+            html_body = None
+            transport_headers = (
+                "Message-ID: <pst1@example.jp>\r\n"
+                "Subject: PST依頼\r\n"
+                "From: Sender <sender@example.jp>\r\n")
+            identifier = 42
+            number_of_attachments = 1
+            attachments = [FakeAttachment()]
+
+        class FakeFolder:
+            def __init__(self, name, messages=(), sub_folders=()):
+                self.name = name
+                self.sub_messages = list(messages)
+                self.sub_folders = list(sub_folders)
+
+        class FakeFile:
+            def open(self, _path):
+                pass
+
+            def close(self):
+                pass
+
+            def get_root_folder(self):
+                inbox = FakeFolder("受信トレイ", [FakeMessage()])
+                return FakeFolder("", sub_folders=[inbox])
+
+        fake = types.ModuleType("pypff")
+        fake.file = FakeFile
+        sys.modules["pypff"] = fake
+        try:
+            pst_path = self.root / "mail.pst"
+            pst_path.write_bytes(b"!BDN fake")
+            source = self.add("outlook", pst_path)
+            result = self.store.scan_source(source)
+            self.assertEqual(result["found"], 1)
+            cases = self.store.list_cases(query="PST本文")
+            self.assertEqual(len(cases), 1)
+            messages = self.store.case_messages(int(cases[0]["id"]))
+            locations = self.store.message_locations(int(messages[0]["id"]))
+            present = [loc for loc in locations if loc["present"]][0]
+            self.assertEqual(present["folder_path"], "受信トレイ")
+            got = mcm.read_original_attachment(
+                json.loads(present["locator_json"]), 0)
+            self.assertEqual(got[2], b"PDF!")
+        finally:
+            del sys.modules["pypff"]
+
+    def test_modified_utf7(self):
+        # Thunderbird encodes Japanese folder names in modified UTF-7.
+        self.assertEqual(mcm.decode_modified_utf7("Inbox"), "Inbox")
+        self.assertEqual(mcm.decode_modified_utf7("&ZeVnLIqe-"), "日本語")
+
+
+if __name__ == "__main__":
+    unittest.main()
