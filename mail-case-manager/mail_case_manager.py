@@ -1,0 +1,1707 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Mail Case Manager - local-only email case management (reference format).
+
+Reads mail already stored by Sylpheed / Thunderbird / Becky! / Outlook,
+indexes metadata + body text in a local SQLite database, and manages each
+thread as a "case" (status / priority / due date / memo / tags).
+
+The original messages and attachments are NOT copied.  Only metadata, the
+extracted body text (for search) and a locator pointing at the original are
+stored.  On every scan, messages are matched by Message-ID (falling back to
+a content hash), so moving a message to a subfolder in the mail client is
+followed automatically: the stored location is updated and the case data
+(status, memo, ...) is kept.
+
+Runs entirely on the local PC: the web UI binds to 127.0.0.1 only.
+Python 3.10+ standard library only, except Outlook PST/OST reading which
+needs the optional ``pypff`` module (libpff-python / libpff-python-windows)
+and .msg reading which needs the optional ``extract-msg`` package.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import html
+import json
+import mimetypes
+import os
+import re
+import secrets
+import sqlite3
+import sys
+import threading
+import urllib.parse
+import webbrowser
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email import policy
+from email.parser import BytesParser
+from email.utils import getaddresses, parsedate_to_datetime
+from html.parser import HTMLParser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+APP_NAME = "Mail Case Manager"
+VERSION = "0.1.0"
+STATUSES = ["未対応", "対応中", "保留", "完了"]
+PRIORITIES = ["高", "中", "低"]
+SOURCE_TYPES = {
+    "sylpheed": "Sylpheed",
+    "thunderbird": "Thunderbird",
+    "becky": "Becky!",
+    "outlook": "Outlook",
+}
+
+
+# --------------------------------------------------------------------------
+# Data structures
+# --------------------------------------------------------------------------
+
+@dataclass
+class Source:
+    id: int | None
+    name: str
+    type: str
+    path: str
+    enabled: bool = True
+    last_scan_at: str | None = None
+    last_scan_result: str | None = None
+
+
+@dataclass
+class ParsedMail:
+    message_id: str = ""
+    references: list[str] = field(default_factory=list)
+    in_reply_to: str = ""
+    subject: str = ""
+    sender: str = ""
+    recipients: str = ""
+    date_iso: str = ""
+    body_text: str = ""
+    attachments: list[dict] = field(default_factory=list)  # name, content_type, size
+
+
+@dataclass
+class FoundMessage:
+    """One message found by a scanner, with a locator to the original."""
+
+    folder_path: str
+    locator: dict
+    raw: bytes | None = None          # RFC 822 bytes when available
+    parsed: ParsedMail | None = None  # pre-parsed (Outlook PST/MSG)
+
+
+class SourceError(Exception):
+    """Fatal problem with a source (missing path, missing optional library)."""
+
+
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def clean_text(value) -> str:
+    if value is None:
+        return ""
+    text = str(value)
+    # Remove surrogates produced by 8-bit headers so SQLite/HTML stay happy.
+    text = text.encode("utf-8", "replace").decode("utf-8", "replace")
+    return text.replace("\x00", "").strip()
+
+
+def decode_bytes(data: bytes, charset: str | None = None) -> str:
+    candidates = []
+    if charset:
+        candidates.append(charset)
+    candidates += ["utf-8", "iso-2022-jp", "cp932", "euc-jp"]
+    for enc in candidates:
+        try:
+            return data.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return data.decode("utf-8", "replace")
+
+
+class _HTMLToText(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self._skip += 1
+        if tag in ("br", "p", "div", "tr", "li"):
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style") and self._skip:
+            self._skip -= 1
+
+    def handle_data(self, data):
+        if not self._skip:
+            self.parts.append(data)
+
+
+def html_to_text(markup: str) -> str:
+    parser = _HTMLToText()
+    try:
+        parser.feed(markup)
+    except Exception:
+        return re.sub(r"<[^>]+>", " ", markup)
+    text = "".join(parser.parts)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def normalize_subject(subject: str) -> str:
+    text = clean_text(subject)
+    while True:
+        stripped = re.sub(r"^\s*(re|fw|fwd|返信|転送)\s*(\[\d+\])?\s*[:：]\s*",
+                          "", text, flags=re.IGNORECASE)
+        if stripped == text:
+            return text
+        text = stripped
+
+
+def extract_message_ids(value: str) -> list[str]:
+    return [m.strip() for m in re.findall(r"<([^<>]+)>", value or "") if m.strip()]
+
+
+def parse_date(value: str) -> str:
+    if not value:
+        return ""
+    try:
+        dt = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return ""
+    if dt is None:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def format_date(iso: str) -> str:
+    if not iso:
+        return ""
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        return iso
+    return dt.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+# --------------------------------------------------------------------------
+# RFC 822 parsing
+# --------------------------------------------------------------------------
+
+def _part_text(part) -> str:
+    try:
+        content = part.get_content()
+        if isinstance(content, str):
+            return content
+        if isinstance(content, bytes):
+            return decode_bytes(content, part.get_content_charset())
+    except Exception:
+        pass
+    payload = part.get_payload(decode=True)
+    if payload:
+        return decode_bytes(payload, part.get_content_charset())
+    raw_payload = part.get_payload()
+    return raw_payload if isinstance(raw_payload, str) else ""
+
+
+def parse_raw_mail(raw: bytes) -> ParsedMail:
+    msg = BytesParser(policy=policy.default).parsebytes(raw)
+    parsed = ParsedMail()
+    parsed.message_id = (extract_message_ids(clean_text(msg.get("Message-ID"))) or [""])[0]
+    parsed.references = extract_message_ids(clean_text(msg.get("References")))
+    in_reply = extract_message_ids(clean_text(msg.get("In-Reply-To")))
+    parsed.in_reply_to = in_reply[0] if in_reply else ""
+    parsed.subject = clean_text(msg.get("Subject")) or "(件名なし)"
+    parsed.sender = clean_text(msg.get("From"))
+    recipients = []
+    for header in ("To", "Cc"):
+        value = clean_text(msg.get(header))
+        if value:
+            recipients.append(value)
+    parsed.recipients = ", ".join(recipients)
+    parsed.date_iso = parse_date(clean_text(msg.get("Date")))
+
+    plain_parts: list[str] = []
+    html_parts: list[str] = []
+    if msg.is_multipart():
+        parts = list(msg.walk())
+    else:
+        parts = [msg]
+    for part in parts:
+        if part.is_multipart():
+            continue
+        content_type = part.get_content_type()
+        disposition = str(part.get("Content-Disposition") or "").lower()
+        filename = part.get_filename()
+        if filename or "attachment" in disposition:
+            payload = part.get_payload(decode=True) or b""
+            parsed.attachments.append({
+                "name": clean_text(filename) or "(名前なし)",
+                "content_type": content_type,
+                "size": len(payload),
+            })
+        elif content_type == "text/plain":
+            plain_parts.append(_part_text(part))
+        elif content_type == "text/html":
+            html_parts.append(_part_text(part))
+    if plain_parts:
+        parsed.body_text = "\n".join(p.strip() for p in plain_parts if p.strip())
+    elif html_parts:
+        parsed.body_text = html_to_text("\n".join(html_parts))
+    parsed.body_text = parsed.body_text.strip()
+    return parsed
+
+
+def attachment_bytes_from_raw(raw: bytes, index: int) -> tuple[str, str, bytes] | None:
+    msg = BytesParser(policy=policy.default).parsebytes(raw)
+    parts = list(msg.walk()) if msg.is_multipart() else [msg]
+    attachments = []
+    for part in parts:
+        if part.is_multipart():
+            continue
+        disposition = str(part.get("Content-Disposition") or "").lower()
+        if part.get_filename() or "attachment" in disposition:
+            attachments.append(part)
+    if index < 0 or index >= len(attachments):
+        return None
+    part = attachments[index]
+    data = part.get_payload(decode=True) or b""
+    name = clean_text(part.get_filename()) or f"attachment-{index + 1}"
+    return name, part.get_content_type(), data
+
+
+def identity_and_thread(parsed: ParsedMail) -> tuple[str, str, str]:
+    """Return (identity_key, thread_key, content_hash)."""
+    basis = "\n".join([
+        parsed.subject, parsed.sender, parsed.date_iso, parsed.body_text[:4000],
+    ])
+    content_hash = hashlib.sha256(basis.encode("utf-8", "replace")).hexdigest()
+    if parsed.message_id:
+        identity = f"mid:{parsed.message_id}"
+    else:
+        identity = f"hash:{content_hash}"
+    if parsed.references:
+        thread = f"mid:{parsed.references[0]}"
+    elif parsed.in_reply_to:
+        thread = f"mid:{parsed.in_reply_to}"
+    else:
+        thread = identity
+    return identity, thread, content_hash
+
+
+# --------------------------------------------------------------------------
+# Scanners: each yields FoundMessage and appends human-readable errors.
+# A locator is a JSON-able dict that read_original() can resolve later.
+# --------------------------------------------------------------------------
+
+def _rel_folder(root: Path, directory: Path) -> str:
+    try:
+        rel = directory.relative_to(root)
+    except ValueError:
+        return directory.name
+    parts = [p for p in rel.parts if p not in (".", "")]
+    return "/".join(parts) if parts else root.name
+
+
+# --- Sylpheed (MH format: one numbered file per message) -------------------
+
+def scan_sylpheed(source: Source, errors: list[str]):
+    root = Path(source.path).expanduser()
+    if not root.is_dir():
+        raise SourceError(f"Sylpheed のフォルダが見つかりません: {root}")
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".sylpheed")]
+        directory = Path(dirpath)
+        for name in sorted(filenames):
+            if re.fullmatch(r"\d+", name) or name.lower().endswith(".eml"):
+                path = directory / name
+                try:
+                    raw = path.read_bytes()
+                except OSError as exc:
+                    errors.append(f"{path}: {exc}")
+                    continue
+                if not raw.strip():
+                    continue
+                yield FoundMessage(
+                    folder_path=_rel_folder(root, directory),
+                    locator={"kind": "file", "path": str(path)},
+                    raw=raw,
+                )
+
+
+# --- Thunderbird (mbox files and Maildir) ----------------------------------
+
+_MBOX_FROM = re.compile(
+    rb"^From (?:-|\S+@\S+|\S+) (?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) ", re.MULTILINE)
+
+
+def decode_modified_utf7(name: str) -> str:
+    """Decode IMAP modified UTF-7 used in Thunderbird folder file names."""
+    def repl(match: re.Match) -> str:
+        chunk = match.group(1)
+        if chunk == "":
+            return "&"
+        b64 = chunk.replace(",", "/")
+        b64 += "=" * (-len(b64) % 4)
+        try:
+            return base64.b64decode(b64).decode("utf-16-be")
+        except Exception:
+            return match.group(0)
+    return re.sub(r"&([A-Za-z0-9+,]*)-", repl, name)
+
+
+def _thunderbird_folder(root: Path, file_path: Path) -> str:
+    try:
+        rel = file_path.relative_to(root)
+    except ValueError:
+        rel = Path(file_path.name)
+    parts = []
+    for part in rel.parts:
+        if part.endswith(".sbd"):
+            part = part[:-4]
+        parts.append(decode_modified_utf7(part))
+    return "/".join(parts)
+
+
+def _iter_mbox(path: Path, errors: list[str]):
+    """Yield (offset, raw_bytes) for each message in an mbox file."""
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        errors.append(f"{path}: {exc}")
+        return
+    starts = [m.start() for m in _MBOX_FROM.finditer(data)]
+    if not starts:
+        # A single message without a From_ separator line.
+        if b":" in data[:200]:
+            yield 0, data
+        return
+    for i, start in enumerate(starts):
+        end = starts[i + 1] if i + 1 < len(starts) else len(data)
+        chunk = data[start:end]
+        newline = chunk.find(b"\n")
+        raw = chunk[newline + 1:] if newline >= 0 else b""
+        raw = raw.rstrip(b"\r\n") + b"\n"
+        # Skip messages flagged as expunged/deleted in Thunderbird.
+        status_match = re.search(rb"(?im)^X-Mozilla-Status:\s*([0-9a-fA-F]+)", raw[:4096])
+        if status_match:
+            try:
+                if int(status_match.group(1), 16) & 0x0008:
+                    continue
+            except ValueError:
+                pass
+        yield start, raw
+
+
+def scan_thunderbird(source: Source, errors: list[str]):
+    root = Path(source.path).expanduser()
+    if root.is_file():
+        files = [root]
+        base = root.parent
+    elif root.is_dir():
+        files = []
+        base = root
+        skip_ext = {".msf", ".dat", ".json", ".sqlite", ".mab", ".html",
+                    ".css", ".js", ".ini", ".log", ".bak", ".tmp"}
+        for dirpath, dirnames, filenames in os.walk(root):
+            directory = Path(dirpath)
+            # Maildir: messages live in cur/ and new/ subfolders.
+            if directory.name in ("cur", "new"):
+                folder = _thunderbird_folder(base, directory.parent)
+                for name in sorted(filenames):
+                    path = directory / name
+                    try:
+                        raw = path.read_bytes()
+                    except OSError as exc:
+                        errors.append(f"{path}: {exc}")
+                        continue
+                    if raw.strip():
+                        yield FoundMessage(
+                            folder_path=folder,
+                            locator={"kind": "file", "path": str(path)},
+                            raw=raw,
+                        )
+                dirnames[:] = []
+                continue
+            for name in sorted(filenames):
+                path = directory / name
+                if path.suffix.lower() in skip_ext:
+                    continue
+                if path.suffix == "" or path.suffix.lower() in (".mbox", ".mbx"):
+                    files.append(path)
+    else:
+        raise SourceError(f"Thunderbird のパスが見つかりません: {root}")
+    for path in files:
+        folder = _thunderbird_folder(base, path)
+        for offset, raw in _iter_mbox(path, errors):
+            if not raw.strip():
+                continue
+            yield FoundMessage(
+                folder_path=folder,
+                locator={"kind": "range", "path": str(path),
+                         "offset": offset, "length": len(raw)},
+                raw=raw,
+            )
+
+
+# --- Becky! (.bmf files, dot-terminated messages) ---------------------------
+# Format confirmed from Mozilla's Becky! importer (nsBeckyMail.cpp):
+# messages are concatenated in .bmf files, each terminated by a line that
+# contains only ".", body lines starting with ".." are dot-stuffed, and a
+# body line "X-Becky-Include: <relative path>" references an attachment
+# file stored under the sibling "#Attach" folder.
+
+_BECKY_SKIP_DIRS = {"#attach", "#tml", "addrbook", "#reply", "#forward"}
+
+
+def _becky_folder(root: Path, directory: Path) -> str:
+    try:
+        rel = directory.relative_to(root)
+    except ValueError:
+        rel = Path(directory.name)
+    parts = []
+    for part in rel.parts:
+        if part.lower().endswith(".mb"):
+            part = part[:-3]
+        part = part.lstrip("!#") or part
+        parts.append(part)
+    return "/".join(parts) if parts else root.name
+
+
+def becky_segment_to_raw(segment: bytes, folder_dir: Path) -> bytes:
+    """Rebuild RFC 822 bytes from one .bmf message segment."""
+    lines = segment.splitlines()
+    out: list[bytes] = []
+    in_header = True
+    for line in lines:
+        if in_header:
+            out.append(line)
+            if line == b"":
+                in_header = False
+            continue
+        if line == b".":
+            break
+        if line.lower().startswith(b"x-becky-include:"):
+            rel = line.split(b":", 1)[1].strip().decode("utf-8", "replace")
+            attach = folder_dir / "#Attach" / Path(rel.replace("\\", "/"))
+            try:
+                out.append(attach.read_bytes().rstrip(b"\r\n"))
+            except OSError:
+                pass  # attachment file missing; keep the rest of the mail
+            continue
+        if line.startswith(b".."):
+            line = line[1:]
+        out.append(line)
+    return b"\r\n".join(out) + b"\r\n"
+
+
+def _iter_bmf(path: Path, errors: list[str]):
+    """Yield (offset, segment_bytes) for each message in a .bmf file."""
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        errors.append(f"{path}: {exc}")
+        return
+    pos = 0
+    length = len(data)
+    while pos < length:
+        # Skip blank lines between messages.
+        while pos < length and data[pos:pos + 1] in (b"\r", b"\n"):
+            pos += 1
+        if pos >= length:
+            break
+        start = pos
+        in_header = True
+        end = length
+        cursor = pos
+        while cursor < length:
+            newline = data.find(b"\n", cursor)
+            line_end = length if newline < 0 else newline + 1
+            line = data[cursor:line_end].rstrip(b"\r\n")
+            if in_header and line == b"":
+                in_header = False
+            elif not in_header and line == b".":
+                end = line_end
+                break
+            cursor = line_end
+        else:
+            end = length
+        segment = data[start:end]
+        if segment.strip():
+            yield start, segment
+        pos = end
+
+
+def scan_becky(source: Source, errors: list[str]):
+    root = Path(source.path).expanduser()
+    if not root.is_dir():
+        raise SourceError(f"Becky! のデータフォルダが見つかりません: {root}")
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d.lower() not in _BECKY_SKIP_DIRS]
+        directory = Path(dirpath)
+        for name in sorted(filenames):
+            if not name.lower().endswith(".bmf"):
+                continue
+            path = directory / name
+            folder = _becky_folder(root, directory)
+            for offset, segment in _iter_bmf(path, errors):
+                yield FoundMessage(
+                    folder_path=folder,
+                    locator={"kind": "becky", "path": str(path),
+                             "offset": offset, "length": len(segment),
+                             "folder_dir": str(directory)},
+                    raw=becky_segment_to_raw(segment, directory),
+                )
+
+
+# --- Outlook (PST/OST via optional pypff, or .eml/.msg folders) ------------
+
+def _pst_message_to_parsed(message) -> ParsedMail:
+    parsed = ParsedMail()
+    headers_raw = getattr(message, "transport_headers", None)
+    if headers_raw:
+        if isinstance(headers_raw, str):
+            headers_raw = headers_raw.encode("utf-8", "replace")
+        header_mail = parse_raw_mail(headers_raw + b"\r\n\r\n")
+        parsed.message_id = header_mail.message_id
+        parsed.references = header_mail.references
+        parsed.in_reply_to = header_mail.in_reply_to
+        parsed.subject = header_mail.subject
+        parsed.sender = header_mail.sender
+        parsed.recipients = header_mail.recipients
+        parsed.date_iso = header_mail.date_iso
+    if not parsed.subject or parsed.subject == "(件名なし)":
+        parsed.subject = clean_text(getattr(message, "subject", "")) or "(件名なし)"
+    if not parsed.sender:
+        name = clean_text(getattr(message, "sender_name", ""))
+        addr = clean_text(getattr(message, "sender_email_address", ""))
+        parsed.sender = f"{name} <{addr}>" if name and addr else (name or addr)
+    if not parsed.date_iso:
+        for attr in ("delivery_time", "client_submit_time", "creation_time"):
+            value = getattr(message, attr, None)
+            if isinstance(value, datetime):
+                if value.tzinfo is None:
+                    value = value.replace(tzinfo=timezone.utc)
+                parsed.date_iso = value.astimezone(timezone.utc).isoformat(timespec="seconds")
+                break
+    body = getattr(message, "plain_text_body", None)
+    if body:
+        parsed.body_text = decode_bytes(body) if isinstance(body, bytes) else clean_text(body)
+    if not parsed.body_text:
+        html_body = getattr(message, "html_body", None)
+        if html_body:
+            text = decode_bytes(html_body) if isinstance(html_body, bytes) else str(html_body)
+            parsed.body_text = html_to_text(text)
+    parsed.body_text = parsed.body_text.strip()
+    try:
+        count = int(getattr(message, "number_of_attachments", 0) or 0)
+    except (TypeError, ValueError):
+        count = 0
+    attachments = getattr(message, "attachments", None)
+    if attachments is not None:
+        try:
+            iterator = list(attachments)
+        except TypeError:
+            iterator = [attachments.get_attachment(i) for i in range(count)] \
+                if hasattr(attachments, "get_attachment") else []
+        for att in iterator:
+            name = clean_text(getattr(att, "name", "")) or "(名前なし)"
+            size = getattr(att, "size", 0) or 0
+            parsed.attachments.append({
+                "name": name,
+                "content_type": mimetypes.guess_type(name)[0] or "application/octet-stream",
+                "size": int(size),
+            })
+    return parsed
+
+
+def _walk_pst_folder(folder, folder_path: str):
+    name = clean_text(getattr(folder, "name", ""))
+    current = f"{folder_path}/{name}" if folder_path and name else (name or folder_path)
+    for message in getattr(folder, "sub_messages", []) or []:
+        yield current, message
+    for sub in getattr(folder, "sub_folders", []) or []:
+        yield from _walk_pst_folder(sub, current)
+
+
+def _open_pst(path: Path):
+    try:
+        import pypff  # type: ignore
+    except ImportError as exc:
+        raise SourceError(
+            "Outlook の PST/OST を読むには pypff が必要です。"
+            "Windows では `pip install libpff-python-windows`、"
+            "それ以外では `pip install libpff-python` を実行してください。"
+        ) from exc
+    pst = pypff.file()
+    pst.open(str(path))
+    return pst
+
+
+def scan_outlook(source: Source, errors: list[str]):
+    root = Path(source.path).expanduser()
+    if root.is_file() and root.suffix.lower() in (".pst", ".ost"):
+        pst = _open_pst(root)
+        try:
+            root_folder = pst.get_root_folder()
+            for folder_path, message in _walk_pst_folder(root_folder, ""):
+                parsed = _pst_message_to_parsed(message)
+                yield FoundMessage(
+                    folder_path=folder_path or root.name,
+                    locator={"kind": "pst", "path": str(root),
+                             "folder_path": folder_path,
+                             "identifier": getattr(message, "identifier", None),
+                             "internet_message_id": parsed.message_id},
+                    parsed=parsed,
+                )
+        finally:
+            try:
+                pst.close()
+            except Exception:
+                pass
+        return
+    if root.is_dir():
+        for dirpath, _dirnames, filenames in os.walk(root):
+            directory = Path(dirpath)
+            for name in sorted(filenames):
+                path = directory / name
+                suffix = path.suffix.lower()
+                if suffix == ".eml":
+                    try:
+                        raw = path.read_bytes()
+                    except OSError as exc:
+                        errors.append(f"{path}: {exc}")
+                        continue
+                    yield FoundMessage(
+                        folder_path=_rel_folder(root, directory),
+                        locator={"kind": "file", "path": str(path)},
+                        raw=raw,
+                    )
+                elif suffix == ".msg":
+                    yield FoundMessage(
+                        folder_path=_rel_folder(root, directory),
+                        locator={"kind": "msg", "path": str(path)},
+                        parsed=_parse_msg_file(path, errors),
+                    )
+        return
+    raise SourceError(f"Outlook のパスが見つかりません: {root}")
+
+
+def _parse_msg_file(path: Path, errors: list[str]) -> ParsedMail:
+    try:
+        import extract_msg  # type: ignore
+    except ImportError:
+        errors.append(
+            f"{path}: .msg を読むには extract-msg が必要です "
+            "(`pip install extract-msg`)")
+        return ParsedMail(subject=f"(未解析: {path.name})")
+    parsed = ParsedMail()
+    try:
+        with extract_msg.Message(str(path)) as msg:
+            parsed.subject = clean_text(getattr(msg, "subject", "")) or "(件名なし)"
+            parsed.sender = clean_text(getattr(msg, "sender", ""))
+            parsed.recipients = clean_text(getattr(msg, "to", ""))
+            date_value = getattr(msg, "date", None)
+            if isinstance(date_value, datetime):
+                if date_value.tzinfo is None:
+                    date_value = date_value.replace(tzinfo=timezone.utc)
+                parsed.date_iso = date_value.astimezone(timezone.utc).isoformat(timespec="seconds")
+            message_id = clean_text(getattr(msg, "messageId", "") or
+                                    getattr(msg, "message_id", ""))
+            parsed.message_id = (extract_message_ids(message_id) or [message_id])[0]
+            parsed.body_text = clean_text(getattr(msg, "body", ""))
+            for att in getattr(msg, "attachments", []) or []:
+                name = clean_text(getattr(att, "longFilename", "") or
+                                  getattr(att, "shortFilename", "")) or "(名前なし)"
+                data = getattr(att, "data", b"") or b""
+                parsed.attachments.append({
+                    "name": name,
+                    "content_type": mimetypes.guess_type(name)[0] or "application/octet-stream",
+                    "size": len(data) if isinstance(data, (bytes, bytearray)) else 0,
+                })
+    except Exception as exc:  # extract-msg raises various errors
+        errors.append(f"{path}: {exc}")
+        parsed.subject = f"(未解析: {path.name})"
+    return parsed
+
+
+SCANNERS = {
+    "sylpheed": scan_sylpheed,
+    "thunderbird": scan_thunderbird,
+    "becky": scan_becky,
+    "outlook": scan_outlook,
+}
+
+
+def read_original_raw(locator: dict) -> bytes | None:
+    """Return RFC 822 bytes for file/range/becky locators, else None."""
+    kind = locator.get("kind")
+    try:
+        if kind == "file":
+            return Path(locator["path"]).read_bytes()
+        if kind == "range":
+            with open(locator["path"], "rb") as fh:
+                fh.seek(int(locator["offset"]))
+                data = fh.read(int(locator["length"]) + 4096)
+            # The stored length covers the message body; re-split to be safe
+            # when the mbox changed since the scan.
+            newline = data.find(b"\n")
+            if data.startswith(b"From ") and newline >= 0:
+                data = data[newline + 1:]
+            return data[: int(locator["length"])] if len(data) > int(locator["length"]) else data
+        if kind == "becky":
+            with open(locator["path"], "rb") as fh:
+                fh.seek(int(locator["offset"]))
+                segment = fh.read(int(locator["length"]))
+            return becky_segment_to_raw(segment, Path(locator["folder_dir"]))
+    except OSError:
+        return None
+    return None
+
+
+def read_original_attachment(locator: dict, index: int) -> tuple[str, str, bytes] | None:
+    kind = locator.get("kind")
+    if kind in ("file", "range", "becky"):
+        raw = read_original_raw(locator)
+        return attachment_bytes_from_raw(raw, index) if raw else None
+    if kind == "pst":
+        pst = _open_pst(Path(locator["path"]))
+        try:
+            target_id = locator.get("internet_message_id") or ""
+            target_identifier = locator.get("identifier")
+            for _folder, message in _walk_pst_folder(pst.get_root_folder(), ""):
+                parsed = _pst_message_to_parsed(message)
+                if (target_id and parsed.message_id == target_id) or \
+                        (target_identifier is not None and
+                         getattr(message, "identifier", None) == target_identifier):
+                    attachments = getattr(message, "attachments", None)
+                    items = list(attachments) if attachments is not None else []
+                    if index < 0 or index >= len(items):
+                        return None
+                    att = items[index]
+                    name = clean_text(getattr(att, "name", "")) or f"attachment-{index + 1}"
+                    size = int(getattr(att, "size", 0) or 0)
+                    data = b""
+                    if hasattr(att, "read_buffer"):
+                        try:
+                            att.seek_offset(0)
+                        except Exception:
+                            pass
+                        data = att.read_buffer(size) or b""
+                    elif hasattr(att, "get_data"):
+                        data = att.get_data() or b""
+                    elif hasattr(att, "data"):
+                        data = att.data or b""
+                    if isinstance(data, str):
+                        data = data.encode("utf-8", "replace")
+                    return (name,
+                            mimetypes.guess_type(name)[0] or "application/octet-stream",
+                            data)
+            return None
+        finally:
+            try:
+                pst.close()
+            except Exception:
+                pass
+    if kind == "msg":
+        try:
+            import extract_msg  # type: ignore
+        except ImportError:
+            return None
+        try:
+            with extract_msg.Message(locator["path"]) as msg:
+                attachments = list(getattr(msg, "attachments", []) or [])
+                if index < 0 or index >= len(attachments):
+                    return None
+                att = attachments[index]
+                name = clean_text(getattr(att, "longFilename", "") or
+                                  getattr(att, "shortFilename", "")) or f"attachment-{index + 1}"
+                data = getattr(att, "data", b"") or b""
+                return (name,
+                        mimetypes.guess_type(name)[0] or "application/octet-stream",
+                        bytes(data))
+        except Exception:
+            return None
+    return None
+
+
+# --------------------------------------------------------------------------
+# Database
+# --------------------------------------------------------------------------
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS sources (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL,
+    path TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_scan_at TEXT,
+    last_scan_result TEXT
+);
+CREATE TABLE IF NOT EXISTS cases (
+    id INTEGER PRIMARY KEY,
+    thread_key TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT '未対応',
+    priority TEXT NOT NULL DEFAULT '中',
+    due_date TEXT,
+    memo TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '',
+    new_flag INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_message_at TEXT
+);
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY,
+    identity_key TEXT NOT NULL UNIQUE,
+    message_id TEXT NOT NULL DEFAULT '',
+    content_hash TEXT NOT NULL DEFAULT '',
+    case_id INTEGER NOT NULL REFERENCES cases(id),
+    subject TEXT NOT NULL DEFAULT '',
+    sender TEXT NOT NULL DEFAULT '',
+    recipients TEXT NOT NULL DEFAULT '',
+    date_iso TEXT NOT NULL DEFAULT '',
+    body_text TEXT NOT NULL DEFAULT '',
+    snippet TEXT NOT NULL DEFAULT '',
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS locations (
+    id INTEGER PRIMARY KEY,
+    message_id INTEGER NOT NULL REFERENCES messages(id),
+    source_id INTEGER NOT NULL REFERENCES sources(id),
+    folder_path TEXT NOT NULL DEFAULT '',
+    container TEXT NOT NULL DEFAULT '',
+    locator_json TEXT NOT NULL DEFAULT '{}',
+    present INTEGER NOT NULL DEFAULT 1,
+    last_seen_at TEXT NOT NULL,
+    UNIQUE(message_id, source_id, folder_path, container)
+);
+CREATE INDEX IF NOT EXISTS idx_messages_case ON messages(case_id);
+CREATE INDEX IF NOT EXISTS idx_locations_source ON locations(source_id, present);
+"""
+
+
+def default_data_dir() -> Path:
+    script_dir = Path(__file__).resolve().parent
+    candidate = script_dir / "data"
+    try:
+        candidate.mkdir(parents=True, exist_ok=True)
+        probe = candidate / ".write-test"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        return candidate
+    except OSError:
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+        fallback = Path(base) / "MailCaseManager"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+
+class Store:
+    def __init__(self, data_dir: Path):
+        self.data_dir = data_dir
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.data_dir / "mail_cases.sqlite3"
+        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self.lock = threading.RLock()
+        with self.lock:
+            self.conn.executescript(SCHEMA)
+            self.fts = self._init_fts()
+            self.conn.commit()
+
+    def _init_fts(self) -> bool:
+        try:
+            self.conn.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts "
+                "USING fts5(subject, sender, body_text, tokenize='trigram')")
+            return True
+        except sqlite3.Error:
+            try:
+                self.conn.execute(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts "
+                    "USING fts5(subject, sender, body_text)")
+                return True
+            except sqlite3.Error:
+                return False
+
+    # -- sources ---------------------------------------------------------
+    def add_source(self, name: str, type_: str, path: str) -> int:
+        if type_ not in SOURCE_TYPES:
+            raise ValueError(f"不明な種別です: {type_}")
+        with self.lock:
+            cur = self.conn.execute(
+                "INSERT INTO sources(name, type, path) VALUES (?, ?, ?)",
+                (name or SOURCE_TYPES[type_], type_, path))
+            self.conn.commit()
+            return int(cur.lastrowid)
+
+    def delete_source(self, source_id: int) -> None:
+        with self.lock:
+            self.conn.execute("DELETE FROM locations WHERE source_id = ?", (source_id,))
+            self.conn.execute("DELETE FROM sources WHERE id = ?", (source_id,))
+            self.conn.commit()
+
+    def list_sources(self) -> list[Source]:
+        with self.lock:
+            rows = self.conn.execute("SELECT * FROM sources ORDER BY id").fetchall()
+        return [Source(id=r["id"], name=r["name"], type=r["type"], path=r["path"],
+                       enabled=bool(r["enabled"]), last_scan_at=r["last_scan_at"],
+                       last_scan_result=r["last_scan_result"]) for r in rows]
+
+    def get_source(self, source_id: int) -> Source | None:
+        for source in self.list_sources():
+            if source.id == source_id:
+                return source
+        return None
+
+    # -- scanning ---------------------------------------------------------
+    def scan_source(self, source: Source) -> dict:
+        scanner = SCANNERS[source.type]
+        errors: list[str] = []
+        found = new_messages = updated = 0
+        seen_locations: set[tuple[int, str, str]] = set()
+        started = now_iso()
+        try:
+            iterator = scanner(source, errors)
+            for item in iterator:
+                parsed = item.parsed if item.parsed is not None else parse_raw_mail(item.raw or b"")
+                identity, thread, content_hash = identity_and_thread(parsed)
+                with self.lock:
+                    message_id, is_new = self._upsert_message(
+                        identity, thread, content_hash, parsed)
+                    container = str(item.locator.get("path", ""))
+                    self.conn.execute(
+                        """
+                        INSERT INTO locations(message_id, source_id, folder_path,
+                                              container, locator_json, present, last_seen_at)
+                        VALUES (?, ?, ?, ?, ?, 1, ?)
+                        ON CONFLICT(message_id, source_id, folder_path, container)
+                        DO UPDATE SET locator_json = excluded.locator_json,
+                                      present = 1,
+                                      last_seen_at = excluded.last_seen_at
+                        """,
+                        (message_id, source.id, item.folder_path, container,
+                         json.dumps(item.locator, ensure_ascii=False), started))
+                    self.conn.commit()
+                seen_locations.add((message_id, item.folder_path, container))
+                found += 1
+                if is_new:
+                    new_messages += 1
+                else:
+                    updated += 1
+        except SourceError as exc:
+            errors.append(str(exc))
+        missing = 0
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT id, message_id, folder_path, container FROM locations "
+                "WHERE source_id = ? AND present = 1", (source.id,)).fetchall()
+            for row in rows:
+                key = (row["message_id"], row["folder_path"], row["container"])
+                if key not in seen_locations:
+                    self.conn.execute(
+                        "UPDATE locations SET present = 0 WHERE id = ?", (row["id"],))
+                    missing += 1
+            result = (f"検出 {found} 通 / 新規 {new_messages} 通 / "
+                      f"既存 {updated} 通 / 見つからなくなった場所 {missing} 件")
+            if errors:
+                result += f" / エラー {len(errors)} 件: " + "; ".join(errors[:5])
+            self.conn.execute(
+                "UPDATE sources SET last_scan_at = ?, last_scan_result = ? WHERE id = ?",
+                (now_iso(), result, source.id))
+            self.conn.commit()
+        return {"source": source.name, "found": found, "new": new_messages,
+                "updated": updated, "missing_locations": missing, "errors": errors}
+
+    def scan_all(self) -> list[dict]:
+        return [self.scan_source(s) for s in self.list_sources() if s.enabled]
+
+    def _upsert_message(self, identity: str, thread: str, content_hash: str,
+                        parsed: ParsedMail) -> tuple[int, bool]:
+        row = self.conn.execute(
+            "SELECT * FROM messages WHERE identity_key = ?", (identity,)).fetchone()
+        if row is not None and parsed.message_id and \
+                row["content_hash"] != content_hash and \
+                row["subject"] != parsed.subject and row["date_iso"] != parsed.date_iso:
+            # Same Message-ID but clearly different mail: keep both.
+            identity = f"{identity}#{content_hash[:8]}"
+            row = self.conn.execute(
+                "SELECT * FROM messages WHERE identity_key = ?", (identity,)).fetchone()
+        snippet = re.sub(r"\s+", " ", parsed.body_text)[:200]
+        attachments_json = json.dumps(parsed.attachments, ensure_ascii=False)
+        if row is None:
+            case_row = self.conn.execute(
+                "SELECT * FROM cases WHERE thread_key = ?", (thread,)).fetchone()
+            if case_row is None:
+                cur = self.conn.execute(
+                    "INSERT INTO cases(thread_key, title, created_at, updated_at, "
+                    "last_message_at) VALUES (?, ?, ?, ?, ?)",
+                    (thread, normalize_subject(parsed.subject) or parsed.subject,
+                     now_iso(), now_iso(), parsed.date_iso or None))
+                case_id = int(cur.lastrowid)
+                case_had_messages = False
+            else:
+                case_id = int(case_row["id"])
+                case_had_messages = self.conn.execute(
+                    "SELECT COUNT(*) AS c FROM messages WHERE case_id = ?",
+                    (case_id,)).fetchone()["c"] > 0
+            cur = self.conn.execute(
+                """
+                INSERT INTO messages(identity_key, message_id, content_hash, case_id,
+                                     subject, sender, recipients, date_iso, body_text,
+                                     snippet, attachments_json, first_seen_at, last_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (identity, parsed.message_id, content_hash, case_id, parsed.subject,
+                 parsed.sender, parsed.recipients, parsed.date_iso, parsed.body_text,
+                 snippet, attachments_json, now_iso(), now_iso()))
+            message_id = int(cur.lastrowid)
+            self._fts_upsert(message_id, parsed)
+            self.conn.execute(
+                "UPDATE cases SET updated_at = ?, "
+                "last_message_at = MAX(COALESCE(last_message_at, ''), ?), "
+                "new_flag = CASE WHEN ? THEN 1 ELSE new_flag END WHERE id = ?",
+                (now_iso(), parsed.date_iso or "", 1 if case_had_messages else 0, case_id))
+            return message_id, True
+        message_id = int(row["id"])
+        changed = (row["content_hash"] != content_hash or
+                   row["subject"] != parsed.subject or
+                   row["body_text"] != parsed.body_text)
+        self.conn.execute(
+            """
+            UPDATE messages SET content_hash = ?, subject = ?, sender = ?,
+                   recipients = ?, date_iso = ?, body_text = ?, snippet = ?,
+                   attachments_json = ?, last_seen_at = ?
+            WHERE id = ?
+            """,
+            (content_hash, parsed.subject, parsed.sender, parsed.recipients,
+             parsed.date_iso, parsed.body_text, snippet, attachments_json,
+             now_iso(), message_id))
+        if changed:
+            self._fts_upsert(message_id, parsed)
+        return message_id, False
+
+    def _fts_upsert(self, message_id: int, parsed: ParsedMail) -> None:
+        if not self.fts:
+            return
+        self.conn.execute("DELETE FROM messages_fts WHERE rowid = ?", (message_id,))
+        self.conn.execute(
+            "INSERT INTO messages_fts(rowid, subject, sender, body_text) VALUES (?, ?, ?, ?)",
+            (message_id, parsed.subject, parsed.sender, parsed.body_text))
+
+    # -- queries ------------------------------------------------------------
+    def stats(self) -> dict:
+        with self.lock:
+            def one(sql, params=()):
+                return self.conn.execute(sql, params).fetchone()[0]
+            return {
+                "cases": one("SELECT COUNT(*) FROM cases"),
+                "open_cases": one("SELECT COUNT(*) FROM cases WHERE status != '完了'"),
+                "new_cases": one("SELECT COUNT(*) FROM cases WHERE new_flag = 1"),
+                "overdue": one(
+                    "SELECT COUNT(*) FROM cases WHERE status != '完了' "
+                    "AND due_date IS NOT NULL AND due_date < date('now', 'localtime')"),
+                "messages": one("SELECT COUNT(*) FROM messages"),
+                "missing_messages": one(
+                    "SELECT COUNT(*) FROM messages m WHERE NOT EXISTS "
+                    "(SELECT 1 FROM locations l WHERE l.message_id = m.id AND l.present = 1)"),
+                "sources": one("SELECT COUNT(*) FROM sources"),
+            }
+
+    def list_cases(self, query: str = "", status: str = "", source_id: int = 0,
+                   folder: str = "", only_new: bool = False,
+                   only_missing: bool = False, limit: int = 200) -> list[sqlite3.Row]:
+        clauses: list[str] = []
+        params: list = []
+        if status:
+            clauses.append("c.status = ?")
+            params.append(status)
+        if only_new:
+            clauses.append("c.new_flag = 1")
+        if source_id:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM messages m JOIN locations l ON l.message_id = m.id "
+                "WHERE m.case_id = c.id AND l.source_id = ? AND l.present = 1)")
+            params.append(source_id)
+        if folder:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM messages m JOIN locations l ON l.message_id = m.id "
+                "WHERE m.case_id = c.id AND l.folder_path LIKE ? AND l.present = 1)")
+            params.append(f"%{folder}%")
+        if only_missing:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM messages m WHERE m.case_id = c.id AND NOT EXISTS "
+                "(SELECT 1 FROM locations l WHERE l.message_id = m.id AND l.present = 1))")
+        if query:
+            message_ids = self._search_message_ids(query)
+            if not message_ids:
+                return []
+            placeholders = ",".join("?" * len(message_ids))
+            clauses.append(
+                f"c.id IN (SELECT case_id FROM messages WHERE id IN ({placeholders}))")
+            params.extend(message_ids)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = f"""
+            SELECT c.*,
+                   (SELECT COUNT(*) FROM messages m WHERE m.case_id = c.id) AS message_count,
+                   (SELECT m.sender FROM messages m WHERE m.case_id = c.id
+                    ORDER BY m.date_iso DESC LIMIT 1) AS last_sender,
+                   (SELECT m.snippet FROM messages m WHERE m.case_id = c.id
+                    ORDER BY m.date_iso DESC LIMIT 1) AS last_snippet
+            FROM cases c {where}
+            ORDER BY c.new_flag DESC,
+                     CASE c.status WHEN '未対応' THEN 0 WHEN '対応中' THEN 1
+                                   WHEN '保留' THEN 2 ELSE 3 END,
+                     COALESCE(c.due_date, '9999-12-31'),
+                     c.last_message_at DESC
+            LIMIT ?
+        """
+        params.append(limit)
+        with self.lock:
+            return self.conn.execute(sql, params).fetchall()
+
+    def _search_message_ids(self, query: str) -> list[int]:
+        terms = [t for t in re.split(r"\s+", query.strip()) if t]
+        if not terms:
+            return []
+        with self.lock:
+            if self.fts and all(len(t) >= 3 for t in terms):
+                match = " AND ".join('"' + t.replace('"', '""') + '"' for t in terms)
+                try:
+                    rows = self.conn.execute(
+                        "SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? LIMIT 1000",
+                        (match,)).fetchall()
+                    return [int(r[0]) for r in rows]
+                except sqlite3.Error:
+                    pass
+            clauses = []
+            params: list = []
+            for term in terms:
+                clauses.append("(subject LIKE ? OR sender LIKE ? OR body_text LIKE ?)")
+                params.extend([f"%{term}%"] * 3)
+            rows = self.conn.execute(
+                f"SELECT id FROM messages WHERE {' AND '.join(clauses)} LIMIT 1000",
+                params).fetchall()
+            return [int(r[0]) for r in rows]
+
+    def get_case(self, case_id: int) -> sqlite3.Row | None:
+        with self.lock:
+            return self.conn.execute(
+                "SELECT * FROM cases WHERE id = ?", (case_id,)).fetchone()
+
+    def case_messages(self, case_id: int) -> list[sqlite3.Row]:
+        with self.lock:
+            return self.conn.execute(
+                "SELECT * FROM messages WHERE case_id = ? ORDER BY date_iso, id",
+                (case_id,)).fetchall()
+
+    def message_locations(self, message_id: int) -> list[sqlite3.Row]:
+        with self.lock:
+            return self.conn.execute(
+                """
+                SELECT l.*, s.name AS source_name, s.type AS source_type
+                FROM locations l JOIN sources s ON s.id = l.source_id
+                WHERE l.message_id = ? ORDER BY l.present DESC, s.id
+                """, (message_id,)).fetchall()
+
+    def get_message(self, message_id: int) -> sqlite3.Row | None:
+        with self.lock:
+            return self.conn.execute(
+                "SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
+
+    def update_case(self, case_id: int, status: str, priority: str,
+                    due_date: str, memo: str, tags: str) -> None:
+        if status not in STATUSES:
+            status = "未対応"
+        if priority not in PRIORITIES:
+            priority = "中"
+        with self.lock:
+            self.conn.execute(
+                "UPDATE cases SET status = ?, priority = ?, due_date = ?, memo = ?, "
+                "tags = ?, new_flag = 0, updated_at = ? WHERE id = ?",
+                (status, priority, due_date or None, memo, tags, now_iso(), case_id))
+            self.conn.commit()
+
+
+# --------------------------------------------------------------------------
+# Web UI (127.0.0.1 only)
+# --------------------------------------------------------------------------
+
+CSS = """
+body{font-family:"Segoe UI","Hiragino Sans","Noto Sans JP",sans-serif;margin:0;
+ background:#f6f7f9;color:#1c2430}
+header{background:#23406b;color:#fff;padding:10px 18px;display:flex;gap:18px;align-items:center}
+header a{color:#fff;text-decoration:none;font-weight:600}
+header nav a{font-weight:400;opacity:.9}
+main{max-width:1100px;margin:18px auto;padding:0 14px 40px}
+.card{background:#fff;border:1px solid #dde2ea;border-radius:8px;padding:14px 16px;margin-bottom:14px}
+table{width:100%;border-collapse:collapse;background:#fff}
+th,td{border-bottom:1px solid #e5e9f0;padding:8px;text-align:left;vertical-align:top;font-size:14px}
+th{background:#eef2f8}
+.badge{display:inline-block;padding:1px 8px;border-radius:10px;background:#e8edf5;font-size:12px}
+.new{background:#ffe1a8}.overdue{background:#ffc9c9}.missing{background:#e0e0e0;color:#666}
+input,select,textarea{padding:6px 8px;border:1px solid #c4ccd8;border-radius:6px;font-size:14px}
+button{padding:6px 14px;border:0;border-radius:6px;background:#23406b;color:#fff;cursor:pointer}
+button.sub{background:#e8edf5;color:#23406b}
+pre.body{white-space:pre-wrap;word-break:break-word;background:#fbfcfe;border:1px solid #e5e9f0;
+ border-radius:6px;padding:12px;font-size:14px;line-height:1.6}
+.small{font-size:12px;color:#5a6577}.snippet{color:#5a6577;font-size:13px}
+form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+label{font-size:13px;color:#3c4657}
+"""
+
+
+def esc(value) -> str:
+    return html.escape(clean_text(value), quote=True)
+
+
+class App:
+    def __init__(self, store: Store):
+        self.store = store
+        self.csrf = secrets.token_hex(16)
+        self.scan_state = {"running": False, "message": ""}
+        self.scan_lock = threading.Lock()
+
+    def start_scan(self, source_id: int = 0) -> bool:
+        with self.scan_lock:
+            if self.scan_state["running"]:
+                return False
+            self.scan_state = {"running": True, "message": "スキャン中..."}
+
+        def run():
+            try:
+                if source_id:
+                    source = self.store.get_source(source_id)
+                    results = [self.store.scan_source(source)] if source else []
+                else:
+                    results = self.store.scan_all()
+                summary = " / ".join(
+                    f"{r['source']}: 検出{r['found']} 新規{r['new']}" for r in results)
+                message = summary or "スキャン対象がありません"
+            except Exception as exc:  # surfaced in the UI, not swallowed
+                message = f"スキャン失敗: {exc}"
+            with self.scan_lock:
+                self.scan_state = {"running": False, "message": message}
+
+        threading.Thread(target=run, daemon=True).start()
+        return True
+
+
+def make_handler(app: App):
+    store = app.store
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args):  # keep the console quiet
+            pass
+
+        # -- helpers ------------------------------------------------------
+        def send_html(self, body: str, status: int = 200):
+            data = body.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def redirect(self, location: str):
+            self.send_response(303)
+            self.send_header("Location", location)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def page(self, title: str, content: str) -> str:
+            stats = store.stats()
+            return f"""<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
+<title>{esc(title)} - {APP_NAME}</title><style>{CSS}</style></head><body>
+<header><a href="/">{APP_NAME}</a><nav>
+<a href="/">案件一覧</a> &nbsp; <a href="/sources">メールソース</a></nav>
+<span class="small" style="color:#cdd8ea">未完了 {stats['open_cases']} 件 /
+新着あり {stats['new_cases']} 件 / 期限超過 {stats['overdue']} 件 /
+メール {stats['messages']} 通</span></header>
+<main>{content}</main></body></html>"""
+
+        def read_form(self) -> dict[str, str]:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length).decode("utf-8", "replace")
+            parsed = urllib.parse.parse_qs(raw)
+            return {k: v[0] for k, v in parsed.items()}
+
+        def check_csrf(self, form: dict) -> bool:
+            return secrets.compare_digest(form.get("csrf", ""), app.csrf)
+
+        # -- GET ------------------------------------------------------------
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            params = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+            if path == "/":
+                self.view_cases(params)
+            elif path == "/sources":
+                self.view_sources(params)
+            elif path == "/api/scan-status":
+                data = json.dumps(app.scan_state, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            elif re.fullmatch(r"/case/\d+", path):
+                self.view_case(int(path.split("/")[2]))
+            elif re.fullmatch(r"/message/\d+/attachment/\d+", path):
+                _, _, mid, _, index = path.split("/")
+                self.download_attachment(int(mid), int(index))
+            elif re.fullmatch(r"/message/\d+/raw", path):
+                self.download_raw(int(path.split("/")[2]))
+            else:
+                self.send_html(self.page("404", "<div class='card'>見つかりません。</div>"), 404)
+
+        def view_cases(self, params: dict):
+            query = params.get("q", "")
+            status = params.get("status", "")
+            source_id = int(params.get("source") or 0)
+            folder = params.get("folder", "")
+            only_new = params.get("new") == "1"
+            only_missing = params.get("missing") == "1"
+            cases = store.list_cases(query, status, source_id, folder,
+                                     only_new, only_missing)
+            sources = store.list_sources()
+            today = datetime.now().strftime("%Y-%m-%d")
+            rows = []
+            for case in cases:
+                badges = [f"<span class='badge'>{esc(case['status'])}</span>",
+                          f"<span class='badge'>優先度:{esc(case['priority'])}</span>"]
+                if case["new_flag"]:
+                    badges.append("<span class='badge new'>新着</span>")
+                due = case["due_date"] or ""
+                if due and due < today and case["status"] != "完了":
+                    badges.append(f"<span class='badge overdue'>期限 {esc(due)}</span>")
+                elif due:
+                    badges.append(f"<span class='badge'>期限 {esc(due)}</span>")
+                rows.append(
+                    f"<tr><td>{' '.join(badges)}<br>"
+                    f"<a href='/case/{case['id']}'><strong>{esc(case['title'])}</strong></a>"
+                    f"<div class='snippet'>{esc(case['last_snippet'] or '')}</div></td>"
+                    f"<td>{esc(case['last_sender'] or '')}</td>"
+                    f"<td>{case['message_count']} 通</td>"
+                    f"<td>{esc(format_date(case['last_message_at'] or ''))}</td></tr>")
+            status_options = "".join(
+                f"<option value='{s}'{' selected' if s == status else ''}>{s}</option>"
+                for s in [""] + STATUSES)
+            source_options = "<option value='0'>全ソース</option>" + "".join(
+                f"<option value='{s.id}'{' selected' if s.id == source_id else ''}>"
+                f"{esc(s.name)}</option>" for s in sources)
+            scan_note = ""
+            if app.scan_state["message"]:
+                scan_note = f"<div class='card'>{esc(app.scan_state['message'])}</div>"
+            content = f"""
+{scan_note}
+<form class="filters" method="get" action="/">
+ <input name="q" value="{esc(query)}" placeholder="件名・差出人・本文を検索" size="32">
+ <select name="status">{status_options}</select>
+ <select name="source">{source_options}</select>
+ <input name="folder" value="{esc(folder)}" placeholder="フォルダ名" size="16">
+ <label><input type="checkbox" name="new" value="1"{' checked' if only_new else ''}> 新着あり</label>
+ <label><input type="checkbox" name="missing" value="1"{' checked' if only_missing else ''}> 原本なし</label>
+ <button type="submit">絞り込み</button>
+</form>
+<form method="post" action="/scan" class="inline">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ <button type="submit" class="sub">全ソースを再スキャン</button>
+</form>
+<span class="small">メールソフト側でサブフォルダへ移動したメールは、再スキャンで自動追従します。</span>
+<p></p>
+<table><tr><th>案件</th><th>最新差出人</th><th>通数</th><th>最新日時</th></tr>
+{''.join(rows) if rows else '<tr><td colspan="4">案件がありません。メールソースを追加してスキャンしてください。</td></tr>'}
+</table>"""
+            self.send_html(self.page("案件一覧", content))
+
+        def view_case(self, case_id: int):
+            case = store.get_case(case_id)
+            if case is None:
+                self.send_html(self.page("404", "<div class='card'>案件が見つかりません。</div>"), 404)
+                return
+            messages = store.case_messages(case_id)
+            blocks = []
+            for message in messages:
+                locations = store.message_locations(int(message["id"]))
+                present = [loc for loc in locations if loc["present"]]
+                location_text = "<br>".join(
+                    f"{esc(loc['source_name'])} / {esc(loc['folder_path'])}"
+                    + ("" if loc["present"] else " <span class='badge missing'>原本なし</span>")
+                    for loc in locations) or "場所不明"
+                body = message["body_text"]
+                body_note = ""
+                if present:
+                    locator = json.loads(present[0]["locator_json"])
+                    raw = read_original_raw(locator)
+                    if raw:
+                        body = parse_raw_mail(raw).body_text or body
+                    else:
+                        body_note = "（原本を開けなかったため、保存済み本文を表示しています）"
+                else:
+                    body_note = "（原本が見つからないため、保存済み本文を表示しています。添付は開けません）"
+                attachments = json.loads(message["attachments_json"] or "[]")
+                attachment_links = ""
+                if attachments:
+                    items = []
+                    for i, att in enumerate(attachments):
+                        label = f"{esc(att.get('name', ''))} ({int(att.get('size', 0))} bytes)"
+                        if present:
+                            items.append(
+                                f"<a href='/message/{message['id']}/attachment/{i}'>{label}</a>")
+                        else:
+                            items.append(label)
+                    attachment_links = "<div>添付: " + " / ".join(items) + "</div>"
+                raw_link = (f" <a href='/message/{message['id']}/raw'>.emlで保存</a>"
+                            if present and json.loads(present[0]["locator_json"]).get("kind")
+                            in ("file", "range", "becky") else "")
+                blocks.append(f"""
+<div class="card">
+ <strong>{esc(message['subject'])}</strong>{raw_link}<br>
+ <span class="small">差出人: {esc(message['sender'])}<br>
+ 宛先: {esc(message['recipients'])}<br>
+ 日時: {esc(format_date(message['date_iso']))}<br>
+ 保存場所: {location_text}</span>
+ {attachment_links}
+ <pre class="body">{esc(body)}</pre>
+ <span class="small">{esc(body_note)}</span>
+</div>""")
+            status_options = "".join(
+                f"<option{' selected' if s == case['status'] else ''}>{s}</option>"
+                for s in STATUSES)
+            priority_options = "".join(
+                f"<option{' selected' if p == case['priority'] else ''}>{p}</option>"
+                for p in PRIORITIES)
+            content = f"""
+<div class="card">
+ <h2 style="margin-top:0">{esc(case['title'])}</h2>
+ <form method="post" action="/case/{case_id}/update">
+  <input type="hidden" name="csrf" value="{app.csrf}">
+  <label>ステータス <select name="status">{status_options}</select></label>
+  <label>優先度 <select name="priority">{priority_options}</select></label>
+  <label>期限 <input type="date" name="due_date" value="{esc(case['due_date'] or '')}"></label>
+  <label>タグ <input name="tags" value="{esc(case['tags'])}" size="24"></label>
+  <p><label>メモ<br><textarea name="memo" rows="4" cols="80">{esc(case['memo'])}</textarea></label></p>
+  <button type="submit">保存</button>
+ </form>
+</div>
+{''.join(blocks)}"""
+            self.send_html(self.page(case["title"], content))
+
+        def view_sources(self, params: dict):
+            sources = store.list_sources()
+            rows = []
+            for source in sources:
+                rows.append(f"""
+<tr><td>{esc(source.name)}</td><td>{esc(SOURCE_TYPES.get(source.type, source.type))}</td>
+<td>{esc(source.path)}</td>
+<td>{esc(format_date(source.last_scan_at or ''))}<br>
+<span class="small">{esc(source.last_scan_result or '未スキャン')}</span></td>
+<td><form method="post" action="/scan" class="inline">
+<input type="hidden" name="csrf" value="{app.csrf}">
+<input type="hidden" name="source_id" value="{source.id}">
+<button type="submit" class="sub">スキャン</button></form>
+<form method="post" action="/sources/{source.id}/delete" class="inline"
+ onsubmit="return confirm('このソースを削除しますか? 案件データは残ります。')">
+<input type="hidden" name="csrf" value="{app.csrf}">
+<button type="submit" class="sub">削除</button></form></td></tr>""")
+            type_options = "".join(
+                f"<option value='{key}'>{label}</option>"
+                for key, label in SOURCE_TYPES.items())
+            scan_note = ""
+            if app.scan_state["message"]:
+                scan_note = f"<div class='card' id='scan-note'>{esc(app.scan_state['message'])}</div>"
+            content = f"""
+{scan_note}
+<div class="card"><h3 style="margin-top:0">メールソースを追加</h3>
+<form method="post" action="/sources/add">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ <label>種別 <select name="type">{type_options}</select></label>
+ <label>名前 <input name="name" placeholder="例: 仕事用 Sylpheed"></label>
+ <p><label>パス <input name="path" size="70" placeholder="メールデータのフォルダ (Outlookは .pst/.ost ファイルも可)"></label></p>
+ <button type="submit">追加</button>
+</form>
+<p class="small">
+Sylpheed: メールボックスのフォルダ (例: %APPDATA%\\Sylpheed\\Mailboxes\\Mail)<br>
+Thunderbird: プロファイル内の Mail / ImapMail フォルダ、またはプロファイルフォルダ<br>
+Becky!: データフォルダ (.mb フォルダを含む場所)<br>
+Outlook: .pst / .ost ファイル、または .eml / .msg を置いたフォルダ
+(PST/OSTには pypff、.msgには extract-msg が必要です)</p></div>
+<table><tr><th>名前</th><th>種別</th><th>パス</th><th>最終スキャン</th><th>操作</th></tr>
+{''.join(rows) if rows else '<tr><td colspan="5">ソースがありません。</td></tr>'}
+</table>
+<script>
+async function poll(){{
+  const r = await fetch('/api/scan-status'); const s = await r.json();
+  if (s.running) {{ setTimeout(poll, 1500); }}
+  else if (s.message) {{ location.reload(); }}
+}}
+if ({'true' if app.scan_state['running'] else 'false'}) poll();
+</script>"""
+            self.send_html(self.page("メールソース", content))
+
+        def download_attachment(self, message_id: int, index: int):
+            locations = [loc for loc in store.message_locations(message_id) if loc["present"]]
+            result = None
+            for loc in locations:
+                try:
+                    result = read_original_attachment(
+                        json.loads(loc["locator_json"]), index)
+                except SourceError:
+                    result = None
+                if result:
+                    break
+            if not result:
+                self.send_html(self.page(
+                    "添付なし",
+                    "<div class='card'>原本から添付を取り出せませんでした。"
+                    "再スキャンして場所を更新してください。</div>"), 404)
+                return
+            name, content_type, data = result
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header(
+                "Content-Disposition",
+                "attachment; filename*=UTF-8''" + urllib.parse.quote(name))
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def download_raw(self, message_id: int):
+            locations = [loc for loc in store.message_locations(message_id) if loc["present"]]
+            raw = None
+            for loc in locations:
+                raw = read_original_raw(json.loads(loc["locator_json"]))
+                if raw:
+                    break
+            if not raw:
+                self.send_html(self.page(
+                    "原本なし", "<div class='card'>原本が見つかりません。</div>"), 404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "message/rfc822")
+            self.send_header("Content-Disposition",
+                             f"attachment; filename=message-{message_id}.eml")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        # -- POST -----------------------------------------------------------
+        def do_POST(self):
+            form = self.read_form()
+            if not self.check_csrf(form):
+                self.send_html(self.page("エラー", "<div class='card'>不正なリクエストです。</div>"), 403)
+                return
+            path = urllib.parse.urlparse(self.path).path
+            if path == "/scan":
+                app.start_scan(int(form.get("source_id") or 0))
+                self.redirect("/sources")
+            elif path == "/sources/add":
+                try:
+                    store.add_source(form.get("name", ""), form.get("type", ""),
+                                     form.get("path", "").strip())
+                except ValueError:
+                    pass
+                self.redirect("/sources")
+            elif re.fullmatch(r"/sources/\d+/delete", path):
+                store.delete_source(int(path.split("/")[2]))
+                self.redirect("/sources")
+            elif re.fullmatch(r"/case/\d+/update", path):
+                case_id = int(path.split("/")[2])
+                store.update_case(case_id, form.get("status", ""),
+                                  form.get("priority", ""), form.get("due_date", ""),
+                                  form.get("memo", ""), form.get("tags", ""))
+                self.redirect(f"/case/{case_id}")
+            else:
+                self.send_html(self.page("404", "<div class='card'>見つかりません。</div>"), 404)
+
+    return Handler
+
+
+def serve(store: Store, port: int, open_browser: bool = True) -> None:
+    app = App(store)
+    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(app))
+    url = f"http://127.0.0.1:{port}/"
+    print(f"{APP_NAME} {VERSION}: {url} (Ctrl+C で終了)")
+    print(f"データフォルダ: {store.data_dir}")
+    if open_browser:
+        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n終了しました。")
+    finally:
+        server.server_close()
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=APP_NAME)
+    parser.add_argument("--data-dir", default="",
+                        help="データフォルダ (既定: スクリプト隣の data/)")
+    sub = parser.add_subparsers(dest="command")
+    serve_parser = sub.add_parser("serve", help="ローカルWeb画面を起動")
+    serve_parser.add_argument("--port", type=int, default=8765)
+    serve_parser.add_argument("--no-browser", action="store_true")
+    sub.add_parser("scan", help="全ソースをスキャン")
+    add_parser = sub.add_parser("add-source", help="メールソースを追加")
+    add_parser.add_argument("--type", required=True, choices=list(SOURCE_TYPES))
+    add_parser.add_argument("--path", required=True)
+    add_parser.add_argument("--name", default="")
+    sub.add_parser("list-sources", help="メールソース一覧")
+    sub.add_parser("stats", help="件数を表示")
+    args = parser.parse_args(argv)
+
+    data_dir = Path(args.data_dir).expanduser() if args.data_dir else default_data_dir()
+    store = Store(data_dir)
+    command = args.command or "serve"
+    if command == "serve":
+        serve(store, getattr(args, "port", 8765),
+              open_browser=not getattr(args, "no_browser", False))
+    elif command == "scan":
+        for result in store.scan_all():
+            print(f"{result['source']}: 検出 {result['found']} / 新規 {result['new']} / "
+                  f"既存 {result['updated']} / 見つからなくなった場所 "
+                  f"{result['missing_locations']}")
+            for error in result["errors"]:
+                print(f"  エラー: {error}", file=sys.stderr)
+    elif command == "add-source":
+        source_id = store.add_source(args.name, args.type, args.path)
+        print(f"追加しました (id={source_id})")
+    elif command == "list-sources":
+        for source in store.list_sources():
+            print(f"{source.id}: {source.name} [{SOURCE_TYPES.get(source.type, source.type)}] "
+                  f"{source.path}")
+    elif command == "stats":
+        for key, value in store.stats().items():
+            print(f"{key}: {value}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
