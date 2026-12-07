@@ -9,8 +9,8 @@ rem  Extra arguments are passed through to Obsidian.
 rem ============================================================
 cd /d "%~dp0"
 if not exist "%~dp0App\Obsidian.exe" (
-    echo App\Obsidian.exe が見つかりません。
-    echo 先に Update-ObsidianPortable.bat を実行して本体を作成してください。
+    echo App\Obsidian.exe not found.
+    echo Run Update-ObsidianPortable.bat first to create it.
     pause
     exit /b 1
 )
