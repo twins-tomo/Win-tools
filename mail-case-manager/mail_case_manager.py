@@ -51,7 +51,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
-VERSION = "0.2.2"
+DEFAULT_PORT = 39187
+VERSION = "0.2.3"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -2015,8 +2016,17 @@ if ({'true' if app.scan_state['running'] else 'false'}) poll();
 <button type="submit" class="sub">削除</button></form></td></tr>""")
             error = params.get("error", "")
             error_note = (f"<div class='card'>{esc(error)}</div>" if error else "")
+            current_port = store.get_setting("port", str(DEFAULT_PORT))
             content = f"""
 {error_note}
+<div class="card"><h3 style="margin-top:0">ポート番号</h3>
+<form method="post" action="/settings/port">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ <label>ポート <input name="port" type="number" min="1024" max="65535"
+  value="{esc(current_port)}" size="8" required></label>
+ <button type="submit" class="sub">保存</button>
+ <span class="small">変更はアプリの再起動後に有効になります（既定 {DEFAULT_PORT}）。</span>
+</form></div>
 <div class="card"><h3 style="margin-top:0">アクセス許可IP</h3>
 <p class="small">既定では、このPC（127.0.0.1）以外からのアクセスはすべて遮断されます。
 別のPCやスマホから開きたい場合だけ、その端末のIPアドレスをここに追加してください。
@@ -2126,6 +2136,22 @@ CIDR表記（例: 192.168.1.0/24）も使えます。追加・削除のうち、
                 self.redirect("/?msg=" + urllib.parse.quote(
                     f"日付条件で {changed} 件のステータスを"
                     f"「{form.get('status', '')}」に変更しました"))
+            elif path == "/settings/port":
+                if not self.is_loopback_client():
+                    self.send_html(self.page("エラー", "<div class='card'>この操作はこのPCからだけできます。</div>"), 403)
+                    return
+                try:
+                    port_value = int(form.get("port", ""))
+                except ValueError:
+                    port_value = 0
+                if 1024 <= port_value <= 65535:
+                    store.set_setting("port", str(port_value))
+                    self.redirect("/access?error=" + urllib.parse.quote(
+                        f"ポートを {port_value} に保存しました。"
+                        "再起動後に有効になります。"))
+                else:
+                    self.redirect("/access?error=" + urllib.parse.quote(
+                        "ポートは1024〜65535で指定してください。"))
             elif path == "/settings/fold-quotes":
                 store.set_setting(
                     "fold_quotes", "1" if form.get("fold_quotes") else "0")
@@ -2340,7 +2366,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="データフォルダ (既定: スクリプト隣の data/)")
     sub = parser.add_subparsers(dest="command")
     serve_parser = sub.add_parser("serve", help="ローカルWeb画面を起動")
-    serve_parser.add_argument("--port", type=int, default=8765)
+    serve_parser.add_argument("--port", type=int, default=None,
+                              help="ポート番号（既定: 設定値または39187）")
     serve_parser.add_argument("--no-browser", action="store_true")
     serve_parser.add_argument("--no-tray", action="store_true",
                               help="システムトレイアイコンを表示しない")
@@ -2368,7 +2395,15 @@ def main(argv: list[str] | None = None) -> int:
             log = open(data_dir / "app.log", "a", encoding="utf-8",
                        buffering=1)
             sys.stdout = sys.stderr = log
-        serve(store, getattr(args, "port", 8765),
+        port = getattr(args, "port", None)
+        if not port:
+            try:
+                port = int(store.get_setting("port", str(DEFAULT_PORT)))
+            except ValueError:
+                port = DEFAULT_PORT
+            if not (1024 <= port <= 65535):
+                port = DEFAULT_PORT
+        serve(store, port,
               open_browser=not getattr(args, "no_browser", False),
               use_tray=not getattr(args, "no_tray", False))
     elif command == "scan":
