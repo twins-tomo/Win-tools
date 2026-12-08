@@ -312,9 +312,10 @@ class MailCaseManagerTest(unittest.TestCase):
         source = self.add("sylpheed", mailbox)
         progress_calls = []
         result = self.store.scan_source(
-            source, progress=lambda name, found: progress_calls.append(found))
+            source, progress=lambda name, found, total=None: progress_calls.append((found, total)))
         self.assertEqual(result["found"], 25)
         self.assertTrue(progress_calls)  # progress reported during scan
+        self.assertEqual(progress_calls[0], (0, 25))  # total known upfront
         self.assertEqual(self.store.count_cases(), 25)
         page1 = self.store.list_cases(limit=10, offset=0)
         page3 = self.store.list_cases(limit=10, offset=20)
@@ -348,6 +349,14 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertNotIn("<details", mcm.render_body_html(body, False))
         short = "a\n> x\n> y\nb"
         self.assertNotIn("<details", mcm.render_body_html(short, True))
+
+    def test_number_date_elapsed_formats(self):
+        self.assertEqual(mcm.fmt_num(1234567), "1,234,567")
+        self.assertEqual(mcm.format_elapsed(9), "9秒")
+        self.assertEqual(mcm.format_elapsed(125), "2分5秒")
+        self.assertEqual(mcm.format_elapsed(3725), "1時間2分5秒")
+        self.assertRegex(mcm.format_date("2026-12-08T04:40:00+00:00"),
+                         r"^2026年12月8日 \d+時40分$")
 
 
 if __name__ == "__main__":
