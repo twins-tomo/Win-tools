@@ -52,7 +52,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.2.5"
+VERSION = "0.3.0"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -249,7 +249,27 @@ def format_date(iso: str) -> str:
         dt = datetime.fromisoformat(iso)
     except ValueError:
         return iso
-    return dt.astimezone().strftime("%Y-%m-%d %H:%M")
+    local = dt.astimezone()
+    return (f"{local.year}年{local.month}月{local.day}日 "
+            f"{local.hour}時{local.minute:02d}分")
+
+
+def fmt_num(value) -> str:
+    try:
+        return f"{int(value):,}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def format_elapsed(seconds: int) -> str:
+    seconds = max(0, int(seconds))
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}時間{minutes}分{secs}秒"
+    if minutes:
+        return f"{minutes}分{secs}秒"
+    return f"{secs}秒"
 
 
 # --------------------------------------------------------------------------
@@ -810,6 +830,81 @@ SCANNERS = {
     "outlook": scan_outlook,
 }
 
+def _count_mbox_messages(path: Path) -> int:
+    count = 0
+    tail = b""
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(8 * 1024 * 1024)
+            if not chunk:
+                break
+            data = tail + chunk
+            count += len(_MBOX_FROM.findall(data))
+            tail = data[-128:]
+    return count
+
+
+def count_source_messages(source: Source) -> int | None:
+    """Best-effort total message count for progress display (None=unknown)."""
+    root = Path(source.path).expanduser()
+    try:
+        if source.type == "sylpheed":
+            total = 0
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames
+                               if not d.startswith(".sylpheed")]
+                total += sum(1 for name in filenames
+                             if re.fullmatch(r"\d+", name)
+                             or name.lower().endswith(".eml"))
+            return total
+        if source.type == "thunderbird":
+            if root.is_file():
+                return _count_mbox_messages(root)
+            skip_ext = {".msf", ".dat", ".json", ".sqlite", ".mab", ".html",
+                        ".css", ".js", ".ini", ".log", ".bak", ".tmp"}
+            total = 0
+            for dirpath, dirnames, filenames in os.walk(root):
+                directory = Path(dirpath)
+                if directory.name in ("cur", "new"):
+                    total += len(filenames)
+                    dirnames[:] = []
+                    continue
+                for name in filenames:
+                    path = directory / name
+                    if path.suffix.lower() in skip_ext:
+                        continue
+                    if path.suffix == "" or path.suffix.lower() in (".mbox", ".mbx"):
+                        total += _count_mbox_messages(path)
+            return total
+        if source.type == "becky":
+            total = 0
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames
+                               if d.lower() not in _BECKY_SKIP_DIRS]
+                for name in filenames:
+                    if name.lower().endswith(".bmf"):
+                        data = (Path(dirpath) / name).read_bytes()
+                        total += data.count(b"\n.\r\n") + data.count(b"\n.\n")
+            return total
+        if source.type == "outlook":
+            if root.is_dir():
+                return sum(1 for _dp, _dn, filenames in os.walk(root)
+                           for name in filenames
+                           if name.lower().endswith((".eml", ".msg")))
+            pst = _open_pst(root)
+            try:
+                return sum(1 for _ in _walk_pst_folder(
+                    pst.get_root_folder(), ""))
+            finally:
+                try:
+                    pst.close()
+                except Exception:
+                    pass
+    except Exception:
+        return None
+    return None
+
+
 
 def read_original_raw(locator: dict) -> bytes | None:
     """Return RFC 822 bytes for file/range/becky locators, else None."""
@@ -1096,6 +1191,9 @@ class Store:
     # -- scanning ---------------------------------------------------------
     def scan_source(self, source: Source, progress=None) -> dict:
         scanner = SCANNERS[source.type]
+        total = count_source_messages(source)
+        if progress is not None:
+            progress(source.name, 0, total)
         errors: list[str] = []
         found = new_messages = updated = 0
         seen_locations: set[tuple[int, str, str]] = set()
@@ -1130,7 +1228,7 @@ class Store:
                 seen_locations.add((message_id, item.folder_path, container))
                 found += 1
                 if progress is not None and found % 20 == 0:
-                    progress(source.name, found)
+                    progress(source.name, found, total)
                 if is_new:
                     new_messages += 1
                 else:
@@ -1148,8 +1246,9 @@ class Store:
                     self.conn.execute(
                         "UPDATE locations SET present = 0 WHERE id = ?", (row["id"],))
                     missing += 1
-            result = (f"検出 {found} 通 / 新規 {new_messages} 通 / "
-                      f"既存 {updated} 通 / 見つからなくなった場所 {missing} 件")
+            result = (f"検出 {fmt_num(found)} 通 / 新規 {fmt_num(new_messages)} 通 / "
+                      f"既存 {fmt_num(updated)} 通 / "
+                      f"見つからなくなった場所 {fmt_num(missing)} 件")
             if errors:
                 result += f" / エラー {len(errors)} 件: " + "; ".join(errors[:5])
             self.conn.execute(
@@ -1303,11 +1402,21 @@ class Store:
     def list_cases(self, query: str = "", status: str = "", source_id: int = 0,
                    folder: str = "", only_new: bool = False,
                    only_missing: bool = False, limit: int = 200,
-                   offset: int = 0) -> list[sqlite3.Row]:
+                   offset: int = 0, sort: str = "") -> list[sqlite3.Row]:
         where, params = self._case_where(query, status, source_id, folder,
                                          only_new, only_missing)
         if where is None:
             return []
+        if sort == "last_asc":
+            order_by = "c.last_message_at ASC"
+        elif sort == "last_desc":
+            order_by = "c.last_message_at DESC"
+        else:
+            order_by = ("c.new_flag DESC, "
+                        "CASE c.status WHEN '未対応' THEN 0 WHEN '対応中' THEN 1 "
+                        "WHEN '保留' THEN 2 ELSE 3 END, "
+                        "COALESCE(c.due_date, '9999-12-31'), "
+                        "c.last_message_at DESC")
         sql = f"""
             SELECT c.*,
                    (SELECT COUNT(*) FROM messages m WHERE m.case_id = c.id) AS message_count,
@@ -1316,11 +1425,7 @@ class Store:
                    (SELECT m.snippet FROM messages m WHERE m.case_id = c.id
                     ORDER BY m.date_iso DESC LIMIT 1) AS last_snippet
             FROM cases c {where}
-            ORDER BY c.new_flag DESC,
-                     CASE c.status WHEN '未対応' THEN 0 WHEN '対応中' THEN 1
-                                   WHEN '保留' THEN 2 ELSE 3 END,
-                     COALESCE(c.due_date, '9999-12-31'),
-                     c.last_message_at DESC
+            ORDER BY {order_by}
             LIMIT ? OFFSET ?
         """
         params.extend([limit, offset])
@@ -1462,7 +1567,7 @@ th{background:#eef2f8}
 input,select,textarea{padding:6px 8px;border:1px solid #c4ccd8;border-radius:6px;font-size:14px}
 button{padding:6px 14px;border:0;border-radius:6px;background:#23406b;color:#fff;cursor:pointer}
 button.sub{background:#e8edf5;color:#23406b}
-pre.body{white-space:pre-wrap;word-break:break-word;background:#fbfcfe;border:1px solid #e5e9f0;
+.body{white-space:pre-wrap;word-break:break-word;background:#fbfcfe;border:1px solid #e5e9f0;
  border-radius:6px;padding:12px;font-size:14px;line-height:1.6}
 .small{font-size:12px;color:#5a6577}.snippet{color:#5a6577;font-size:13px}
 form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
@@ -1476,9 +1581,14 @@ def esc(value) -> str:
 
 
 def render_body_html(body: str, fold_quotes: bool = True) -> str:
-    """Render a message body, folding long quoted (>) blocks into <details>."""
+    """Render a message body, folding long quoted (>) blocks into <details>.
+
+    The whole body stays in one container so line breaks and spacing are
+    preserved; only ASCII ">" quote lines are folded (full-width "＞" is
+    ordinary text in Japanese mail and is left alone).
+    """
     if not fold_quotes:
-        return f'<pre class="body">{esc(body)}</pre>'
+        return f'<div class="body">{esc(body)}</div>'
     lines = body.split("\n")
     parts: list[str] = []
     buf: list[str] = []
@@ -1487,19 +1597,17 @@ def render_body_html(body: str, fold_quotes: bool = True) -> str:
     def flush():
         if not buf:
             return
-        text = "\n".join(buf).strip("\n")
+        text = "\n".join(buf)
         if buf_quoted and len(buf) >= 4:
             parts.append(
                 f'<details class="quote"><summary>引用 {len(buf)} 行'
-                f'（クリックで展開）</summary>'
-                f'<pre class="body">{esc(text)}</pre></details>')
-        elif text.strip():
-            parts.append(f'<pre class="body">{esc(text)}</pre>')
+                f'（クリックで展開）</summary>{esc(text)}</details>')
+        else:
+            parts.append(esc(text))
         buf.clear()
 
     for line in lines:
-        stripped = line.lstrip()
-        quoted = stripped.startswith(">") or stripped.startswith("＞")
+        quoted = line.lstrip().startswith(">")
         if buf_quoted is None or quoted == buf_quoted:
             buf.append(line)
             buf_quoted = quoted
@@ -1508,7 +1616,7 @@ def render_body_html(body: str, fold_quotes: bool = True) -> str:
             buf.append(line)
             buf_quoted = quoted
     flush()
-    return "".join(parts) or '<pre class="body"></pre>'
+    return '<div class="body">' + "\n".join(parts) + "</div>"
 
 
 class App:
@@ -1517,7 +1625,8 @@ class App:
         self.csrf = secrets.token_hex(16)
         self.server = None
         self.scan_state = {"running": False, "message": "", "source": "",
-                           "found": 0, "percent": None, "elapsed": 0}
+                           "found": 0, "total": None, "percent": None, "elapsed": 0,
+                           "elapsed_text": "0秒"}
         self.scan_lock = threading.Lock()
 
     def start_scan(self, source_id: int = 0) -> bool:
@@ -1525,25 +1634,25 @@ class App:
             if self.scan_state["running"]:
                 return False
             self.scan_state = {"running": True, "message": "スキャン中...",
-                               "source": "", "found": 0, "percent": None,
-                               "elapsed": 0}
+                               "source": "", "found": 0, "total": None, "percent": None,
+                               "elapsed": 0, "elapsed_text": "0秒"}
         started = time.time()
-        # Rough total estimate from each source's previous scan result.
-        estimates = {}
-        for src in self.store.list_sources():
-            match = re.search(r"検出\s*(\d+)", src.last_scan_result or "")
-            if match:
-                estimates[src.name] = int(match.group(1))
 
-        def progress(source_name: str, found: int):
-            estimate = estimates.get(source_name, 0)
-            percent = min(99, int(found * 100 / estimate)) if estimate else None
+        def progress(source_name: str, found: int, total=None):
+            percent = (min(100, int(found * 100 / total))
+                       if total else None)
+            if total:
+                detail = f"{fmt_num(total)} 通中 {fmt_num(found)} 通処理済み"
+            else:
+                detail = f"{fmt_num(found)} 通処理済み"
             with self.scan_lock:
                 self.scan_state.update(
-                    source=source_name, found=found, percent=percent,
+                    source=source_name, found=found, total=total,
+                    percent=percent,
                     elapsed=int(time.time() - started),
-                    message=f"スキャン中: {source_name}（{found} 通処理済み"
-                            + (f"、目安 {percent}%" if percent is not None else "")
+                    elapsed_text=format_elapsed(int(time.time() - started)),
+                    message=f"スキャン中: {source_name}（{detail}"
+                            + (f"、{percent}%" if percent is not None else "")
                             + "）")
 
         def run():
@@ -1555,14 +1664,17 @@ class App:
                 else:
                     results = self.store.scan_all(progress=progress)
                 summary = " / ".join(
-                    f"{r['source']}: 検出{r['found']} 新規{r['new']}" for r in results)
+                    f"{r['source']}: 検出{fmt_num(r['found'])} "
+                    f"新規{fmt_num(r['new'])}" for r in results)
                 message = summary or "スキャン対象がありません"
             except Exception as exc:  # surfaced in the UI, not swallowed
                 message = f"スキャン失敗: {exc}"
             with self.scan_lock:
                 self.scan_state = {"running": False, "message": message,
                                    "source": "", "found": 0, "percent": 100,
-                                   "elapsed": int(time.time() - started)}
+                                   "elapsed": int(time.time() - started),
+                                   "elapsed_text": format_elapsed(
+                                       int(time.time() - started))}
 
         threading.Thread(target=run, daemon=True).start()
         return True
@@ -1606,9 +1718,9 @@ def make_handler(app: App):
 <title>{esc(title)} - {APP_NAME}</title><style>{CSS}</style></head><body>
 <header><a href="/">{APP_NAME}</a><nav>
 <a href="/">案件一覧</a> &nbsp; <a href="/sources">メールソース</a>{access_link}</nav>
-<span class="small" style="color:#cdd8ea">未完了 {stats['open_cases']} 件 /
-新着あり {stats['new_cases']} 件 / 期限超過 {stats['overdue']} 件 /
-メール {stats['messages']} 通</span>{shutdown_form}</header>
+<span class="small" style="color:#cdd8ea">未完了 {fmt_num(stats['open_cases'])} 件 /
+新着あり {fmt_num(stats['new_cases'])} 件 / 期限超過 {fmt_num(stats['overdue'])} 件 /
+メール {fmt_num(stats['messages'])} 通</span>{shutdown_form}</header>
 <main>{content}</main></body></html>"""
 
         def read_form(self) -> dict[str, str]:
@@ -1706,10 +1818,14 @@ def make_handler(app: App):
             except ValueError:
                 page_no = 1
             page_no = min(max(1, page_no), pages)
+            sort = params.get("sort", "")
+            if sort not in ("last_asc", "last_desc"):
+                sort = ""
             cases = store.list_cases(query, status, source_id, folder,
                                      only_new, only_missing,
                                      limit=page_size,
-                                     offset=(page_no - 1) * page_size)
+                                     offset=(page_no - 1) * page_size,
+                                     sort=sort)
             sources = store.list_sources()
             today = datetime.now().strftime("%Y-%m-%d")
 
@@ -1731,7 +1847,7 @@ def make_handler(app: App):
                 if key == "sender":
                     return esc(case["last_sender"] or "")
                 if key == "count":
-                    return f"{case['message_count']} 通"
+                    return f"{fmt_num(case['message_count'])} 通"
                 if key == "last_date":
                     return esc(format_date(case["last_message_at"] or ""))
                 if key == "snippet":
@@ -1746,8 +1862,19 @@ def make_handler(app: App):
                     f"value='{case['id']}'></td>"
                     f"<td><a href='/case/{case['id']}'><strong>"
                     f"{esc(case['title'])}</strong></a></td>{tds}</tr>")
-            header_cells = "".join(
-                f"<th>{LIST_COLUMNS[key]}</th>" for key in columns)
+            def header_cell(key):
+                if key != "last_date":
+                    return f"<th>{LIST_COLUMNS[key]}</th>"
+                next_sort = "last_asc" if sort == "last_desc" else "last_desc"
+                arrow = {"last_desc": " ▼", "last_asc": " ▲"}.get(sort, "")
+                q = dict(params)
+                q["sort"] = next_sort
+                q.pop("page", None)
+                href = "/?" + urllib.parse.urlencode(q)
+                return (f"<th><a href='{href}' title='クリックで並び替え'>"
+                        f"{LIST_COLUMNS[key]}{arrow}</a></th>")
+
+            header_cells = "".join(header_cell(key) for key in columns)
             colspan = 2 + len(columns)
             status_options = "".join(
                 f"<option value='{s}'{' selected' if s == status else ''}>{s}</option>"
@@ -1773,7 +1900,8 @@ def make_handler(app: App):
                 q["page_size"] = str(page_size)
                 return "/?" + urllib.parse.urlencode(q)
 
-            pager_parts = [f"全 {total} 件 / {page_no} ページ目（全 {pages} ページ）"]
+            pager_parts = [f"全 {fmt_num(total)} 件 / {fmt_num(page_no)} ページ目"
+                           f"（全 {fmt_num(pages)} ページ）"]
             if page_no > 1:
                 pager_parts.append(f"<a href='{page_url(page_no - 1)}'>前へ</a>")
             if page_no < pages:
@@ -1800,6 +1928,7 @@ def make_handler(app: App):
  <label><input type="checkbox" name="new" value="1"{' checked' if only_new else ''}> 新着あり</label>
  <label><input type="checkbox" name="missing" value="1"{' checked' if only_missing else ''}> 原本なし</label>
  <label>表示 <select name="page_size">{size_options}</select></label>
+ <input type="hidden" name="sort" value="{esc(sort)}">
  <button type="submit">絞り込み</button>
 </form>
 <details class="card"><summary>表示する列を選ぶ</summary>
@@ -1844,7 +1973,7 @@ async function pollScan(){{
     const note = document.getElementById('scan-note');
     if (s.running) {{
       if (note) {{
-        note.firstChild.textContent = s.message + '（経過 ' + s.elapsed + ' 秒）';
+        note.firstChild.textContent = s.message + '（経過 ' + (s.elapsed_text || s.elapsed + '秒') + '）';
         const wrap = document.getElementById('scan-bar-wrap');
         const bar = document.getElementById('scan-bar');
         if (s.percent !== null && wrap && bar) {{
@@ -1892,7 +2021,8 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
                 if attachments:
                     items = []
                     for i, att in enumerate(attachments):
-                        label = f"{esc(att.get('name', ''))} ({int(att.get('size', 0))} bytes)"
+                        label = (f"{esc(att.get('name', ''))} "
+                                 f"({fmt_num(att.get('size', 0))} bytes)")
                         if present:
                             items.append(
                                 f"<a href='/message/{message['id']}/attachment/{i}'>{label}</a>")
@@ -1989,7 +2119,7 @@ async function poll(){{
   const r = await fetch('/api/scan-status'); const s = await r.json();
   const note = document.getElementById('scan-note');
   if (s.running) {{
-    if (note) note.textContent = s.message + '（経過 ' + s.elapsed + ' 秒）';
+    if (note) note.textContent = s.message + '（経過 ' + (s.elapsed_text || s.elapsed + '秒') + '）';
     setTimeout(poll, 1000);
   }}
   else if (s.message) {{ location.reload(); }}
@@ -2124,7 +2254,7 @@ CIDR表記（例: 192.168.1.0/24）も使えます。追加・削除のうち、
                             if v.isdigit()]
                 changed = store.bulk_update_status(case_ids, form.get("status", ""))
                 self.redirect("/?msg=" + urllib.parse.quote(
-                    f"{changed} 件のステータスを「{form.get('status', '')}」に変更しました"))
+                    f"{fmt_num(changed)} 件のステータスを「{form.get('status', '')}」に変更しました"))
             elif path == "/cases/bulk-status-by-date":
                 if not (form.get("date_from") or form.get("date_to")):
                     self.redirect("/?msg=" + urllib.parse.quote(
@@ -2134,7 +2264,7 @@ CIDR表記（例: 192.168.1.0/24）も使えます。追加・削除のうち、
                     form.get("status", ""), form.get("date_from", ""),
                     form.get("date_to", ""), form.get("current_status", ""))
                 self.redirect("/?msg=" + urllib.parse.quote(
-                    f"日付条件で {changed} 件のステータスを"
+                    f"日付条件で {fmt_num(changed)} 件のステータスを"
                     f"「{form.get('status', '')}」に変更しました"))
             elif path == "/settings/port":
                 if not self.is_loopback_client():
