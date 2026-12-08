@@ -50,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 SOURCE_TYPES = {
@@ -260,6 +260,13 @@ def _part_text(part) -> str:
     return raw_payload if isinstance(raw_payload, str) else ""
 
 
+def safe_filename(part) -> str:
+    try:
+        return clean_text(part.get_filename())
+    except Exception:
+        return ""
+
+
 def parse_raw_mail(raw: bytes) -> ParsedMail:
     msg = BytesParser(policy=policy.default).parsebytes(raw)
     parsed = ParsedMail()
@@ -288,11 +295,11 @@ def parse_raw_mail(raw: bytes) -> ParsedMail:
             continue
         content_type = part.get_content_type()
         disposition = safe_header_text(part, "Content-Disposition").lower()
-        filename = part.get_filename()
+        filename = safe_filename(part)
         if filename or "attachment" in disposition:
             payload = part.get_payload(decode=True) or b""
             parsed.attachments.append({
-                "name": clean_text(filename) or "(名前なし)",
+                "name": filename or "(名前なし)",
                 "content_type": content_type,
                 "size": len(payload),
             })
@@ -316,13 +323,13 @@ def attachment_bytes_from_raw(raw: bytes, index: int) -> tuple[str, str, bytes] 
         if part.is_multipart():
             continue
         disposition = safe_header_text(part, "Content-Disposition").lower()
-        if part.get_filename() or "attachment" in disposition:
+        if safe_filename(part) or "attachment" in disposition:
             attachments.append(part)
     if index < 0 or index >= len(attachments):
         return None
     part = attachments[index]
     data = part.get_payload(decode=True) or b""
-    name = clean_text(part.get_filename()) or f"attachment-{index + 1}"
+    name = safe_filename(part) or f"attachment-{index + 1}"
     return name, part.get_content_type(), data
 
 
@@ -1080,27 +1087,27 @@ class Store:
                 try:
                     parsed = item.parsed if item.parsed is not None else parse_raw_mail(item.raw or b"")
                     identity, thread, content_hash = identity_and_thread(parsed)
+                    with self.lock:
+                        message_id, is_new = self._upsert_message(
+                            identity, thread, content_hash, parsed)
+                        container = str(item.locator.get("path", ""))
+                        self.conn.execute(
+                            """
+                            INSERT INTO locations(message_id, source_id, folder_path,
+                                                  container, locator_json, present, last_seen_at)
+                            VALUES (?, ?, ?, ?, ?, 1, ?)
+                            ON CONFLICT(message_id, source_id, folder_path, container)
+                            DO UPDATE SET locator_json = excluded.locator_json,
+                                          present = 1,
+                                          last_seen_at = excluded.last_seen_at
+                            """,
+                            (message_id, source.id, item.folder_path, container,
+                             json.dumps(item.locator, ensure_ascii=False), started))
+                        self.conn.commit()
                 except Exception as exc:
                     # One broken message must not abort the whole scan.
                     errors.append(f"{item.locator.get('path', item.folder_path)}: {exc}")
                     continue
-                with self.lock:
-                    message_id, is_new = self._upsert_message(
-                        identity, thread, content_hash, parsed)
-                    container = str(item.locator.get("path", ""))
-                    self.conn.execute(
-                        """
-                        INSERT INTO locations(message_id, source_id, folder_path,
-                                              container, locator_json, present, last_seen_at)
-                        VALUES (?, ?, ?, ?, ?, 1, ?)
-                        ON CONFLICT(message_id, source_id, folder_path, container)
-                        DO UPDATE SET locator_json = excluded.locator_json,
-                                      present = 1,
-                                      last_seen_at = excluded.last_seen_at
-                        """,
-                        (message_id, source.id, item.folder_path, container,
-                         json.dumps(item.locator, ensure_ascii=False), started))
-                    self.conn.commit()
                 seen_locations.add((message_id, item.folder_path, container))
                 found += 1
                 if is_new:
