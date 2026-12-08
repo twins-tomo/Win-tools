@@ -37,6 +37,7 @@ import secrets
 import sqlite3
 import sys
 import threading
+import time
 import urllib.parse
 import webbrowser
 from dataclasses import dataclass, field
@@ -50,9 +51,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
+PAGE_SIZES = [10, 20, 30, 40, 50, 100]
+# Selectable list columns: key -> header label (title column is always shown)
+LIST_COLUMNS = {
+    "status": "ステータス",
+    "priority": "優先度",
+    "due": "期限",
+    "tags": "タグ",
+    "sender": "最新差出人",
+    "count": "通数",
+    "last_date": "最新日時",
+    "snippet": "本文冒頭",
+}
+DEFAULT_COLUMNS = ["status", "priority", "due", "sender", "count", "last_date", "snippet"]
 SOURCE_TYPES = {
     "sylpheed": "Sylpheed",
     "thunderbird": "Thunderbird",
@@ -945,6 +959,10 @@ CREATE TABLE IF NOT EXISTS locations (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_case ON messages(case_id);
 CREATE INDEX IF NOT EXISTS idx_locations_source ON locations(source_id, present);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS allowed_ips (
     id INTEGER PRIMARY KEY,
     network TEXT NOT NULL UNIQUE,
@@ -1075,7 +1093,7 @@ class Store:
         return False
 
     # -- scanning ---------------------------------------------------------
-    def scan_source(self, source: Source) -> dict:
+    def scan_source(self, source: Source, progress=None) -> dict:
         scanner = SCANNERS[source.type]
         errors: list[str] = []
         found = new_messages = updated = 0
@@ -1110,6 +1128,8 @@ class Store:
                     continue
                 seen_locations.add((message_id, item.folder_path, container))
                 found += 1
+                if progress is not None and found % 20 == 0:
+                    progress(source.name, found)
                 if is_new:
                     new_messages += 1
                 else:
@@ -1138,8 +1158,9 @@ class Store:
         return {"source": source.name, "found": found, "new": new_messages,
                 "updated": updated, "missing_locations": missing, "errors": errors}
 
-    def scan_all(self) -> list[dict]:
-        return [self.scan_source(s) for s in self.list_sources() if s.enabled]
+    def scan_all(self, progress=None) -> list[dict]:
+        return [self.scan_source(s, progress=progress)
+                for s in self.list_sources() if s.enabled]
 
     def _upsert_message(self, identity: str, thread: str, content_hash: str,
                         parsed: ParsedMail) -> tuple[int, bool]:
@@ -1233,9 +1254,8 @@ class Store:
                 "sources": one("SELECT COUNT(*) FROM sources"),
             }
 
-    def list_cases(self, query: str = "", status: str = "", source_id: int = 0,
-                   folder: str = "", only_new: bool = False,
-                   only_missing: bool = False, limit: int = 200) -> list[sqlite3.Row]:
+    def _case_where(self, query: str, status: str, source_id: int,
+                    folder: str, only_new: bool, only_missing: bool):
         clauses: list[str] = []
         params: list = []
         if status:
@@ -1260,12 +1280,33 @@ class Store:
         if query:
             message_ids = self._search_message_ids(query)
             if not message_ids:
-                return []
+                return None, []
             placeholders = ",".join("?" * len(message_ids))
             clauses.append(
                 f"c.id IN (SELECT case_id FROM messages WHERE id IN ({placeholders}))")
             params.extend(message_ids)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        return where, params
+
+    def count_cases(self, query: str = "", status: str = "", source_id: int = 0,
+                    folder: str = "", only_new: bool = False,
+                    only_missing: bool = False) -> int:
+        where, params = self._case_where(query, status, source_id, folder,
+                                         only_new, only_missing)
+        if where is None:
+            return 0
+        with self.lock:
+            return self.conn.execute(
+                f"SELECT COUNT(*) FROM cases c {where}", params).fetchone()[0]
+
+    def list_cases(self, query: str = "", status: str = "", source_id: int = 0,
+                   folder: str = "", only_new: bool = False,
+                   only_missing: bool = False, limit: int = 200,
+                   offset: int = 0) -> list[sqlite3.Row]:
+        where, params = self._case_where(query, status, source_id, folder,
+                                         only_new, only_missing)
+        if where is None:
+            return []
         sql = f"""
             SELECT c.*,
                    (SELECT COUNT(*) FROM messages m WHERE m.case_id = c.id) AS message_count,
@@ -1279,9 +1320,9 @@ class Store:
                                    WHEN '保留' THEN 2 ELSE 3 END,
                      COALESCE(c.due_date, '9999-12-31'),
                      c.last_message_at DESC
-            LIMIT ?
+            LIMIT ? OFFSET ?
         """
-        params.append(limit)
+        params.extend([limit, offset])
         with self.lock:
             return self.conn.execute(sql, params).fetchall()
 
@@ -1347,6 +1388,58 @@ class Store:
                 (status, priority, due_date or None, memo, tags, now_iso(), case_id))
             self.conn.commit()
 
+    # -- settings ---------------------------------------------------------
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            return row[0] if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO settings(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value))
+            self.conn.commit()
+
+    # -- bulk status updates ----------------------------------------------
+    def bulk_update_status(self, case_ids: list[int], status: str) -> int:
+        if status not in STATUSES or not case_ids:
+            return 0
+        placeholders = ",".join("?" * len(case_ids))
+        with self.lock:
+            cur = self.conn.execute(
+                f"UPDATE cases SET status = ?, new_flag = 0, updated_at = ? "
+                f"WHERE id IN ({placeholders})",
+                [status, now_iso(), *case_ids])
+            self.conn.commit()
+            return cur.rowcount
+
+    def bulk_update_status_by_date(self, status: str, date_from: str = "",
+                                   date_to: str = "",
+                                   current_status: str = "") -> int:
+        """Update cases whose latest message date falls in the range."""
+        if status not in STATUSES or not (date_from or date_to):
+            return 0
+        clauses, params = [], []
+        if date_from:
+            clauses.append("date(last_message_at) >= date(?)")
+            params.append(date_from)
+        if date_to:
+            clauses.append("date(last_message_at) <= date(?)")
+            params.append(date_to)
+        if current_status:
+            clauses.append("status = ?")
+            params.append(current_status)
+        with self.lock:
+            cur = self.conn.execute(
+                "UPDATE cases SET status = ?, new_flag = 0, updated_at = ? WHERE "
+                + " AND ".join(clauses),
+                [status, now_iso(), *params])
+            self.conn.commit()
+            return cur.rowcount
+
 
 # --------------------------------------------------------------------------
 # Web UI (loopback by default; allow-listed IPs only otherwise)
@@ -1384,29 +1477,54 @@ class App:
     def __init__(self, store: Store):
         self.store = store
         self.csrf = secrets.token_hex(16)
-        self.scan_state = {"running": False, "message": ""}
+        self.server = None
+        self.scan_state = {"running": False, "message": "", "source": "",
+                           "found": 0, "percent": None, "elapsed": 0}
         self.scan_lock = threading.Lock()
 
     def start_scan(self, source_id: int = 0) -> bool:
         with self.scan_lock:
             if self.scan_state["running"]:
                 return False
-            self.scan_state = {"running": True, "message": "スキャン中..."}
+            self.scan_state = {"running": True, "message": "スキャン中...",
+                               "source": "", "found": 0, "percent": None,
+                               "elapsed": 0}
+        started = time.time()
+        # Rough total estimate from each source's previous scan result.
+        estimates = {}
+        for src in self.store.list_sources():
+            match = re.search(r"検出\s*(\d+)", src.last_scan_result or "")
+            if match:
+                estimates[src.name] = int(match.group(1))
+
+        def progress(source_name: str, found: int):
+            estimate = estimates.get(source_name, 0)
+            percent = min(99, int(found * 100 / estimate)) if estimate else None
+            with self.scan_lock:
+                self.scan_state.update(
+                    source=source_name, found=found, percent=percent,
+                    elapsed=int(time.time() - started),
+                    message=f"スキャン中: {source_name}（{found} 通処理済み"
+                            + (f"、目安 {percent}%" if percent is not None else "")
+                            + "）")
 
         def run():
             try:
                 if source_id:
                     source = self.store.get_source(source_id)
-                    results = [self.store.scan_source(source)] if source else []
+                    results = ([self.store.scan_source(source, progress=progress)]
+                               if source else [])
                 else:
-                    results = self.store.scan_all()
+                    results = self.store.scan_all(progress=progress)
                 summary = " / ".join(
                     f"{r['source']}: 検出{r['found']} 新規{r['new']}" for r in results)
                 message = summary or "スキャン対象がありません"
             except Exception as exc:  # surfaced in the UI, not swallowed
                 message = f"スキャン失敗: {exc}"
             with self.scan_lock:
-                self.scan_state = {"running": False, "message": message}
+                self.scan_state = {"running": False, "message": message,
+                                   "source": "", "found": 0, "percent": 100,
+                                   "elapsed": int(time.time() - started)}
 
         threading.Thread(target=run, daemon=True).start()
         return True
@@ -1440,13 +1558,19 @@ def make_handler(app: App):
             stats = store.stats()
             access_link = (" &nbsp; <a href=\"/access\">アクセス許可IP</a>"
                            if self.is_loopback_client() else "")
+            shutdown_form = (
+                f"<form method='post' action='/shutdown' class='inline' "
+                f"onsubmit=\"return confirm('Mail Case Manager を終了しますか?')\">"
+                f"<input type='hidden' name='csrf' value='{app.csrf}'>"
+                f"<button type='submit' class='sub'>終了</button></form>"
+                if self.is_loopback_client() else "")
             return f"""<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
 <title>{esc(title)} - {APP_NAME}</title><style>{CSS}</style></head><body>
 <header><a href="/">{APP_NAME}</a><nav>
 <a href="/">案件一覧</a> &nbsp; <a href="/sources">メールソース</a>{access_link}</nav>
 <span class="small" style="color:#cdd8ea">未完了 {stats['open_cases']} 件 /
 新着あり {stats['new_cases']} 件 / 期限超過 {stats['overdue']} 件 /
-メール {stats['messages']} 通</span></header>
+メール {stats['messages']} 通</span>{shutdown_form}</header>
 <main>{content}</main></body></html>"""
 
         def read_form(self) -> dict[str, str]:
@@ -1454,6 +1578,11 @@ def make_handler(app: App):
             raw = self.rfile.read(length).decode("utf-8", "replace")
             parsed = urllib.parse.parse_qs(raw)
             return {k: v[0] for k, v in parsed.items()}
+
+        def read_form_multi(self) -> dict[str, list[str]]:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length).decode("utf-8", "replace")
+            return urllib.parse.parse_qs(raw)
 
         def check_csrf(self, form: dict) -> bool:
             return secrets.compare_digest(form.get("csrf", ""), app.csrf)
@@ -1518,39 +1647,113 @@ def make_handler(app: App):
             folder = params.get("folder", "")
             only_new = params.get("new") == "1"
             only_missing = params.get("missing") == "1"
+            # Page size / columns persist in settings; query params override.
+            try:
+                page_size = int(params.get("page_size")
+                                or store.get_setting("page_size", "20"))
+            except ValueError:
+                page_size = 20
+            if page_size not in PAGE_SIZES:
+                page_size = 20
+            if params.get("page_size"):
+                store.set_setting("page_size", str(page_size))
+            saved_columns = store.get_setting(
+                "columns", ",".join(DEFAULT_COLUMNS))
+            columns = [c for c in saved_columns.split(",") if c in LIST_COLUMNS]
+            total = store.count_cases(query, status, source_id, folder,
+                                      only_new, only_missing)
+            pages = max(1, (total + page_size - 1) // page_size)
+            try:
+                page_no = int(params.get("page") or 1)
+            except ValueError:
+                page_no = 1
+            page_no = min(max(1, page_no), pages)
             cases = store.list_cases(query, status, source_id, folder,
-                                     only_new, only_missing)
+                                     only_new, only_missing,
+                                     limit=page_size,
+                                     offset=(page_no - 1) * page_size)
             sources = store.list_sources()
             today = datetime.now().strftime("%Y-%m-%d")
+
+            def cell(case, key):
+                if key == "status":
+                    badges = [f"<span class='badge'>{esc(case['status'])}</span>"]
+                    if case["new_flag"]:
+                        badges.append("<span class='badge new'>新着</span>")
+                    return " ".join(badges)
+                if key == "priority":
+                    return esc(case["priority"])
+                if key == "due":
+                    due = case["due_date"] or ""
+                    if due and due < today and case["status"] != "完了":
+                        return f"<span class='badge overdue'>{esc(due)}</span>"
+                    return esc(due)
+                if key == "tags":
+                    return esc(case["tags"])
+                if key == "sender":
+                    return esc(case["last_sender"] or "")
+                if key == "count":
+                    return f"{case['message_count']} 通"
+                if key == "last_date":
+                    return esc(format_date(case["last_message_at"] or ""))
+                if key == "snippet":
+                    return f"<span class='snippet'>{esc(case['last_snippet'] or '')}</span>"
+                return ""
+
             rows = []
             for case in cases:
-                badges = [f"<span class='badge'>{esc(case['status'])}</span>",
-                          f"<span class='badge'>優先度:{esc(case['priority'])}</span>"]
-                if case["new_flag"]:
-                    badges.append("<span class='badge new'>新着</span>")
-                due = case["due_date"] or ""
-                if due and due < today and case["status"] != "完了":
-                    badges.append(f"<span class='badge overdue'>期限 {esc(due)}</span>")
-                elif due:
-                    badges.append(f"<span class='badge'>期限 {esc(due)}</span>")
+                tds = "".join(f"<td>{cell(case, key)}</td>" for key in columns)
                 rows.append(
-                    f"<tr><td>{' '.join(badges)}<br>"
-                    f"<a href='/case/{case['id']}'><strong>{esc(case['title'])}</strong></a>"
-                    f"<div class='snippet'>{esc(case['last_snippet'] or '')}</div></td>"
-                    f"<td>{esc(case['last_sender'] or '')}</td>"
-                    f"<td>{case['message_count']} 通</td>"
-                    f"<td>{esc(format_date(case['last_message_at'] or ''))}</td></tr>")
+                    f"<tr><td><input type='checkbox' name='case_id' "
+                    f"value='{case['id']}'></td>"
+                    f"<td><a href='/case/{case['id']}'><strong>"
+                    f"{esc(case['title'])}</strong></a></td>{tds}</tr>")
+            header_cells = "".join(
+                f"<th>{LIST_COLUMNS[key]}</th>" for key in columns)
+            colspan = 2 + len(columns)
             status_options = "".join(
                 f"<option value='{s}'{' selected' if s == status else ''}>{s}</option>"
                 for s in [""] + STATUSES)
             source_options = "<option value='0'>全ソース</option>" + "".join(
                 f"<option value='{s.id}'{' selected' if s.id == source_id else ''}>"
                 f"{esc(s.name)}</option>" for s in sources)
+            size_options = "".join(
+                f"<option value='{n}'{' selected' if n == page_size else ''}>"
+                f"{n} 件</option>" for n in PAGE_SIZES)
+            column_checks = " ".join(
+                f"<label><input type='checkbox' name='column' value='{key}'"
+                f"{' checked' if key in columns else ''}> {label}</label>"
+                for key, label in LIST_COLUMNS.items())
+            bulk_status_options = "".join(
+                f"<option>{s}</option>" for s in STATUSES)
+            current_status_options = "<option value=''>現在のステータス問わず</option>" + "".join(
+                f"<option value='{s}'>現在「{s}」のみ</option>" for s in STATUSES)
+
+            def page_url(n):
+                q = {k: v for k, v in params.items() if k != "page"}
+                q["page"] = str(n)
+                q["page_size"] = str(page_size)
+                return "/?" + urllib.parse.urlencode(q)
+
+            pager_parts = [f"全 {total} 件 / {page_no} ページ目（全 {pages} ページ）"]
+            if page_no > 1:
+                pager_parts.append(f"<a href='{page_url(page_no - 1)}'>前へ</a>")
+            if page_no < pages:
+                pager_parts.append(f"<a href='{page_url(page_no + 1)}'>次へ</a>")
+            pager = " &nbsp; ".join(pager_parts)
             scan_note = ""
             if app.scan_state["message"]:
-                scan_note = f"<div class='card'>{esc(app.scan_state['message'])}</div>"
+                scan_note = (f"<div class='card' id='scan-note'>"
+                             f"{esc(app.scan_state['message'])}"
+                             f"<div id='scan-bar-wrap' style='display:none;"
+                             f"background:#e8edf5;border-radius:6px;height:12px;"
+                             f"margin-top:8px'><div id='scan-bar' style='height:12px;"
+                             f"border-radius:6px;background:#23406b;width:0%'>"
+                             f"</div></div></div>")
+            msg = params.get("msg", "")
+            msg_note = f"<div class='card'>{esc(msg)}</div>" if msg else ""
             content = f"""
-{scan_note}
+{msg_note}{scan_note}
 <form class="filters" method="get" action="/">
  <input name="q" value="{esc(query)}" placeholder="件名・差出人・本文を検索" size="32">
  <select name="status">{status_options}</select>
@@ -1558,17 +1761,66 @@ def make_handler(app: App):
  <input name="folder" value="{esc(folder)}" placeholder="フォルダ名" size="16">
  <label><input type="checkbox" name="new" value="1"{' checked' if only_new else ''}> 新着あり</label>
  <label><input type="checkbox" name="missing" value="1"{' checked' if only_missing else ''}> 原本なし</label>
+ <label>表示 <select name="page_size">{size_options}</select></label>
  <button type="submit">絞り込み</button>
 </form>
+<details class="card"><summary>表示する列を選ぶ</summary>
+<form method="post" action="/settings/columns">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ {column_checks}
+ <button type="submit" class="sub">列を保存</button>
+</form></details>
 <form method="post" action="/scan" class="inline">
  <input type="hidden" name="csrf" value="{app.csrf}">
  <button type="submit" class="sub">全ソースを再スキャン</button>
 </form>
 <span class="small">メールソフト側でサブフォルダへ移動したメールは、再スキャンで自動追従します。</span>
-<p></p>
-<table><tr><th>案件</th><th>最新差出人</th><th>通数</th><th>最新日時</th></tr>
-{''.join(rows) if rows else '<tr><td colspan="4">案件がありません。メールソースを追加してスキャンしてください。</td></tr>'}
-</table>"""
+<p>{pager}</p>
+<form method="post" action="/cases/bulk-status">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ <div class="filters">
+  <label>チェックした案件を <select name="status">{bulk_status_options}</select> に</label>
+  <button type="submit" class="sub"
+   onclick="return confirm('チェックした案件のステータスを変更しますか?')">一括変更</button>
+ </div>
+<table><tr><th><input type="checkbox" onclick="document.querySelectorAll('input[name=case_id]').forEach(c=>c.checked=this.checked)"></th><th>案件</th>{header_cells}</tr>
+{''.join(rows) if rows else f'<tr><td colspan="{colspan}">案件がありません。メールソースを追加してスキャンしてください。</td></tr>'}
+</table>
+</form>
+<p>{pager}</p>
+<div class="card"><h3 style="margin-top:0">日付でステータスを一括変更</h3>
+<form method="post" action="/cases/bulk-status-by-date"
+ onsubmit="return confirm('条件に合う案件すべてのステータスを変更します。よろしいですか?')">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ <label>最新メール日 <input type="date" name="date_from"> 以降</label>
+ <label><input type="date" name="date_to"> 以前</label>
+ <select name="current_status">{current_status_options}</select>
+ <label>→ <select name="status">{bulk_status_options}</select> に</label>
+ <button type="submit" class="sub">一括変更</button>
+ <p class="small">日付は「以降」「以前」のどちらか一方だけでも指定できます。</p>
+</form></div>
+<script>
+async function pollScan(){{
+  try {{
+    const r = await fetch('/api/scan-status'); const s = await r.json();
+    const note = document.getElementById('scan-note');
+    if (s.running) {{
+      if (note) {{
+        note.firstChild.textContent = s.message + '（経過 ' + s.elapsed + ' 秒）';
+        const wrap = document.getElementById('scan-bar-wrap');
+        const bar = document.getElementById('scan-bar');
+        if (s.percent !== null && wrap && bar) {{
+          wrap.style.display = 'block'; bar.style.width = s.percent + '%';
+        }}
+      }}
+      setTimeout(pollScan, 1000);
+    }} else if (s.message && note && !note.dataset.done) {{
+      note.dataset.done = '1'; location.reload();
+    }}
+  }} catch (e) {{}}
+}}
+if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
+</script>"""
             self.send_html(self.page("案件一覧", content))
 
         def view_case(self, case_id: int):
@@ -1689,7 +1941,11 @@ Outlook: .pst / .ost ファイル、または .eml / .msg を置いたフォル�
 <script>
 async function poll(){{
   const r = await fetch('/api/scan-status'); const s = await r.json();
-  if (s.running) {{ setTimeout(poll, 1500); }}
+  const note = document.getElementById('scan-note');
+  if (s.running) {{
+    if (note) note.textContent = s.message + '（経過 ' + s.elapsed + ' 秒）';
+    setTimeout(poll, 1000);
+  }}
   else if (s.message) {{ location.reload(); }}
 }}
 if ({'true' if app.scan_state['running'] else 'false'}) poll();
@@ -1783,7 +2039,8 @@ CIDR表記（例: 192.168.1.0/24）も使えます。追加・削除のうち、
         def do_POST(self):
             if not self.guard_access():
                 return
-            form = self.read_form()
+            multi = self.read_form_multi()
+            form = {k: v[0] for k, v in multi.items()}
             if not self.check_csrf(form):
                 self.send_html(self.page("エラー", "<div class='card'>不正なリクエストです。</div>"), 403)
                 return
@@ -1807,6 +2064,36 @@ CIDR表記（例: 192.168.1.0/24）も使えます。追加・削除のうち、
                                   form.get("priority", ""), form.get("due_date", ""),
                                   form.get("memo", ""), form.get("tags", ""))
                 self.redirect(f"/case/{case_id}")
+            elif path == "/cases/bulk-status":
+                case_ids = [int(v) for v in multi.get("case_id", [])
+                            if v.isdigit()]
+                changed = store.bulk_update_status(case_ids, form.get("status", ""))
+                self.redirect("/?msg=" + urllib.parse.quote(
+                    f"{changed} 件のステータスを「{form.get('status', '')}」に変更しました"))
+            elif path == "/cases/bulk-status-by-date":
+                if not (form.get("date_from") or form.get("date_to")):
+                    self.redirect("/?msg=" + urllib.parse.quote(
+                        "日付をどちらか一方は指定してください"))
+                    return
+                changed = store.bulk_update_status_by_date(
+                    form.get("status", ""), form.get("date_from", ""),
+                    form.get("date_to", ""), form.get("current_status", ""))
+                self.redirect("/?msg=" + urllib.parse.quote(
+                    f"日付条件で {changed} 件のステータスを"
+                    f"「{form.get('status', '')}」に変更しました"))
+            elif path == "/settings/columns":
+                chosen = [c for c in multi.get("column", []) if c in LIST_COLUMNS]
+                store.set_setting("columns", ",".join(chosen))
+                self.redirect("/")
+            elif path == "/shutdown":
+                if not self.is_loopback_client():
+                    self.send_html(self.page("エラー", "<div class='card'>この操作はこのPCからだけできます。</div>"), 403)
+                    return
+                self.send_html(self.page(
+                    "終了", "<div class='card'>Mail Case Manager を終了しました。"
+                    "このタブは閉じてください。</div>"))
+                if app.server is not None:
+                    threading.Thread(target=app.server.shutdown, daemon=True).start()
             elif path == "/access/add":
                 if not self.is_loopback_client():
                     self.send_html(self.page("エラー", "<div class='card'>この操作はこのPCからだけできます。</div>"), 403)
@@ -1828,13 +2115,139 @@ CIDR表記（例: 192.168.1.0/24）も使えます。追加・削除のうち、
 
     return Handler
 
+# --------------------------------------------------------------------------
+# Windows system tray icon (ctypes only; no extra packages)
+# --------------------------------------------------------------------------
 
-def serve(store: Store, port: int, open_browser: bool = True) -> None:
+def run_tray_icon(url: str, on_exit) -> bool:
+    """Show a tray icon with Open / Exit menu. Returns False if unavailable."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except Exception:
+        return False
+    user32 = ctypes.windll.user32
+    shell32 = ctypes.windll.shell32
+    kernel32 = ctypes.windll.kernel32
+
+    WM_USER = 0x0400
+    WM_TRAY = WM_USER + 1
+    WM_RBUTTONUP = 0x0205
+    WM_LBUTTONDBLCLK = 0x0203
+    WM_COMMAND = 0x0111
+    WM_DESTROY = 0x0002
+    NIM_ADD, NIM_DELETE = 0, 2
+    NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x01, 0x02, 0x04
+    ID_OPEN, ID_EXIT = 1001, 1002
+
+    class NOTIFYICONDATA(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD), ("hWnd", wintypes.HWND),
+            ("uID", wintypes.UINT), ("uFlags", wintypes.UINT),
+            ("uCallbackMessage", wintypes.UINT), ("hIcon", wintypes.HICON),
+            ("szTip", wintypes.WCHAR * 128),
+            ("dwState", wintypes.DWORD), ("dwStateMask", wintypes.DWORD),
+            ("szInfo", wintypes.WCHAR * 256),
+            ("uTimeoutOrVersion", wintypes.UINT),
+            ("szInfoTitle", wintypes.WCHAR * 64),
+            ("dwInfoFlags", wintypes.DWORD),
+            ("guidItem", ctypes.c_byte * 16),
+            ("hBalloonIcon", wintypes.HICON),
+        ]
+
+    class WNDCLASS(ctypes.Structure):
+        _fields_ = [
+            ("style", wintypes.UINT), ("lpfnWndProc", ctypes.c_void_p),
+            ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wintypes.HINSTANCE), ("hIcon", wintypes.HICON),
+            ("hCursor", wintypes.HANDLE), ("hbrBackground", wintypes.HANDLE),
+            ("lpszMenuName", wintypes.LPCWSTR),
+            ("lpszClassName", wintypes.LPCWSTR),
+        ]
+
+    WNDPROC = ctypes.WINFUNCTYPE(
+        ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
+        wintypes.WPARAM, wintypes.LPARAM)
+    state = {"hwnd": None, "nid": None}
+
+    def cleanup():
+        if state["nid"] is not None:
+            shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(state["nid"]))
+            state["nid"] = None
+
+    def wnd_proc(hwnd, msg, wparam, lparam):
+        if msg == WM_TRAY:
+            if lparam == WM_LBUTTONDBLCLK:
+                webbrowser.open(url)
+            elif lparam == WM_RBUTTONUP:
+                menu = user32.CreatePopupMenu()
+                user32.AppendMenuW(menu, 0, ID_OPEN, "画面を開く")
+                user32.AppendMenuW(menu, 0, ID_EXIT, "終了")
+                point = wintypes.POINT()
+                user32.GetCursorPos(ctypes.byref(point))
+                user32.SetForegroundWindow(hwnd)
+                user32.TrackPopupMenu(menu, 0x0002, point.x, point.y,
+                                      0, hwnd, None)
+                user32.DestroyMenu(menu)
+            return 0
+        if msg == WM_COMMAND:
+            if wparam == ID_OPEN:
+                webbrowser.open(url)
+            elif wparam == ID_EXIT:
+                cleanup()
+                user32.PostQuitMessage(0)
+                threading.Thread(target=on_exit, daemon=True).start()
+            return 0
+        if msg == WM_DESTROY:
+            cleanup()
+            user32.PostQuitMessage(0)
+            return 0
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    proc = WNDPROC(wnd_proc)  # keep a reference alive
+    hinstance = kernel32.GetModuleHandleW(None)
+    wnd_class = WNDCLASS()
+    wnd_class.lpfnWndProc = ctypes.cast(proc, ctypes.c_void_p)
+    wnd_class.hInstance = hinstance
+    wnd_class.lpszClassName = "MailCaseManagerTray"
+    if not user32.RegisterClassW(ctypes.byref(wnd_class)):
+        return False
+    hwnd = user32.CreateWindowExW(
+        0, "MailCaseManagerTray", APP_NAME, 0, 0, 0, 0, 0,
+        None, None, hinstance, None)
+    if not hwnd:
+        return False
+    state["hwnd"] = hwnd
+    icon = user32.LoadIconW(None, ctypes.cast(32512, wintypes.LPCWSTR))
+    nid = NOTIFYICONDATA()
+    nid.cbSize = ctypes.sizeof(NOTIFYICONDATA)
+    nid.hWnd = hwnd
+    nid.uID = 1
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+    nid.uCallbackMessage = WM_TRAY
+    nid.hIcon = icon
+    nid.szTip = f"{APP_NAME} {VERSION}"
+    state["nid"] = nid
+    if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
+        return False
+    msg = wintypes.MSG()
+    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+        user32.TranslateMessage(ctypes.byref(msg))
+        user32.DispatchMessageW(ctypes.byref(msg))
+    cleanup()
+    return True
+
+
+def serve(store: Store, port: int, open_browser: bool = True,
+          use_tray: bool = True) -> None:
     app = App(store)
     # Default-deny: listen on loopback only unless an external IP is
     # allow-listed; even then, non-listed IPs get 403 on every request.
     bind_host = "0.0.0.0" if store.has_external_allowed_ip() else "127.0.0.1"
     server = ThreadingHTTPServer((bind_host, port), make_handler(app))
+    app.server = server
     url = f"http://127.0.0.1:{port}/"
     print(f"{APP_NAME} {VERSION}: {url} (Ctrl+C で終了)")
     if bind_host == "0.0.0.0":
@@ -1843,6 +2256,9 @@ def serve(store: Store, port: int, open_browser: bool = True) -> None:
     else:
         print("このPCからのみアクセス可（許可IPを追加すると再起動後に有効）")
     print(f"データフォルダ: {store.data_dir}")
+    if use_tray and sys.platform == "win32":
+        threading.Thread(target=run_tray_icon, args=(url, server.shutdown),
+                         daemon=True).start()
     if open_browser:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
     try:
@@ -1865,6 +2281,8 @@ def main(argv: list[str] | None = None) -> int:
     serve_parser = sub.add_parser("serve", help="ローカルWeb画面を起動")
     serve_parser.add_argument("--port", type=int, default=8765)
     serve_parser.add_argument("--no-browser", action="store_true")
+    serve_parser.add_argument("--no-tray", action="store_true",
+                              help="システムトレイアイコンを表示しない")
     sub.add_parser("scan", help="全ソースをスキャン")
     add_parser = sub.add_parser("add-source", help="メールソースを追加")
     add_parser.add_argument("--type", required=True, choices=list(SOURCE_TYPES))
@@ -1884,8 +2302,14 @@ def main(argv: list[str] | None = None) -> int:
     store = Store(data_dir)
     command = args.command or "serve"
     if command == "serve":
+        if sys.stdout is None or sys.stderr is None:
+            # pythonw.exe (no console): send output to a log file instead.
+            log = open(data_dir / "app.log", "a", encoding="utf-8",
+                       buffering=1)
+            sys.stdout = sys.stderr = log
         serve(store, getattr(args, "port", 8765),
-              open_browser=not getattr(args, "no_browser", False))
+              open_browser=not getattr(args, "no_browser", False),
+              use_tray=not getattr(args, "no_tray", False))
     elif command == "scan":
         for result in store.scan_all():
             print(f"{result['source']}: 検出 {result['found']} / 新規 {result['new']} / "
