@@ -52,7 +52,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -1903,9 +1903,31 @@ def make_handler(app: App):
             pager_parts = [f"全 {fmt_num(total)} 件 / {fmt_num(page_no)} ページ目"
                            f"（全 {fmt_num(pages)} ページ）"]
             if page_no > 1:
+                pager_parts.append(f"<a href='{page_url(1)}'>最初へ</a>")
                 pager_parts.append(f"<a href='{page_url(page_no - 1)}'>前へ</a>")
+            window = sorted({1, pages} | set(range(
+                max(1, page_no - 2), min(pages, page_no + 2) + 1)))
+            prev = 0
+            for n in window:
+                if prev and n > prev + 1:
+                    pager_parts.append("…")
+                if n == page_no:
+                    pager_parts.append(f"<strong>{fmt_num(n)}</strong>")
+                else:
+                    pager_parts.append(
+                        f"<a href='{page_url(n)}'>{fmt_num(n)}</a>")
+                prev = n
             if page_no < pages:
                 pager_parts.append(f"<a href='{page_url(page_no + 1)}'>次へ</a>")
+                pager_parts.append(f"<a href='{page_url(pages)}'>最後へ</a>")
+            hidden = "".join(
+                f"<input type='hidden' name='{esc(k)}' value='{esc(v)}'>"
+                for k, v in params.items() if k != "page")
+            pager_parts.append(
+                f"<form method='get' action='/' class='inline'>{hidden}"
+                f"<input name='page' type='number' min='1' max='{pages}' "
+                f"size='5' placeholder='ページ'> "
+                f"<button type='submit' class='sub'>移動</button></form>")
             pager = " &nbsp; ".join(pager_parts)
             scan_note = ""
             if app.scan_state["message"]:
