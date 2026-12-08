@@ -376,6 +376,24 @@ class MailCaseManagerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.search_cases({"subject": "(", "regex": True})
 
+    def test_quick_scan_only_new_files(self):
+        import os, time
+        mailbox = self.root / "sylpheed"
+        inbox = mailbox / "inbox"
+        inbox.mkdir(parents=True)
+        old = inbox / "1"
+        old.write_bytes(make_mail("q1@example.jp", "古い", "本文"))
+        past = time.time() - 86400
+        os.utime(old, (past, past))
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        source = self.store.get_source(source.id)
+        (inbox / "2").write_bytes(make_mail("q2@example.jp", "新しい", "本文"))
+        result = self.store.scan_source(source, quick=True)
+        self.assertEqual(result["found"], 1)
+        self.assertEqual(result["new"], 1)
+        self.assertEqual(result["missing_locations"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
