@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -2246,7 +2246,18 @@ def serve(store: Store, port: int, open_browser: bool = True,
     # Default-deny: listen on loopback only unless an external IP is
     # allow-listed; even then, non-listed IPs get 403 on every request.
     bind_host = "0.0.0.0" if store.has_external_allowed_ip() else "127.0.0.1"
-    server = ThreadingHTTPServer((bind_host, port), make_handler(app))
+    class QuietHTTPServer(ThreadingHTTPServer):
+        daemon_threads = True
+
+        def handle_error(self, request, client_address):
+            # A browser navigating away mid-response is not an app error.
+            exc = sys.exc_info()[1]
+            if isinstance(exc, (ConnectionAbortedError, ConnectionResetError,
+                                BrokenPipeError)):
+                return
+            super().handle_error(request, client_address)
+
+    server = QuietHTTPServer((bind_host, port), make_handler(app))
     app.server = server
     url = f"http://127.0.0.1:{port}/"
     print(f"{APP_NAME} {VERSION}: {url} (Ctrl+C で終了)")
