@@ -52,7 +52,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.3.3"
+VERSION = "0.3.4"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -403,7 +403,16 @@ def _rel_folder(root: Path, directory: Path) -> str:
 
 # --- Sylpheed (MH format: one numbered file per message) -------------------
 
-def scan_sylpheed(source: Source, errors: list[str]):
+def _newer_than(path: Path, since: float | None) -> bool:
+    if since is None:
+        return True
+    try:
+        return path.stat().st_mtime > since
+    except OSError:
+        return True
+
+
+def scan_sylpheed(source: Source, errors: list[str], since: float | None = None):
     root = Path(source.path).expanduser()
     if not root.is_dir():
         raise SourceError(f"Sylpheed のフォルダが見つかりません: {root}")
@@ -413,6 +422,8 @@ def scan_sylpheed(source: Source, errors: list[str]):
         for name in sorted(filenames):
             if re.fullmatch(r"\d+", name) or name.lower().endswith(".eml"):
                 path = directory / name
+                if not _newer_than(path, since):
+                    continue
                 try:
                     raw = path.read_bytes()
                 except OSError as exc:
@@ -491,7 +502,7 @@ def _iter_mbox(path: Path, errors: list[str]):
         yield start, raw
 
 
-def scan_thunderbird(source: Source, errors: list[str]):
+def scan_thunderbird(source: Source, errors: list[str], since: float | None = None):
     root = Path(source.path).expanduser()
     if root.is_file():
         files = [root]
@@ -508,6 +519,8 @@ def scan_thunderbird(source: Source, errors: list[str]):
                 folder = _thunderbird_folder(base, directory.parent)
                 for name in sorted(filenames):
                     path = directory / name
+                    if not _newer_than(path, since):
+                        continue
                     try:
                         raw = path.read_bytes()
                     except OSError as exc:
@@ -530,6 +543,8 @@ def scan_thunderbird(source: Source, errors: list[str]):
     else:
         raise SourceError(f"Thunderbird のパスが見つかりません: {root}")
     for path in files:
+        if not _newer_than(path, since):
+            continue
         folder = _thunderbird_folder(base, path)
         for offset, raw in _iter_mbox(path, errors):
             if not raw.strip():
@@ -630,7 +645,7 @@ def _iter_bmf(path: Path, errors: list[str]):
         pos = end
 
 
-def scan_becky(source: Source, errors: list[str]):
+def scan_becky(source: Source, errors: list[str], since: float | None = None):
     root = Path(source.path).expanduser()
     if not root.is_dir():
         raise SourceError(f"Becky! のデータフォルダが見つかりません: {root}")
@@ -641,6 +656,8 @@ def scan_becky(source: Source, errors: list[str]):
             if not name.lower().endswith(".bmf"):
                 continue
             path = directory / name
+            if not _newer_than(path, since):
+                continue
             folder = _becky_folder(root, directory)
             for offset, segment in _iter_bmf(path, errors):
                 yield FoundMessage(
@@ -736,9 +753,11 @@ def _open_pst(path: Path):
     return pst
 
 
-def scan_outlook(source: Source, errors: list[str]):
+def scan_outlook(source: Source, errors: list[str], since: float | None = None):
     root = Path(source.path).expanduser()
     if root.is_file() and root.suffix.lower() in (".pst", ".ost"):
+        if not _newer_than(root, since):
+            return
         pst = _open_pst(root)
         try:
             root_folder = pst.get_root_folder()
@@ -763,6 +782,8 @@ def scan_outlook(source: Source, errors: list[str]):
             directory = Path(dirpath)
             for name in sorted(filenames):
                 path = directory / name
+                if not _newer_than(path, since):
+                    continue
                 suffix = path.suffix.lower()
                 if suffix == ".eml":
                     try:
@@ -844,7 +865,7 @@ def _count_mbox_messages(path: Path) -> int:
     return count
 
 
-def count_source_messages(source: Source) -> int | None:
+def count_source_messages(source: Source, since: float | None = None) -> int | None:
     """Best-effort total message count for progress display (None=unknown)."""
     root = Path(source.path).expanduser()
     try:
@@ -854,26 +875,29 @@ def count_source_messages(source: Source) -> int | None:
                 dirnames[:] = [d for d in dirnames
                                if not d.startswith(".sylpheed")]
                 total += sum(1 for name in filenames
-                             if re.fullmatch(r"\d+", name)
-                             or name.lower().endswith(".eml"))
+                             if (re.fullmatch(r"\d+", name)
+                                 or name.lower().endswith(".eml"))
+                             and _newer_than(Path(dirpath) / name, since))
             return total
         if source.type == "thunderbird":
             if root.is_file():
-                return _count_mbox_messages(root)
+                return _count_mbox_messages(root) if _newer_than(root, since) else 0
             skip_ext = {".msf", ".dat", ".json", ".sqlite", ".mab", ".html",
                         ".css", ".js", ".ini", ".log", ".bak", ".tmp"}
             total = 0
             for dirpath, dirnames, filenames in os.walk(root):
                 directory = Path(dirpath)
                 if directory.name in ("cur", "new"):
-                    total += len(filenames)
+                    total += sum(1 for name in filenames
+                                 if _newer_than(directory / name, since))
                     dirnames[:] = []
                     continue
                 for name in filenames:
                     path = directory / name
                     if path.suffix.lower() in skip_ext:
                         continue
-                    if path.suffix == "" or path.suffix.lower() in (".mbox", ".mbx"):
+                    if (path.suffix == "" or path.suffix.lower() in (".mbox", ".mbx")) \
+                            and _newer_than(path, since):
                         total += _count_mbox_messages(path)
             return total
         if source.type == "becky":
@@ -882,7 +906,8 @@ def count_source_messages(source: Source) -> int | None:
                 dirnames[:] = [d for d in dirnames
                                if d.lower() not in _BECKY_SKIP_DIRS]
                 for name in filenames:
-                    if name.lower().endswith(".bmf"):
+                    if name.lower().endswith(".bmf") and _newer_than(
+                            Path(dirpath) / name, since):
                         data = (Path(dirpath) / name).read_bytes()
                         total += data.count(b"\n.\r\n") + data.count(b"\n.\n")
             return total
@@ -890,7 +915,10 @@ def count_source_messages(source: Source) -> int | None:
             if root.is_dir():
                 return sum(1 for _dp, _dn, filenames in os.walk(root)
                            for name in filenames
-                           if name.lower().endswith((".eml", ".msg")))
+                           if name.lower().endswith((".eml", ".msg"))
+                           and _newer_than(Path(_dp) / name, since))
+            if not _newer_than(root, since):
+                return 0
             pst = _open_pst(root)
             try:
                 return sum(1 for _ in _walk_pst_folder(
@@ -1199,9 +1227,17 @@ class Store:
         return False
 
     # -- scanning ---------------------------------------------------------
-    def scan_source(self, source: Source, progress=None) -> dict:
+    def scan_source(self, source: Source, progress=None,
+                    quick: bool = False) -> dict:
         scanner = SCANNERS[source.type]
-        total = count_source_messages(source)
+        since = None
+        if quick and source.last_scan_at:
+            try:
+                since = (datetime.fromisoformat(source.last_scan_at).timestamp()
+                         - 120)
+            except ValueError:
+                since = None
+        total = count_source_messages(source, since=since)
         if progress is not None:
             progress(source.name, 0, total)
         errors: list[str] = []
@@ -1209,7 +1245,7 @@ class Store:
         seen_locations: set[tuple[int, str, str]] = set()
         started = now_iso()
         try:
-            iterator = scanner(source, errors)
+            iterator = scanner(source, errors, since=since)
             for item in iterator:
                 try:
                     parsed = item.parsed if item.parsed is not None else parse_raw_mail(item.raw or b"")
@@ -1247,7 +1283,7 @@ class Store:
             errors.append(str(exc))
         missing = 0
         with self.lock:
-            rows = self.conn.execute(
+            rows = [] if since is not None else self.conn.execute(
                 "SELECT id, message_id, folder_path, container FROM locations "
                 "WHERE source_id = ? AND present = 1", (source.id,)).fetchall()
             for row in rows:
@@ -1259,17 +1295,19 @@ class Store:
             result = (f"検出 {fmt_num(found)} 通 / 新規 {fmt_num(new_messages)} 通 / "
                       f"既存 {fmt_num(updated)} 通 / "
                       f"見つからなくなった場所 {fmt_num(missing)} 件")
+            if since is not None:
+                result = "クイックスキャン: " + result
             if errors:
                 result += f" / エラー {len(errors)} 件: " + "; ".join(errors[:5])
             self.conn.execute(
                 "UPDATE sources SET last_scan_at = ?, last_scan_result = ? WHERE id = ?",
-                (now_iso(), result, source.id))
+                (started, result, source.id))
             self.conn.commit()
         return {"source": source.name, "found": found, "new": new_messages,
                 "updated": updated, "missing_locations": missing, "errors": errors}
 
-    def scan_all(self, progress=None) -> list[dict]:
-        return [self.scan_source(s, progress=progress)
+    def scan_all(self, progress=None, quick: bool = False) -> list[dict]:
+        return [self.scan_source(s, progress=progress, quick=quick)
                 for s in self.list_sources() if s.enabled]
 
     def _upsert_message(self, identity: str, thread: str, content_hash: str,
@@ -1726,7 +1764,7 @@ class App:
                            "elapsed_text": "0秒"}
         self.scan_lock = threading.Lock()
 
-    def start_scan(self, source_id: int = 0) -> bool:
+    def start_scan(self, source_id: int = 0, quick: bool = False) -> bool:
         with self.scan_lock:
             if self.scan_state["running"]:
                 return False
@@ -1756,10 +1794,11 @@ class App:
             try:
                 if source_id:
                     source = self.store.get_source(source_id)
-                    results = ([self.store.scan_source(source, progress=progress)]
+                    results = ([self.store.scan_source(
+                        source, progress=progress, quick=quick)]
                                if source else [])
                 else:
-                    results = self.store.scan_all(progress=progress)
+                    results = self.store.scan_all(progress=progress, quick=quick)
                 summary = " / ".join(
                     f"{r['source']}: 検出{fmt_num(r['found'])} "
                     f"新規{fmt_num(r['new'])}" for r in results)
@@ -2150,6 +2189,11 @@ def make_handler(app: App):
  <input type="hidden" name="csrf" value="{app.csrf}">
  <button type="submit" class="sub">全ソースを再スキャン</button>
 </form>
+<form method="post" action="/scan" class="inline">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ <input type="hidden" name="quick" value="1">
+ <button type="submit" class="sub">クイックスキャン</button>
+</form>
 <span class="small">メールソフト側でサブフォルダへ移動したメールは、再スキャンで自動追従します。</span>
 <p>{pager}</p>
 <form method="post" action="/cases/bulk-status">
@@ -2294,6 +2338,11 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
 <input type="hidden" name="csrf" value="{app.csrf}">
 <input type="hidden" name="source_id" value="{source.id}">
 <button type="submit" class="sub">スキャン</button></form>
+<form method="post" action="/scan" class="inline">
+<input type="hidden" name="csrf" value="{app.csrf}">
+<input type="hidden" name="source_id" value="{source.id}">
+<input type="hidden" name="quick" value="1">
+<button type="submit" class="sub">クイック</button></form>
 <form method="post" action="/sources/{source.id}/delete" class="inline"
  onsubmit="return confirm('このソースを削除しますか? 案件データは残ります。')">
 <input type="hidden" name="csrf" value="{app.csrf}">
@@ -2440,7 +2489,8 @@ CIDR表記（例: 192.168.1.0/24）も使えます。追加・削除のうち、
                 return
             path = urllib.parse.urlparse(self.path).path
             if path == "/scan":
-                app.start_scan(int(form.get("source_id") or 0))
+                app.start_scan(int(form.get("source_id") or 0),
+                               quick=form.get("quick") == "1")
                 self.redirect("/sources")
             elif path == "/sources/add":
                 try:
@@ -2791,7 +2841,9 @@ def main(argv: list[str] | None = None) -> int:
                               help="(互換用。既定で開きません)")
     serve_parser.add_argument("--no-tray", action="store_true",
                               help="システムトレイアイコンを表示しない")
-    sub.add_parser("scan", help="全ソースをスキャン")
+    scan_parser = sub.add_parser("scan", help="全ソースをスキャン")
+    scan_parser.add_argument("--quick", action="store_true",
+                             help="前回スキャン以降に更新されたファイルだけ")
     add_parser = sub.add_parser("add-source", help="メールソースを追加")
     add_parser.add_argument("--type", required=True, choices=list(SOURCE_TYPES))
     add_parser.add_argument("--path", required=True)
@@ -2827,7 +2879,7 @@ def main(argv: list[str] | None = None) -> int:
               open_browser=getattr(args, "open_browser", False),
               use_tray=not getattr(args, "no_tray", False))
     elif command == "scan":
-        for result in store.scan_all():
+        for result in store.scan_all(quick=args.quick):
             print(f"{result['source']}: 検出 {result['found']} / 新規 {result['new']} / "
                   f"既存 {result['updated']} / 見つからなくなった場所 "
                   f"{result['missing_locations']}")
