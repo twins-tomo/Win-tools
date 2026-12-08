@@ -52,7 +52,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -1091,6 +1091,16 @@ class Store:
         self.db_path = self.data_dir / "mail_cases.sqlite3"
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        self.conn.create_function(
+            "REGEXP", 2,
+            lambda pat, val: 1 if val and re.search(pat, val) else 0)
+        self.conn.create_function(
+            "REGEXPI", 2,
+            lambda pat, val: 1 if val and re.search(pat, val, re.I) else 0)
+        self.conn.create_function(
+            "PYCONTAINS", 3,
+            lambda val, needle, cs: 1 if val and (
+                needle in val if cs else needle.lower() in val.lower()) else 0)
         self.lock = threading.RLock()
         with self.lock:
             self.conn.executescript(SCHEMA)
@@ -1387,6 +1397,93 @@ class Store:
             params.extend(message_ids)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         return where, params
+
+    def search_cases(self, cond: dict, limit: int = 500):
+        """Advanced search. cond keys: keyword, subject, sender, recipients,
+        body, attachment, folder, date_from, date_to, status,
+        has_attachment, only_new, only_missing, joiner ('AND'/'OR'),
+        regex (bool), case_sensitive (bool). Returns case rows with
+        match_count. Raises ValueError on a bad regex."""
+        use_regex = bool(cond.get("regex"))
+        case_sensitive = bool(cond.get("case_sensitive"))
+
+        def expr(column: str, value: str):
+            if use_regex:
+                try:
+                    re.compile(value)
+                except re.error as exc:
+                    raise ValueError(f"正規表現が不正です: {exc}") from exc
+                func = "REGEXP" if case_sensitive else "REGEXPI"
+                return f"{func}(?, {column})", [value]
+            return (f"PYCONTAINS({column}, ?, ?)",
+                    [value, 1 if case_sensitive else 0])
+
+        field_map = {
+            "subject": "m.subject",
+            "sender": "m.sender",
+            "recipients": "m.recipients",
+            "body": "m.body_text",
+            "attachment": "m.attachments_json",
+        }
+        parts: list[str] = []
+        params: list = []
+        keyword = (cond.get("keyword") or "").strip()
+        if keyword:
+            kw_parts, kw_params = [], []
+            for column in ("m.subject", "m.sender", "m.recipients",
+                           "m.body_text"):
+                e, p = expr(column, keyword)
+                kw_parts.append(e)
+                kw_params.extend(p)
+            parts.append("(" + " OR ".join(kw_parts) + ")")
+            params.extend(kw_params)
+        for key, column in field_map.items():
+            value = (cond.get(key) or "").strip()
+            if value:
+                e, p = expr(column, value)
+                parts.append(e)
+                params.extend(p)
+        folder = (cond.get("folder") or "").strip()
+        if folder:
+            e, p = expr("l.folder_path", folder)
+            parts.append(
+                "EXISTS (SELECT 1 FROM locations l "
+                f"WHERE l.message_id = m.id AND {e})")
+            params.extend(p)
+
+        joiner = "OR" if cond.get("joiner") == "OR" else "AND"
+        where = []
+        if parts:
+            where.append("(" + f" {joiner} ".join(parts) + ")")
+        if cond.get("date_from"):
+            where.append("m.date_iso >= ?")
+            params.append(cond["date_from"])
+        if cond.get("date_to"):
+            where.append("m.date_iso < date(?, '+1 day')")
+            params.append(cond["date_to"])
+        if cond.get("status"):
+            where.append("c.status = ?")
+            params.append(cond["status"])
+        if cond.get("has_attachment"):
+            where.append("m.attachments_json != '[]'")
+        if cond.get("only_new"):
+            where.append("c.new_flag = 1")
+        if cond.get("only_missing"):
+            where.append(
+                "NOT EXISTS (SELECT 1 FROM locations l "
+                "WHERE l.message_id = m.id AND l.present = 1)")
+        sql = """
+            SELECT c.*, COUNT(DISTINCT m.id) AS match_count,
+                   (SELECT COUNT(*) FROM messages mm
+                    WHERE mm.case_id = c.id) AS message_count
+            FROM cases c JOIN messages m ON m.case_id = c.id
+        """
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += (" GROUP BY c.id ORDER BY c.last_message_at DESC LIMIT ?")
+        params.append(limit)
+        with self.lock:
+            return self.conn.execute(sql, params).fetchall()
 
     def count_cases(self, query: str = "", status: str = "", source_id: int = 0,
                     folder: str = "", only_new: bool = False,
@@ -1769,6 +1866,8 @@ def make_handler(app: App):
             params = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
             if path == "/":
                 self.view_cases(params)
+            elif path == "/search":
+                self.view_search(params)
             elif path == "/sources":
                 self.view_sources(params)
             elif path == "/access":
@@ -1789,6 +1888,93 @@ def make_handler(app: App):
                 self.download_raw(int(path.split("/")[2]))
             else:
                 self.send_html(self.page("404", "<div class='card'>見つかりません。</div>"), 404)
+
+        def view_search(self, params: dict):
+            fields = [
+                ("keyword", "全体（件名・差出人・宛先・本文）"),
+                ("subject", "件名"),
+                ("sender", "差出人"),
+                ("recipients", "宛先"),
+                ("body", "本文"),
+                ("attachment", "添付ファイル名"),
+                ("folder", "フォルダ名"),
+            ]
+            cond = {key: params.get(key, "") for key, _ in fields}
+            cond.update({
+                "date_from": params.get("date_from", ""),
+                "date_to": params.get("date_to", ""),
+                "status": params.get("status", ""),
+                "has_attachment": params.get("has_attachment") == "1",
+                "only_new": params.get("only_new") == "1",
+                "only_missing": params.get("only_missing") == "1",
+                "joiner": params.get("joiner", "AND"),
+                "regex": params.get("regex") == "1",
+                "case_sensitive": params.get("case_sensitive") == "1",
+            })
+            searched = params.get("run") == "1"
+            results_html = ""
+            if searched:
+                try:
+                    rows = store.search_cases(cond)
+                except ValueError as exc:
+                    results_html = f"<p class='warn'>{esc(str(exc))}</p>"
+                    rows = []
+                if rows:
+                    trs = "".join(
+                        f"<tr><td><a href='/case/{r['id']}'>{esc(r['title'])}</a></td>"
+                        f"<td>{esc(r['status'])}</td>"
+                        f"<td>{fmt_num(r['match_count'])} 通一致 / "
+                        f"全 {fmt_num(r['message_count'])} 通</td>"
+                        f"<td>{esc(format_date(r['last_message_at'] or ''))}</td></tr>"
+                        for r in rows)
+                    results_html += (
+                        f"<p>{fmt_num(len(rows))} 件の案件が一致しました"
+                        + ("（上限500件）" if len(rows) >= 500 else "") + "</p>"
+                        "<table><tr><th>案件</th><th>ステータス</th>"
+                        "<th>一致</th><th>最新日時</th></tr>"
+                        + trs + "</table>")
+                elif not results_html:
+                    results_html = "<p>一致する案件はありませんでした。</p>"
+
+            def text_input(key, label):
+                return (f"<label>{label} <input name='{key}' size='40' "
+                        f"value=\"{esc(params.get(key, ''))}\"></label>")
+
+            def check(key, label):
+                mark = " checked" if params.get(key) == "1" else ""
+                return (f"<label><input type='checkbox' name='{key}' "
+                        f"value='1'{mark}> {label}</label>")
+
+            status_options = "<option value=''>すべてのステータス</option>" + "".join(
+                f"<option{' selected' if cond['status'] == s else ''}>{s}</option>"
+                for s in STATUSES)
+            joiner_options = "".join(
+                f"<option value='{v}'{' selected' if cond['joiner'] == v else ''}>"
+                f"{label}</option>"
+                for v, label in (("AND", "すべての条件に一致（AND）"),
+                                 ("OR", "いずれかの条件に一致（OR）")))
+            body = f"""
+<div class="card">
+<h2>詳細検索</h2>
+<form method="get" action="/search">
+<input type="hidden" name="run" value="1">
+<p>{'<br>'.join(text_input(k, label) for k, label in fields)}</p>
+<p><label>日付 <input type="date" name="date_from" value="{esc(cond['date_from'])}">
+ 〜 <input type="date" name="date_to" value="{esc(cond['date_to'])}"></label>
+ <label>ステータス <select name="status">{status_options}</select></label></p>
+<p>{check('has_attachment', '添付ありのみ')} {check('only_new', '新着ありのみ')}
+ {check('only_missing', '原本なしのみ')}</p>
+<p><label>条件の組み合わせ <select name="joiner">{joiner_options}</select></label>
+ {check('regex', '正規表現を使う')} {check('case_sensitive', '大文字小文字を区別')}</p>
+<p><button type="submit">検索</button>
+ <a href="/search">条件をクリア</a> <a href="/">案件一覧へ戻る</a></p>
+</form>
+<p class="small">正規表現は Python 形式です。例: 件名に「請求|見積」、差出人に「@example\\.com$」。
+日付・ステータス・チェック項目は、組み合わせ設定にかかわらず常に AND です。</p>
+{results_html}
+</div>
+"""
+            self.send_html(self.page("詳細検索", body))
 
         def view_cases(self, params: dict):
             query = params.get("q", "")
@@ -1952,7 +2138,7 @@ def make_handler(app: App):
  <label><input type="checkbox" name="missing" value="1"{' checked' if only_missing else ''}> 原本なし</label>
  <label>表示 <select name="page_size">{size_options}</select></label>
  <input type="hidden" name="sort" value="{esc(sort)}">
- <button type="submit">絞り込み</button>
+ <button type="submit">絞り込み</button> <a href="/search">詳細検索</a>
 </form>
 <details class="card"><summary>表示する列を選ぶ</summary>
 <form method="post" action="/settings/columns">
