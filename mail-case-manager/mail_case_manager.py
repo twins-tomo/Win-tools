@@ -13,7 +13,10 @@ a content hash), so moving a message to a subfolder in the mail client is
 followed automatically: the stored location is updated and the case data
 (status, memo, ...) is kept.
 
-Runs entirely on the local PC: the web UI binds to 127.0.0.1 only.
+Runs entirely on the local PC: by default the web UI binds to 127.0.0.1
+only, so nobody else can reach it.  Extra client IPs can be allow-listed
+(one by one, CIDR allowed); only then does it also listen on the LAN, and
+every request from a non-listed IP is rejected with 403.
 Python 3.10+ standard library only, except Outlook PST/OST reading which
 needs the optional ``pypff`` module (libpff-python / libpff-python-windows)
 and .msg reading which needs the optional ``extract-msg`` package.
@@ -25,6 +28,7 @@ import argparse
 import base64
 import hashlib
 import html
+import ipaddress
 import json
 import mimetypes
 import os
@@ -897,6 +901,12 @@ CREATE TABLE IF NOT EXISTS locations (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_case ON messages(case_id);
 CREATE INDEX IF NOT EXISTS idx_locations_source ON locations(source_id, present);
+CREATE TABLE IF NOT EXISTS allowed_ips (
+    id INTEGER PRIMARY KEY,
+    network TEXT NOT NULL UNIQUE,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -973,6 +983,52 @@ class Store:
             if source.id == source_id:
                 return source
         return None
+
+    # -- allowed client IPs ------------------------------------------------
+    def list_allowed_ips(self) -> list[dict]:
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT * FROM allowed_ips ORDER BY id").fetchall()
+        return [dict(r) for r in rows]
+
+    def add_allowed_ip(self, value: str, note: str = "") -> int:
+        try:
+            network = ipaddress.ip_network(value.strip(), strict=False)
+        except ValueError:
+            raise ValueError(f"IPアドレスとして解釈できません: {value}")
+        if network.prefixlen == 0:
+            raise ValueError("全アドレス許可 (0.0.0.0/0 等) は登録できません")
+        with self.lock:
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO allowed_ips(network, note, created_at) "
+                "VALUES (?, ?, ?)", (str(network), note, now_iso()))
+            self.conn.commit()
+            return int(cur.lastrowid)
+
+    def delete_allowed_ip(self, allowed_id: int) -> None:
+        with self.lock:
+            self.conn.execute("DELETE FROM allowed_ips WHERE id = ?",
+                              (allowed_id,))
+            self.conn.commit()
+
+    def is_ip_allowed(self, client_ip: str) -> bool:
+        try:
+            address = ipaddress.ip_address(client_ip)
+        except ValueError:
+            return False
+        if address.is_loopback:
+            return True
+        for entry in self.list_allowed_ips():
+            network = ipaddress.ip_network(entry["network"])
+            if address.version == network.version and address in network:
+                return True
+        return False
+
+    def has_external_allowed_ip(self) -> bool:
+        for entry in self.list_allowed_ips():
+            if not ipaddress.ip_network(entry["network"]).is_loopback:
+                return True
+        return False
 
     # -- scanning ---------------------------------------------------------
     def scan_source(self, source: Source) -> dict:
@@ -1244,7 +1300,7 @@ class Store:
 
 
 # --------------------------------------------------------------------------
-# Web UI (127.0.0.1 only)
+# Web UI (loopback by default; allow-listed IPs only otherwise)
 # --------------------------------------------------------------------------
 
 CSS = """
@@ -1333,10 +1389,12 @@ def make_handler(app: App):
 
         def page(self, title: str, content: str) -> str:
             stats = store.stats()
+            access_link = (" &nbsp; <a href=\"/access\">アクセス許可IP</a>"
+                           if self.is_loopback_client() else "")
             return f"""<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
 <title>{esc(title)} - {APP_NAME}</title><style>{CSS}</style></head><body>
 <header><a href="/">{APP_NAME}</a><nav>
-<a href="/">案件一覧</a> &nbsp; <a href="/sources">メールソース</a></nav>
+<a href="/">案件一覧</a> &nbsp; <a href="/sources">メールソース</a>{access_link}</nav>
 <span class="small" style="color:#cdd8ea">未完了 {stats['open_cases']} 件 /
 新着あり {stats['new_cases']} 件 / 期限超過 {stats['overdue']} 件 /
 メール {stats['messages']} 通</span></header>
@@ -1351,8 +1409,33 @@ def make_handler(app: App):
         def check_csrf(self, form: dict) -> bool:
             return secrets.compare_digest(form.get("csrf", ""), app.csrf)
 
+        def client_ip(self) -> str:
+            return self.client_address[0] if self.client_address else ""
+
+        def is_loopback_client(self) -> bool:
+            try:
+                return ipaddress.ip_address(self.client_ip()).is_loopback
+            except ValueError:
+                return False
+
+        def guard_access(self) -> bool:
+            """Default-deny: only loopback and allow-listed IPs may proceed."""
+            if store.is_ip_allowed(self.client_ip()):
+                return True
+            body = "403 Forbidden: このIPアドレスからのアクセスは許可されていません。"
+            data = body.encode("utf-8")
+            self.send_response(403)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            self.close_connection = True
+            return False
+
         # -- GET ------------------------------------------------------------
         def do_GET(self):
+            if not self.guard_access():
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             params = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
@@ -1360,6 +1443,8 @@ def make_handler(app: App):
                 self.view_cases(params)
             elif path == "/sources":
                 self.view_sources(params)
+            elif path == "/access":
+                self.view_access(params)
             elif path == "/api/scan-status":
                 data = json.dumps(app.scan_state, ensure_ascii=False).encode("utf-8")
                 self.send_response(200)
@@ -1562,6 +1647,43 @@ if ({'true' if app.scan_state['running'] else 'false'}) poll();
 </script>"""
             self.send_html(self.page("メールソース", content))
 
+        def view_access(self, params: dict):
+            if not self.is_loopback_client():
+                self.send_html(self.page(
+                    "アクセス許可IP",
+                    "<div class='card'>この画面はこのPCからだけ開けます。</div>"), 403)
+                return
+            entries = store.list_allowed_ips()
+            rows = []
+            for entry in entries:
+                rows.append(f"""
+<tr><td>{esc(entry['network'])}</td><td>{esc(entry['note'])}</td>
+<td>{esc(format_date(entry['created_at']))}</td>
+<td><form method="post" action="/access/{entry['id']}/delete" class="inline"
+ onsubmit="return confirm('このIPの許可を取り消しますか?')">
+<input type="hidden" name="csrf" value="{app.csrf}">
+<button type="submit" class="sub">削除</button></form></td></tr>""")
+            error = params.get("error", "")
+            error_note = (f"<div class='card'>{esc(error)}</div>" if error else "")
+            content = f"""
+{error_note}
+<div class="card"><h3 style="margin-top:0">アクセス許可IP</h3>
+<p class="small">既定では、このPC（127.0.0.1）以外からのアクセスはすべて遮断されます。
+別のPCやスマホから開きたい場合だけ、その端末のIPアドレスをここに追加してください。
+CIDR表記（例: 192.168.1.0/24）も使えます。追加・削除のうち、外部IPの追加は
+アプリの再起動後に有効になります（削除は即時有効）。
+許可したIPからは認証なしで開けるようになるため、信頼できる端末だけを登録してください。</p>
+<form method="post" action="/access/add">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ <label>IPアドレス <input name="network" placeholder="例: 192.168.1.10" size="24" required></label>
+ <label>メモ <input name="note" placeholder="例: ノートPC" size="24"></label>
+ <button type="submit">追加</button>
+</form></div>
+<table><tr><th>許可IP / ネットワーク</th><th>メモ</th><th>追加日</th><th>操作</th></tr>
+{''.join(rows) if rows else '<tr><td colspan="4">許可IPはありません（このPCからのみ開けます）。</td></tr>'}
+</table>"""
+            self.send_html(self.page("アクセス許可IP", content))
+
         def download_attachment(self, message_id: int, index: int):
             locations = [loc for loc in store.message_locations(message_id) if loc["present"]]
             result = None
@@ -1610,6 +1732,8 @@ if ({'true' if app.scan_state['running'] else 'false'}) poll();
 
         # -- POST -----------------------------------------------------------
         def do_POST(self):
+            if not self.guard_access():
+                return
             form = self.read_form()
             if not self.check_csrf(form):
                 self.send_html(self.page("エラー", "<div class='card'>不正なリクエストです。</div>"), 403)
@@ -1634,6 +1758,22 @@ if ({'true' if app.scan_state['running'] else 'false'}) poll();
                                   form.get("priority", ""), form.get("due_date", ""),
                                   form.get("memo", ""), form.get("tags", ""))
                 self.redirect(f"/case/{case_id}")
+            elif path == "/access/add":
+                if not self.is_loopback_client():
+                    self.send_html(self.page("エラー", "<div class='card'>この操作はこのPCからだけできます。</div>"), 403)
+                    return
+                try:
+                    store.add_allowed_ip(form.get("network", ""),
+                                         form.get("note", ""))
+                    self.redirect("/access")
+                except ValueError as exc:
+                    self.redirect("/access?error=" + urllib.parse.quote(str(exc)))
+            elif re.fullmatch(r"/access/\d+/delete", path):
+                if not self.is_loopback_client():
+                    self.send_html(self.page("エラー", "<div class='card'>この操作はこのPCからだけできます。</div>"), 403)
+                    return
+                store.delete_allowed_ip(int(path.split("/")[2]))
+                self.redirect("/access")
             else:
                 self.send_html(self.page("404", "<div class='card'>見つかりません。</div>"), 404)
 
@@ -1642,9 +1782,17 @@ if ({'true' if app.scan_state['running'] else 'false'}) poll();
 
 def serve(store: Store, port: int, open_browser: bool = True) -> None:
     app = App(store)
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(app))
+    # Default-deny: listen on loopback only unless an external IP is
+    # allow-listed; even then, non-listed IPs get 403 on every request.
+    bind_host = "0.0.0.0" if store.has_external_allowed_ip() else "127.0.0.1"
+    server = ThreadingHTTPServer((bind_host, port), make_handler(app))
     url = f"http://127.0.0.1:{port}/"
     print(f"{APP_NAME} {VERSION}: {url} (Ctrl+C で終了)")
+    if bind_host == "0.0.0.0":
+        allowed = ", ".join(e["network"] for e in store.list_allowed_ips())
+        print(f"許可IPのみアクセス可: {allowed}（それ以外は403）")
+    else:
+        print("このPCからのみアクセス可（許可IPを追加すると再起動後に有効）")
     print(f"データフォルダ: {store.data_dir}")
     if open_browser:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
@@ -1675,6 +1823,12 @@ def main(argv: list[str] | None = None) -> int:
     add_parser.add_argument("--name", default="")
     sub.add_parser("list-sources", help="メールソース一覧")
     sub.add_parser("stats", help="件数を表示")
+    allow_parser = sub.add_parser("allow-ip", help="アクセスを許可するIPを追加")
+    allow_parser.add_argument("network", help="IPアドレスまたはCIDR (例: 192.168.1.10)")
+    allow_parser.add_argument("--note", default="")
+    sub.add_parser("list-allowed-ips", help="許可IP一覧")
+    remove_parser = sub.add_parser("remove-allowed-ip", help="許可IPを削除")
+    remove_parser.add_argument("id", type=int)
     args = parser.parse_args(argv)
 
     data_dir = Path(args.data_dir).expanduser() if args.data_dir else default_data_dir()
@@ -1700,6 +1854,22 @@ def main(argv: list[str] | None = None) -> int:
     elif command == "stats":
         for key, value in store.stats().items():
             print(f"{key}: {value}")
+    elif command == "allow-ip":
+        try:
+            store.add_allowed_ip(args.network, args.note)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(f"許可しました: {args.network}（再起動後に有効）")
+    elif command == "list-allowed-ips":
+        entries = store.list_allowed_ips()
+        if not entries:
+            print("許可IPはありません（このPCからのみアクセス可）")
+        for entry in entries:
+            print(f"{entry['id']}: {entry['network']} {entry['note']}".rstrip())
+    elif command == "remove-allowed-ip":
+        store.delete_allowed_ip(args.id)
+        print(f"削除しました (id={args.id})")
     return 0
 
 
