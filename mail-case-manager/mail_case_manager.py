@@ -52,7 +52,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.3.4"
+VERSION = "0.3.5"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -1299,9 +1299,14 @@ class Store:
                 result = "クイックスキャン: " + result
             if errors:
                 result += f" / エラー {len(errors)} 件: " + "; ".join(errors[:5])
+            # Only advance the quick-scan basis when the scan completed
+            # without errors; otherwise files that could not be read this
+            # time would fall behind the basis and quick scans would skip
+            # them for good.
             self.conn.execute(
                 "UPDATE sources SET last_scan_at = ?, last_scan_result = ? WHERE id = ?",
-                (started, result, source.id))
+                (started if not errors else source.last_scan_at,
+                 result, source.id))
             self.conn.commit()
         return {"source": source.name, "found": found, "new": new_messages,
                 "updated": updated, "missing_locations": missing, "errors": errors}
