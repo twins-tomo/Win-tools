@@ -253,6 +253,28 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertEqual(mcm.decode_modified_utf7("Inbox"), "Inbox")
         self.assertEqual(mcm.decode_modified_utf7("&ZeVnLIqe-"), "日本語")
 
+    def test_broken_iso2022jp_does_not_abort_scan(self):
+        # Truncated ISO-2022-JP sequences (header and body) must decode
+        # with replacement instead of failing the whole scan.
+        mailbox = self.root / "Mail" / "inbox"
+        mailbox.mkdir(parents=True)
+        broken = (
+            b"From: =?ISO-2022-JP?B?GyRCJDMkcyRLJEEkTyU=?= <a@example.jp>\r\n"
+            b"Subject: =?ISO-2022-JP?B?GyRCJDMkcyRLJEEkTyU=?=\r\n"
+            b"Message-ID: <broken@example.jp>\r\n"
+            b"Content-Type: text/plain; charset=iso-2022-jp\r\n"
+            b"\r\n"
+            b"\x1b$B$3$s$K$A$O%\r\n"
+        )
+        (mailbox / "1").write_bytes(broken)
+        (mailbox / "2").write_bytes(make_mail(
+            "ok@example.jp", "通常メール", "本文です"))
+        source_id = self.store.add_source("Sylpheed", "sylpheed",
+                                          str(self.root / "Mail"))
+        result = self.store.scan_source(self.store.get_source(source_id))
+        self.assertEqual(result["found"], 2)
+        self.assertEqual(result["errors"], [])
+
     def test_ip_allowlist_default_deny(self):
         # Loopback is always allowed; everyone else is denied by default.
         self.assertTrue(self.store.is_ip_allowed("127.0.0.1"))
