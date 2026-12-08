@@ -358,6 +358,24 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertRegex(mcm.format_date("2026-12-08T04:40:00+00:00"),
                          r"^2026年12月8日 \d+時40分$")
 
+    def test_advanced_search_with_regex(self):
+        mailbox = self.root / "sylpheed"
+        inbox = mailbox / "inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "1").write_bytes(make_mail(
+            "s1@example.jp", "見積の確認", "本文です、確認ください"))
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        rows = self.store.search_cases({"subject": "見積|請求", "regex": True})
+        self.assertTrue(rows)
+        rows = self.store.search_cases(
+            {"sender": "sender@", "body": "確認", "joiner": "AND"})
+        self.assertTrue(rows)
+        rows = self.store.search_cases({"subject": "存在しない件名xyz"})
+        self.assertEqual(rows, [])
+        with self.assertRaises(ValueError):
+            self.store.search_cases({"subject": "(", "regex": True})
+
 
 if __name__ == "__main__":
     unittest.main()
