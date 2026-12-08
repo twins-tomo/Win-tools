@@ -31,10 +31,11 @@ Sylpheed / Thunderbird / Becky! / Outlook に取り込み済みのメールを�
 
 ## 制限（先に書いておきます）
 
-- Outlook の PST/OST を読むには任意ライブラリ `pypff` が必要です
-  （Windows: `pip install libpff-python-windows`）。
-  `.msg` ファイルには `extract-msg` が必要です（`pip install extract-msg`）。
-  それ以外の3ソフトは Python 標準ライブラリだけで動きます。
+- Outlook の PST/OST を読むには任意ライブラリ `pypff` が必要です。
+  同梱Pythonへ入れる場合は
+  `powershell -ExecutionPolicy Bypass -File Setup-MailCaseManager.ps1 -WithOutlookPst`
+  を実行してください（pip と `libpff-python-windows`、`extract-msg` を追加します）。
+  それ以外の3ソフトは標準ライブラリだけで動きます。
 - 新しい Outlook（Microsoft Store版）は PST を持たないため対象外です。
   従来の Outlook（classic）の PST/OST を指定してください。
 - 参照形式のため、メールソフト側で原本を削除すると添付は開けなくなります
@@ -48,10 +49,13 @@ Sylpheed / Thunderbird / Becky! / Outlook に取り込み済みのメールを�
 
 ## 使い方
 
-前提: Python 3.10 以上。
+前提: なし（Pythonの事前インストールは不要です）。
 
-1. `MailCaseManager.bat` をダブルクリックする
-   （または `python mail_case_manager.py serve`）。
+1. `MailCaseManager.bat` をダブルクリックする。
+   初回だけ、公式の埋め込み版Python（3.13.17、約11MB）を python.org から
+   ダウンロードしてSHA256を検証し、フォルダ内の `python\` へ展開します
+   （初回のみインターネット接続が必要。システムへのインストールはしません）。
+   2回目以降はその同梱Pythonでそのまま起動します。
 2. ブラウザで `http://127.0.0.1:8765/` が開きます。
 3. 「メールソース」画面で、使っているメールソフトのフォルダを追加します。
 4. 「スキャン」を押すと取り込まれ、案件一覧に表示されます。
@@ -61,13 +65,16 @@ Sylpheed / Thunderbird / Becky! / Outlook に取り込み済みのメールを�
 データはスクリプト隣の `data/` フォルダ（SQLite）に保存されます。
 フォルダごとコピーすればバックアップ・移行できます。
 
-コマンドラインでも操作できます。
+コマンドラインでも操作できます（同梱Pythonを使う場合）。
 
 ```
-python mail_case_manager.py add-source --type sylpheed --path "C:\path\to\Mail" --name 仕事用
-python mail_case_manager.py scan
-python mail_case_manager.py stats
+python\python.exe mail_case_manager.py add-source --type sylpheed --path "C:\path\to\Mail" --name 仕事用
+python\python.exe mail_case_manager.py scan
+python\python.exe mail_case_manager.py stats
 ```
+
+システムにPython 3.10以上が入っている場合は、そちらで
+`python mail_case_manager.py serve` と起動することもできます。
 
 ## テスト
 

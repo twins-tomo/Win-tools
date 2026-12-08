@@ -1,3 +1,6 @@
 data/
+python/
+python.backup/
+python.setup-tmp/
 __pycache__/
 *.sqlite3
