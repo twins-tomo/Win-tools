@@ -52,7 +52,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -2212,11 +2212,15 @@ def run_tray_icon(url: str, on_exit) -> bool:
     WM_TRAY = WM_USER + 1
     WM_RBUTTONUP = 0x0205
     WM_LBUTTONDBLCLK = 0x0203
+    WM_LBUTTONUP = 0x0202
+    NIN_BALLOONUSERCLICK = 0x0405
+    NIM_MODIFY = 1
+    NIF_INFO = 0x10
     WM_COMMAND = 0x0111
     WM_DESTROY = 0x0002
     NIM_ADD, NIM_DELETE = 0, 2
     NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x01, 0x02, 0x04
-    ID_OPEN, ID_EXIT = 1001, 1002
+    ID_OPEN, ID_EXIT, ID_COPY = 1001, 1002, 1003
 
     class NOTIFYICONDATA(ctypes.Structure):
         _fields_ = [
@@ -2248,6 +2252,34 @@ def run_tray_icon(url: str, on_exit) -> bool:
         wintypes.WPARAM, wintypes.LPARAM)
     state = {"hwnd": None, "nid": None}
 
+    def show_balloon(title: str, text: str):
+        nid = state.get("nid")
+        if nid is None:
+            return
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO
+        nid.szInfoTitle = title
+        nid.szInfo = text
+        nid.dwInfoFlags = 0x01  # NIIF_INFO
+        shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+
+    def copy_url_to_clipboard():
+        CF_UNICODETEXT = 13
+        GMEM_MOVEABLE = 0x0002
+        if not user32.OpenClipboard(state["hwnd"]):
+            return False
+        try:
+            user32.EmptyClipboard()
+            data = (url + "\0").encode("utf-16-le")
+            handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+            if not handle:
+                return False
+            ptr = kernel32.GlobalLock(handle)
+            ctypes.memmove(ptr, data, len(data))
+            kernel32.GlobalUnlock(handle)
+            return bool(user32.SetClipboardData(CF_UNICODETEXT, handle))
+        finally:
+            user32.CloseClipboard()
+
     def cleanup():
         if state["nid"] is not None:
             shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(state["nid"]))
@@ -2255,11 +2287,17 @@ def run_tray_icon(url: str, on_exit) -> bool:
 
     def wnd_proc(hwnd, msg, wparam, lparam):
         if msg == WM_TRAY:
-            if lparam == WM_LBUTTONDBLCLK:
+            if lparam == NIN_BALLOONUSERCLICK:
                 webbrowser.open(url)
+            elif lparam == WM_LBUTTONDBLCLK:
+                webbrowser.open(url)
+            elif lparam == WM_LBUTTONUP:
+                if copy_url_to_clipboard():
+                    show_balloon(APP_NAME, f"URLをコピーしました: {url}")
             elif lparam == WM_RBUTTONUP:
                 menu = user32.CreatePopupMenu()
                 user32.AppendMenuW(menu, 0, ID_OPEN, "画面を開く")
+                user32.AppendMenuW(menu, 0, ID_COPY, "URLをコピー")
                 user32.AppendMenuW(menu, 0, ID_EXIT, "終了")
                 point = wintypes.POINT()
                 user32.GetCursorPos(ctypes.byref(point))
@@ -2271,6 +2309,9 @@ def run_tray_icon(url: str, on_exit) -> bool:
         if msg == WM_COMMAND:
             if wparam == ID_OPEN:
                 webbrowser.open(url)
+            elif wparam == ID_COPY:
+                if copy_url_to_clipboard():
+                    show_balloon(APP_NAME, f"URLをコピーしました: {url}")
             elif wparam == ID_EXIT:
                 cleanup()
                 user32.PostQuitMessage(0)
@@ -2308,6 +2349,7 @@ def run_tray_icon(url: str, on_exit) -> bool:
     state["nid"] = nid
     if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
         return False
+    show_balloon(APP_NAME, f"起動しました。クリックで画面を開きます: {url}")
     msg = wintypes.MSG()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
         user32.TranslateMessage(ctypes.byref(msg))
@@ -2316,7 +2358,7 @@ def run_tray_icon(url: str, on_exit) -> bool:
     return True
 
 
-def serve(store: Store, port: int, open_browser: bool = True,
+def serve(store: Store, port: int, open_browser: bool = False,
           use_tray: bool = True) -> None:
     app = App(store)
     # Default-deny: listen on loopback only unless an external IP is
@@ -2368,7 +2410,10 @@ def main(argv: list[str] | None = None) -> int:
     serve_parser = sub.add_parser("serve", help="ローカルWeb画面を起動")
     serve_parser.add_argument("--port", type=int, default=None,
                               help="ポート番号（既定: 設定値または39187）")
-    serve_parser.add_argument("--no-browser", action="store_true")
+    serve_parser.add_argument("--open-browser", action="store_true",
+                              help="起動時にブラウザで画面を開く")
+    serve_parser.add_argument("--no-browser", action="store_true",
+                              help="(互換用。既定で開きません)")
     serve_parser.add_argument("--no-tray", action="store_true",
                               help="システムトレイアイコンを表示しない")
     sub.add_parser("scan", help="全ソースをスキャン")
@@ -2404,7 +2449,7 @@ def main(argv: list[str] | None = None) -> int:
             if not (1024 <= port <= 65535):
                 port = DEFAULT_PORT
         serve(store, port,
-              open_browser=not getattr(args, "no_browser", False),
+              open_browser=getattr(args, "open_browser", False),
               use_tray=not getattr(args, "no_tray", False))
     elif command == "scan":
         for result in store.scan_all():
