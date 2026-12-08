@@ -253,6 +253,31 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertEqual(mcm.decode_modified_utf7("Inbox"), "Inbox")
         self.assertEqual(mcm.decode_modified_utf7("&ZeVnLIqe-"), "日本語")
 
+    def test_ip_allowlist_default_deny(self):
+        # Loopback is always allowed; everyone else is denied by default.
+        self.assertTrue(self.store.is_ip_allowed("127.0.0.1"))
+        self.assertTrue(self.store.is_ip_allowed("::1"))
+        self.assertFalse(self.store.is_ip_allowed("192.168.1.10"))
+        self.assertFalse(self.store.has_external_allowed_ip())
+
+        self.store.add_allowed_ip("192.168.1.10", "ノートPC")
+        self.store.add_allowed_ip("10.0.0.0/24")
+        self.assertTrue(self.store.is_ip_allowed("192.168.1.10"))
+        self.assertTrue(self.store.is_ip_allowed("10.0.0.55"))
+        self.assertFalse(self.store.is_ip_allowed("192.168.1.11"))
+        self.assertFalse(self.store.is_ip_allowed("10.0.1.55"))
+        self.assertTrue(self.store.has_external_allowed_ip())
+
+        # Whole-internet and garbage entries are rejected.
+        with self.assertRaises(ValueError):
+            self.store.add_allowed_ip("0.0.0.0/0")
+        with self.assertRaises(ValueError):
+            self.store.add_allowed_ip("not-an-ip")
+
+        entry = self.store.list_allowed_ips()[0]
+        self.store.delete_allowed_ip(int(entry["id"]))
+        self.assertFalse(self.store.is_ip_allowed("192.168.1.10"))
+
 
 if __name__ == "__main__":
     unittest.main()
