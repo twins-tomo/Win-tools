@@ -394,6 +394,12 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertEqual(result["new"], 1)
         self.assertEqual(result["missing_locations"], 0)
 
+    def test_failed_scan_does_not_advance_quick_scan_basis(self):
+        source = self.add("sylpheed", self.root / "missing-mailbox")
+        result = self.store.scan_source(source)
+        self.assertTrue(result["errors"])
+        self.assertIsNone(self.store.get_source(source.id).last_scan_at)
+
 
 if __name__ == "__main__":
     unittest.main()
