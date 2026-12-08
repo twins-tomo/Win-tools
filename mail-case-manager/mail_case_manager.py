@@ -42,6 +42,7 @@ import webbrowser
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email import policy
+from email.header import decode_header
 from email.parser import BytesParser
 from email.utils import getaddresses, parsedate_to_datetime
 from html.parser import HTMLParser
@@ -129,7 +130,40 @@ def decode_bytes(data: bytes, charset: str | None = None) -> str:
             return data.decode(enc)
         except (UnicodeDecodeError, LookupError):
             continue
+    # Broken sequences (e.g. truncated ISO-2022-JP) must never abort a scan.
+    for enc in candidates:
+        try:
+            return data.decode(enc, "replace")
+        except LookupError:
+            continue
     return data.decode("utf-8", "replace")
+
+
+def safe_header_text(msg, name: str) -> str:
+    """Header value as text; broken encoded-words decode with replacement
+    instead of raising (e.g. truncated ISO-2022-JP in Subject/From)."""
+    value = msg.get(name)
+    if value is None:
+        return ""
+    try:
+        return clean_text(str(value))
+    except Exception:
+        pass
+    for key, raw_value in msg.raw_items():
+        if key.lower() != name.lower():
+            continue
+        try:
+            parts = []
+            for chunk, charset in decode_header(raw_value):
+                if isinstance(chunk, bytes):
+                    parts.append(decode_bytes(chunk, charset))
+                else:
+                    parts.append(chunk)
+            return clean_text("".join(parts))
+        except Exception:
+            raw = raw_value.encode("ascii", "surrogateescape")
+            return clean_text(decode_bytes(raw))
+    return ""
 
 
 class _HTMLToText(HTMLParser):
@@ -216,7 +250,10 @@ def _part_text(part) -> str:
             return decode_bytes(content, part.get_content_charset())
     except Exception:
         pass
-    payload = part.get_payload(decode=True)
+    try:
+        payload = part.get_payload(decode=True)
+    except Exception:
+        payload = None
     if payload:
         return decode_bytes(payload, part.get_content_charset())
     raw_payload = part.get_payload()
@@ -226,19 +263,19 @@ def _part_text(part) -> str:
 def parse_raw_mail(raw: bytes) -> ParsedMail:
     msg = BytesParser(policy=policy.default).parsebytes(raw)
     parsed = ParsedMail()
-    parsed.message_id = (extract_message_ids(clean_text(msg.get("Message-ID"))) or [""])[0]
-    parsed.references = extract_message_ids(clean_text(msg.get("References")))
-    in_reply = extract_message_ids(clean_text(msg.get("In-Reply-To")))
+    parsed.message_id = (extract_message_ids(safe_header_text(msg, "Message-ID")) or [""])[0]
+    parsed.references = extract_message_ids(safe_header_text(msg, "References"))
+    in_reply = extract_message_ids(safe_header_text(msg, "In-Reply-To"))
     parsed.in_reply_to = in_reply[0] if in_reply else ""
-    parsed.subject = clean_text(msg.get("Subject")) or "(件名なし)"
-    parsed.sender = clean_text(msg.get("From"))
+    parsed.subject = safe_header_text(msg, "Subject") or "(件名なし)"
+    parsed.sender = safe_header_text(msg, "From")
     recipients = []
     for header in ("To", "Cc"):
-        value = clean_text(msg.get(header))
+        value = safe_header_text(msg, header)
         if value:
             recipients.append(value)
     parsed.recipients = ", ".join(recipients)
-    parsed.date_iso = parse_date(clean_text(msg.get("Date")))
+    parsed.date_iso = parse_date(safe_header_text(msg, "Date"))
 
     plain_parts: list[str] = []
     html_parts: list[str] = []
@@ -250,7 +287,7 @@ def parse_raw_mail(raw: bytes) -> ParsedMail:
         if part.is_multipart():
             continue
         content_type = part.get_content_type()
-        disposition = str(part.get("Content-Disposition") or "").lower()
+        disposition = safe_header_text(part, "Content-Disposition").lower()
         filename = part.get_filename()
         if filename or "attachment" in disposition:
             payload = part.get_payload(decode=True) or b""
@@ -278,7 +315,7 @@ def attachment_bytes_from_raw(raw: bytes, index: int) -> tuple[str, str, bytes] 
     for part in parts:
         if part.is_multipart():
             continue
-        disposition = str(part.get("Content-Disposition") or "").lower()
+        disposition = safe_header_text(part, "Content-Disposition").lower()
         if part.get_filename() or "attachment" in disposition:
             attachments.append(part)
     if index < 0 or index >= len(attachments):
@@ -1040,8 +1077,13 @@ class Store:
         try:
             iterator = scanner(source, errors)
             for item in iterator:
-                parsed = item.parsed if item.parsed is not None else parse_raw_mail(item.raw or b"")
-                identity, thread, content_hash = identity_and_thread(parsed)
+                try:
+                    parsed = item.parsed if item.parsed is not None else parse_raw_mail(item.raw or b"")
+                    identity, thread, content_hash = identity_and_thread(parsed)
+                except Exception as exc:
+                    # One broken message must not abort the whole scan.
+                    errors.append(f"{item.locator.get('path', item.folder_path)}: {exc}")
+                    continue
                 with self.lock:
                     message_id, is_new = self._upsert_message(
                         identity, thread, content_hash, parsed)
