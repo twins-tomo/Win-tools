@@ -340,6 +340,15 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertEqual(self.store.get_setting("page_size"), "50")
         self.assertEqual(self.store.get_setting("missing", "x"), "x")
 
+    def test_fold_quoted_lines(self):
+        body = "reply\n" + "\n".join(f"> quoted {i}" for i in range(6)) + "\nend"
+        folded = mcm.render_body_html(body, True)
+        self.assertIn("<details", folded)
+        self.assertIn("引用 6 行", folded)
+        self.assertNotIn("<details", mcm.render_body_html(body, False))
+        short = "a\n> x\n> y\nb"
+        self.assertNotIn("<details", mcm.render_body_html(short, True))
+
 
 if __name__ == "__main__":
     unittest.main()
