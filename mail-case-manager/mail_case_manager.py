@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -1466,11 +1466,48 @@ pre.body{white-space:pre-wrap;word-break:break-word;background:#fbfcfe;border:1p
 .small{font-size:12px;color:#5a6577}.snippet{color:#5a6577;font-size:13px}
 form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
 label{font-size:13px;color:#3c4657}
+details.quote{margin:6px 0}details.quote summary{cursor:pointer;color:#5a6577;font-size:13px;background:#eef2f8;border:1px solid #dde2ea;border-radius:6px;padding:6px 10px}
 """
 
 
 def esc(value) -> str:
     return html.escape(clean_text(value), quote=True)
+
+
+def render_body_html(body: str, fold_quotes: bool = True) -> str:
+    """Render a message body, folding long quoted (>) blocks into <details>."""
+    if not fold_quotes:
+        return f'<pre class="body">{esc(body)}</pre>'
+    lines = body.split("\n")
+    parts: list[str] = []
+    buf: list[str] = []
+    buf_quoted = None
+
+    def flush():
+        if not buf:
+            return
+        text = "\n".join(buf).strip("\n")
+        if buf_quoted and len(buf) >= 4:
+            parts.append(
+                f'<details class="quote"><summary>引用 {len(buf)} 行'
+                f'（クリックで展開）</summary>'
+                f'<pre class="body">{esc(text)}</pre></details>')
+        elif text.strip():
+            parts.append(f'<pre class="body">{esc(text)}</pre>')
+        buf.clear()
+
+    for line in lines:
+        stripped = line.lstrip()
+        quoted = stripped.startswith(">") or stripped.startswith("＞")
+        if buf_quoted is None or quoted == buf_quoted:
+            buf.append(line)
+            buf_quoted = quoted
+        else:
+            flush()
+            buf.append(line)
+            buf_quoted = quoted
+    flush()
+    return "".join(parts) or '<pre class="body"></pre>'
 
 
 class App:
@@ -1828,6 +1865,7 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
             if case is None:
                 self.send_html(self.page("404", "<div class='card'>案件が見つかりません。</div>"), 404)
                 return
+            fold_quotes = store.get_setting("fold_quotes", "1") == "1"
             messages = store.case_messages(case_id)
             blocks = []
             for message in messages:
@@ -1871,7 +1909,7 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
  日時: {esc(format_date(message['date_iso']))}<br>
  保存場所: {location_text}</span>
  {attachment_links}
- <pre class="body">{esc(body)}</pre>
+ {render_body_html(body, fold_quotes)}
  <span class="small">{esc(body_note)}</span>
 </div>""")
             status_options = "".join(
@@ -1891,6 +1929,13 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
   <label>タグ <input name="tags" value="{esc(case['tags'])}" size="24"></label>
   <p><label>メモ<br><textarea name="memo" rows="4" cols="80">{esc(case['memo'])}</textarea></label></p>
   <button type="submit">保存</button>
+ </form>
+ <form method="post" action="/settings/fold-quotes" class="inline">
+  <input type="hidden" name="csrf" value="{app.csrf}">
+  <input type="hidden" name="next" value="/case/{case_id}">
+  <label><input type="checkbox" name="fold_quotes" value="1"
+   {'checked' if fold_quotes else ''} onchange="this.form.submit()">
+   引用部分を折りたたむ</label>
  </form>
 </div>
 {''.join(blocks)}"""
@@ -2081,6 +2126,11 @@ CIDR表記（例: 192.168.1.0/24）も使えます。追加・削除のうち、
                 self.redirect("/?msg=" + urllib.parse.quote(
                     f"日付条件で {changed} 件のステータスを"
                     f"「{form.get('status', '')}」に変更しました"))
+            elif path == "/settings/fold-quotes":
+                store.set_setting(
+                    "fold_quotes", "1" if form.get("fold_quotes") else "0")
+                nxt = form.get("next", "/")
+                self.redirect(nxt if re.fullmatch(r"/case/\d+", nxt) else "/")
             elif path == "/settings/columns":
                 chosen = [c for c in multi.get("column", []) if c in LIST_COLUMNS]
                 store.set_setting("columns", ",".join(chosen))
