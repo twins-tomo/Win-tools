@@ -300,6 +300,46 @@ class MailCaseManagerTest(unittest.TestCase):
         self.store.delete_allowed_ip(int(entry["id"]))
         self.assertFalse(self.store.is_ip_allowed("192.168.1.10"))
 
+    def test_pagination_bulk_and_settings(self):
+        mailbox = self.root / "sylpheed"
+        inbox = mailbox / "inbox"
+        inbox.mkdir(parents=True)
+        for i in range(25):
+            day = 1 + (i % 25)
+            (inbox / str(i + 1)).write_bytes(make_mail(
+                f"m{i}@example.jp", f"案件{i}", "本文",
+                date=f"Mon, {day} Nov 2026 10:00:00 +0900"))
+        source = self.add("sylpheed", mailbox)
+        progress_calls = []
+        result = self.store.scan_source(
+            source, progress=lambda name, found: progress_calls.append(found))
+        self.assertEqual(result["found"], 25)
+        self.assertTrue(progress_calls)  # progress reported during scan
+        self.assertEqual(self.store.count_cases(), 25)
+        page1 = self.store.list_cases(limit=10, offset=0)
+        page3 = self.store.list_cases(limit=10, offset=20)
+        self.assertEqual(len(page1), 10)
+        self.assertEqual(len(page3), 5)
+        self.assertFalse({int(c["id"]) for c in page1}
+                         & {int(c["id"]) for c in page3})
+        # Bulk update selected cases.
+        ids = [int(c["id"]) for c in page1[:3]]
+        self.assertEqual(self.store.bulk_update_status(ids, "完了"), 3)
+        for case_id in ids:
+            self.assertEqual(self.store.get_case(case_id)["status"], "完了")
+        # Bulk update by date range (latest message date), current-status filter.
+        changed = self.store.bulk_update_status_by_date(
+            "保留", date_from="2026-11-20", current_status="未対応")
+        self.assertGreater(changed, 0)
+        remaining = self.store.count_cases(status="未対応")
+        self.assertEqual(remaining, 25 - 3 - changed)
+        # No date given -> no-op.
+        self.assertEqual(self.store.bulk_update_status_by_date("完了"), 0)
+        # Settings persist.
+        self.store.set_setting("page_size", "50")
+        self.assertEqual(self.store.get_setting("page_size"), "50")
+        self.assertEqual(self.store.get_setting("missing", "x"), "x")
+
 
 if __name__ == "__main__":
     unittest.main()
