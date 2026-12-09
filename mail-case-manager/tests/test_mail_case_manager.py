@@ -395,6 +395,67 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertEqual(mcm.valid_accent("teal"), "teal")
         self.assertEqual(mcm.valid_accent("red;evil"), mcm.DEFAULT_ACCENT)
 
+    def test_indexed_search_recipients_short_and_literal(self):
+        mailbox = self.root / "sylpheed"
+        inbox = mailbox / "inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "1").write_bytes(make_mail(
+            "f1@example.jp", "割引100%のお知らせ", "特別な検索対象の本文です"))
+        (inbox / "2").write_bytes(make_mail(
+            "f2@example.jp", "別の案件", "通常の本文です"))
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        # 3+ characters: trigram index path, including recipients.
+        self.assertEqual(len(self.store.list_cases(
+            "特別な検索対象", query_field="body")), 1)
+        self.assertEqual(len(self.store.list_cases(
+            "me@example", query_field="recipients")), 2)
+        self.assertEqual(self.store.list_cases(
+            "me@example", query_field="body"), [])
+        # 2 characters: fallback path still finds it.
+        self.assertEqual(len(self.store.list_cases(
+            "特別", query_field="body")), 1)
+        # % is a literal, not a wildcard.
+        self.assertEqual(len(self.store.list_cases(
+            "100%", query_field="subject")), 1)
+        self.assertEqual(self.store.list_cases(
+            "100_", query_field="subject"), [])
+        # Advanced search through the index, AND and OR.
+        self.assertEqual(len(self.store.search_cases(
+            {"body": "特別な検索対象", "joiner": "AND"})), 1)
+        self.assertEqual(len(self.store.search_cases(
+            {"body": "特別な検索対象", "subject": "別の案件",
+             "joiner": "OR"})), 2)
+        # Cached ids must not hide a mail scanned afterwards.
+        self.assertEqual(self.store.list_cases(
+            "追加された本文", query_field="body"), [])
+        (inbox / "3").write_bytes(make_mail(
+            "f3@example.jp", "追加案件", "追加された本文です"))
+        self.store.scan_source(self.store.get_source(source.id))
+        self.assertEqual(len(self.store.list_cases(
+            "追加された本文", query_field="body")), 1)
+
+    def test_old_fts_table_is_rebuilt_with_recipients(self):
+        mailbox = self.root / "sylpheed"
+        inbox = mailbox / "inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "1").write_bytes(make_mail(
+            "m1@example.jp", "移行テスト", "本文です"))
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        # Simulate the pre-v0.4.5 index without a recipients column.
+        with self.store.lock:
+            self.store.conn.execute("DROP TABLE messages_fts")
+            self.store.conn.execute(
+                "CREATE VIRTUAL TABLE messages_fts USING fts5("
+                "subject, sender, body_text, tokenize='trigram')")
+            self.store.conn.commit()
+        self.store.conn.close()
+        self.store = mcm.Store(self.root / "data")
+        self.assertTrue(self.store.fts_trigram)
+        self.assertEqual(len(self.store.list_cases(
+            "me@example", query_field="recipients")), 1)
+
     def test_date_range_and_completed_new_order(self):
         mailbox = self.root / "sylpheed"
         inbox = mailbox / "inbox"
