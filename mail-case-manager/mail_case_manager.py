@@ -53,7 +53,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -145,6 +145,7 @@ class Source:
     type: str
     path: str
     enabled: bool = True
+    exclude_dirs: str = ""
     last_scan_at: str | None = None
     last_scan_result: str | None = None
 
@@ -157,6 +158,9 @@ class ParsedMail:
     subject: str = ""
     sender: str = ""
     recipients: str = ""
+    to: str = ""
+    cc: str = ""
+    headers: list = field(default_factory=list)  # [name, value] pairs
     date_iso: str = ""
     body_text: str = ""
     attachments: list[dict] = field(default_factory=list)  # name, content_type, size
@@ -370,12 +374,11 @@ def parse_raw_mail(raw: bytes) -> ParsedMail:
     parsed.in_reply_to = in_reply[0] if in_reply else ""
     parsed.subject = safe_header_text(msg, "Subject") or "(件名なし)"
     parsed.sender = safe_header_text(msg, "From")
-    recipients = []
-    for header in ("To", "Cc"):
-        value = safe_header_text(msg, header)
-        if value:
-            recipients.append(value)
-    parsed.recipients = ", ".join(recipients)
+    parsed.to = safe_header_text(msg, "To")
+    parsed.cc = safe_header_text(msg, "Cc")
+    parsed.recipients = ", ".join(v for v in (parsed.to, parsed.cc) if v)
+    parsed.headers = [[clean_text(name), clean_text(str(value))]
+                      for name, value in msg.items()]
     parsed.date_iso = parse_date(safe_header_text(msg, "Date"))
 
     plain_parts: list[str] = []
@@ -460,6 +463,50 @@ def _rel_folder(root: Path, directory: Path) -> str:
     return "/".join(parts) if parts else root.name
 
 
+def parse_exclude_dirs(value: str) -> list[str]:
+    """Excluded subdirectories, one per line, relative to the source root.
+    A bare name matches a folder of that name at any depth; a path with
+    a slash matches that relative path and everything under it."""
+    entries = []
+    for line in (value or "").splitlines():
+        entry = line.strip().replace("\\", "/").strip("/")
+        if entry.startswith("./"):
+            entry = entry[2:]
+        if entry and entry not in entries:
+            entries.append(entry)
+    return entries
+
+
+def _is_excluded(rel_path: str, entries: list[str]) -> bool:
+    rel = rel_path.strip("/")
+    if not rel:
+        return False
+    parts = rel.split("/")
+    for entry in entries:
+        if "/" in entry:
+            if rel == entry or rel.startswith(entry + "/"):
+                return True
+        elif entry in parts:
+            return True
+    return False
+
+
+def _prune_excluded(root: Path, dirpath: str, dirnames: list[str],
+                    source: Source) -> None:
+    entries = parse_exclude_dirs(source.exclude_dirs)
+    if not entries:
+        return
+    kept = []
+    for name in dirnames:
+        try:
+            rel = (Path(dirpath) / name).relative_to(root).as_posix()
+        except ValueError:
+            rel = name
+        if not _is_excluded(rel, entries):
+            kept.append(name)
+    dirnames[:] = kept
+
+
 # --- Sylpheed (MH format: one numbered file per message) -------------------
 
 def _newer_than(path: Path, since: float | None) -> bool:
@@ -477,6 +524,7 @@ def scan_sylpheed(source: Source, errors: list[str], since: float | None = None)
         raise SourceError(f"Sylpheed のフォルダが見つかりません: {root}")
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if not d.startswith(".sylpheed")]
+        _prune_excluded(root, dirpath, dirnames, source)
         directory = Path(dirpath)
         for name in sorted(filenames):
             if re.fullmatch(r"\d+", name) or name.lower().endswith(".eml"):
@@ -572,6 +620,7 @@ def scan_thunderbird(source: Source, errors: list[str], since: float | None = No
         skip_ext = {".msf", ".dat", ".json", ".sqlite", ".mab", ".html",
                     ".css", ".js", ".ini", ".log", ".bak", ".tmp"}
         for dirpath, dirnames, filenames in os.walk(root):
+            _prune_excluded(root, dirpath, dirnames, source)
             directory = Path(dirpath)
             # Maildir: messages live in cur/ and new/ subfolders.
             if directory.name in ("cur", "new"):
@@ -710,6 +759,7 @@ def scan_becky(source: Source, errors: list[str], since: float | None = None):
         raise SourceError(f"Becky! のデータフォルダが見つかりません: {root}")
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d.lower() not in _BECKY_SKIP_DIRS]
+        _prune_excluded(root, dirpath, dirnames, source)
         directory = Path(dirpath)
         for name in sorted(filenames):
             if not name.lower().endswith(".bmf"):
@@ -743,6 +793,9 @@ def _pst_message_to_parsed(message) -> ParsedMail:
         parsed.subject = header_mail.subject
         parsed.sender = header_mail.sender
         parsed.recipients = header_mail.recipients
+        parsed.to = header_mail.to
+        parsed.cc = header_mail.cc
+        parsed.headers = header_mail.headers
         parsed.date_iso = header_mail.date_iso
     if not parsed.subject or parsed.subject == "(件名なし)":
         parsed.subject = clean_text(getattr(message, "subject", "")) or "(件名なし)"
@@ -789,13 +842,15 @@ def _pst_message_to_parsed(message) -> ParsedMail:
     return parsed
 
 
-def _walk_pst_folder(folder, folder_path: str):
+def _walk_pst_folder(folder, folder_path: str, exclude: list[str] | None = None):
     name = clean_text(getattr(folder, "name", ""))
     current = f"{folder_path}/{name}" if folder_path and name else (name or folder_path)
+    if exclude and _is_excluded(current, exclude):
+        return
     for message in getattr(folder, "sub_messages", []) or []:
         yield current, message
     for sub in getattr(folder, "sub_folders", []) or []:
-        yield from _walk_pst_folder(sub, current)
+        yield from _walk_pst_folder(sub, current, exclude)
 
 
 def _open_pst(path: Path):
@@ -820,7 +875,8 @@ def scan_outlook(source: Source, errors: list[str], since: float | None = None):
         pst = _open_pst(root)
         try:
             root_folder = pst.get_root_folder()
-            for folder_path, message in _walk_pst_folder(root_folder, ""):
+            for folder_path, message in _walk_pst_folder(root_folder, "",
+                                 parse_exclude_dirs(source.exclude_dirs)):
                 parsed = _pst_message_to_parsed(message)
                 yield FoundMessage(
                     folder_path=folder_path or root.name,
@@ -838,6 +894,7 @@ def scan_outlook(source: Source, errors: list[str], since: float | None = None):
         return
     if root.is_dir():
         for dirpath, _dirnames, filenames in os.walk(root):
+            _prune_excluded(root, dirpath, _dirnames, source)
             directory = Path(dirpath)
             for name in sorted(filenames):
                 path = directory / name
@@ -878,7 +935,10 @@ def _parse_msg_file(path: Path, errors: list[str]) -> ParsedMail:
         with extract_msg.Message(str(path)) as msg:
             parsed.subject = clean_text(getattr(msg, "subject", "")) or "(件名なし)"
             parsed.sender = clean_text(getattr(msg, "sender", ""))
-            parsed.recipients = clean_text(getattr(msg, "to", ""))
+            parsed.to = clean_text(getattr(msg, "to", ""))
+            parsed.cc = clean_text(getattr(msg, "cc", ""))
+            parsed.recipients = ", ".join(
+                v for v in (parsed.to, parsed.cc) if v)
             date_value = getattr(msg, "date", None)
             if isinstance(date_value, datetime):
                 if date_value.tzinfo is None:
@@ -933,6 +993,7 @@ def count_source_messages(source: Source, since: float | None = None) -> int | N
             for dirpath, dirnames, filenames in os.walk(root):
                 dirnames[:] = [d for d in dirnames
                                if not d.startswith(".sylpheed")]
+                _prune_excluded(root, dirpath, dirnames, source)
                 total += sum(1 for name in filenames
                              if (re.fullmatch(r"\d+", name)
                                  or name.lower().endswith(".eml"))
@@ -945,6 +1006,7 @@ def count_source_messages(source: Source, since: float | None = None) -> int | N
                         ".css", ".js", ".ini", ".log", ".bak", ".tmp"}
             total = 0
             for dirpath, dirnames, filenames in os.walk(root):
+                _prune_excluded(root, dirpath, dirnames, source)
                 directory = Path(dirpath)
                 if directory.name in ("cur", "new"):
                     total += sum(1 for name in filenames
@@ -964,6 +1026,7 @@ def count_source_messages(source: Source, since: float | None = None) -> int | N
             for dirpath, dirnames, filenames in os.walk(root):
                 dirnames[:] = [d for d in dirnames
                                if d.lower() not in _BECKY_SKIP_DIRS]
+                _prune_excluded(root, dirpath, dirnames, source)
                 for name in filenames:
                     if name.lower().endswith(".bmf") and _newer_than(
                             Path(dirpath) / name, since):
@@ -972,16 +1035,20 @@ def count_source_messages(source: Source, since: float | None = None) -> int | N
             return total
         if source.type == "outlook":
             if root.is_dir():
-                return sum(1 for _dp, _dn, filenames in os.walk(root)
-                           for name in filenames
-                           if name.lower().endswith((".eml", ".msg"))
-                           and _newer_than(Path(_dp) / name, since))
+                total = 0
+                for dirpath, dirnames, filenames in os.walk(root):
+                    _prune_excluded(root, dirpath, dirnames, source)
+                    total += sum(1 for name in filenames
+                                 if name.lower().endswith((".eml", ".msg"))
+                                 and _newer_than(Path(dirpath) / name, since))
+                return total
             if not _newer_than(root, since):
                 return 0
             pst = _open_pst(root)
             try:
                 return sum(1 for _ in _walk_pst_folder(
-                    pst.get_root_folder(), ""))
+                    pst.get_root_folder(), "",
+                    parse_exclude_dirs(source.exclude_dirs)))
             finally:
                 try:
                     pst.close()
@@ -1096,6 +1163,7 @@ CREATE TABLE IF NOT EXISTS sources (
     type TEXT NOT NULL,
     path TEXT NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1,
+    exclude_dirs TEXT NOT NULL DEFAULT '',
     last_scan_at TEXT,
     last_scan_result TEXT
 );
@@ -1122,6 +1190,9 @@ CREATE TABLE IF NOT EXISTS messages (
     subject TEXT NOT NULL DEFAULT '',
     sender TEXT NOT NULL DEFAULT '',
     recipients TEXT NOT NULL DEFAULT '',
+    to_text TEXT NOT NULL DEFAULT '',
+    cc_text TEXT NOT NULL DEFAULT '',
+    headers_json TEXT NOT NULL DEFAULT '[]',
     date_iso TEXT NOT NULL DEFAULT '',
     body_text TEXT NOT NULL DEFAULT '',
     snippet TEXT NOT NULL DEFAULT '',
@@ -1142,6 +1213,8 @@ CREATE TABLE IF NOT EXISTS locations (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_case ON messages(case_id);
 CREATE INDEX IF NOT EXISTS idx_locations_source ON locations(source_id, present);
+CREATE INDEX IF NOT EXISTS idx_locations_message ON locations(message_id, present);
+CREATE INDEX IF NOT EXISTS idx_messages_date ON messages(date_iso);
 CREATE INDEX IF NOT EXISTS idx_messages_case_date ON messages(case_id, date_iso);
 CREATE INDEX IF NOT EXISTS idx_cases_order ON cases(new_flag DESC, last_message_at DESC);
 CREATE INDEX IF NOT EXISTS idx_cases_status ON cases(status, last_message_at DESC);
@@ -1215,6 +1288,26 @@ class Store:
             "REGEXP", 2, lambda pat, val: regexp(pat, val))
         self.conn.create_function(
             "REGEXPI", 2, lambda pat, val: regexp(pat, val, re.I))
+        def header_match(headers_json, name, value, regex, case_sensitive):
+            try:
+                pairs = json.loads(headers_json or "[]")
+            except (ValueError, TypeError):
+                return 0
+            wanted = (name or "").lower()
+            for pair in pairs:
+                if len(pair) != 2 or str(pair[0]).lower() != wanted:
+                    continue
+                text = str(pair[1])
+                if regex:
+                    if re.search(value, text,
+                                 0 if case_sensitive else re.I):
+                        return 1
+                elif (value in text if case_sensitive
+                      else value.lower() in text.lower()):
+                    return 1
+            return 0
+
+        self.conn.create_function("HEADERMATCH", 5, header_match)
         self.conn.create_function(
             "PYCONTAINS", 3,
             lambda val, needle, cs: 1 if val and (
@@ -1232,6 +1325,24 @@ class Store:
         self.lock = threading.RLock()
         with self.lock:
             self.conn.executescript(SCHEMA)
+            # Columns added after the first release.
+            for table, column, ddl in (
+                    ("sources", "exclude_dirs",
+                     "ALTER TABLE sources ADD COLUMN exclude_dirs "
+                     "TEXT NOT NULL DEFAULT ''"),
+                    ("messages", "to_text",
+                     "ALTER TABLE messages ADD COLUMN to_text "
+                     "TEXT NOT NULL DEFAULT ''"),
+                    ("messages", "cc_text",
+                     "ALTER TABLE messages ADD COLUMN cc_text "
+                     "TEXT NOT NULL DEFAULT ''"),
+                    ("messages", "headers_json",
+                     "ALTER TABLE messages ADD COLUMN headers_json "
+                     "TEXT NOT NULL DEFAULT '[]'")):
+                cols = [r[1] for r in self.conn.execute(
+                    f"PRAGMA table_info({table})")]
+                if column not in cols:
+                    self.conn.execute(ddl)
             self.fts = self._init_fts()
             self.conn.commit()
         if self._fts_rebuild_needed:
@@ -1363,15 +1474,25 @@ class Store:
         return not self._fts_rebuilding
 
     # -- sources ---------------------------------------------------------
-    def add_source(self, name: str, type_: str, path: str) -> int:
+    def add_source(self, name: str, type_: str, path: str,
+                   exclude_dirs: str = "") -> int:
         if type_ not in SOURCE_TYPES:
             raise ValueError(f"不明な種別です: {type_}")
         with self.lock:
             cur = self.conn.execute(
-                "INSERT INTO sources(name, type, path) VALUES (?, ?, ?)",
-                (name or SOURCE_TYPES[type_], type_, path))
+                "INSERT INTO sources(name, type, path, exclude_dirs) "
+                "VALUES (?, ?, ?, ?)",
+                (name or SOURCE_TYPES[type_], type_, path,
+                 "\n".join(parse_exclude_dirs(exclude_dirs))))
             self.conn.commit()
             return int(cur.lastrowid)
+
+    def set_source_exclude_dirs(self, source_id: int, exclude_dirs: str) -> None:
+        with self.lock:
+            self.conn.execute(
+                "UPDATE sources SET exclude_dirs = ? WHERE id = ?",
+                ("\n".join(parse_exclude_dirs(exclude_dirs)), source_id))
+            self.conn.commit()
 
     def delete_source(self, source_id: int) -> None:
         with self.lock:
@@ -1383,7 +1504,9 @@ class Store:
         with self.lock:
             rows = self.conn.execute("SELECT * FROM sources ORDER BY id").fetchall()
         return [Source(id=r["id"], name=r["name"], type=r["type"], path=r["path"],
-                       enabled=bool(r["enabled"]), last_scan_at=r["last_scan_at"],
+                       enabled=bool(r["enabled"]),
+                       exclude_dirs=r["exclude_dirs"] or "",
+                       last_scan_at=r["last_scan_at"],
                        last_scan_result=r["last_scan_result"]) for r in rows]
 
     def get_source(self, source_id: int) -> Source | None:
@@ -1541,6 +1664,7 @@ class Store:
                 "SELECT * FROM messages WHERE identity_key = ?", (identity,)).fetchone()
         snippet = re.sub(r"\s+", " ", parsed.body_text)[:200]
         attachments_json = json.dumps(parsed.attachments, ensure_ascii=False)
+        headers_json = json.dumps(parsed.headers, ensure_ascii=False)
         if row is None:
             # A thread manually merged into another case keeps an alias
             # so later mail in that thread joins the merged case
@@ -1567,12 +1691,14 @@ class Store:
             cur = self.conn.execute(
                 """
                 INSERT INTO messages(identity_key, message_id, content_hash, case_id,
-                                     subject, sender, recipients, date_iso, body_text,
+                                     subject, sender, recipients, to_text, cc_text,
+                                     headers_json, date_iso, body_text,
                                      snippet, attachments_json, first_seen_at, last_seen_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (identity, parsed.message_id, content_hash, case_id, parsed.subject,
-                 parsed.sender, parsed.recipients, parsed.date_iso, parsed.body_text,
+                 parsed.sender, parsed.recipients, parsed.to, parsed.cc,
+                 headers_json, parsed.date_iso, parsed.body_text,
                  snippet, attachments_json, now_iso(), now_iso()))
             message_id = int(cur.lastrowid)
             self._fts_upsert(message_id, parsed)
@@ -1592,11 +1718,13 @@ class Store:
         self.conn.execute(
             """
             UPDATE messages SET content_hash = ?, subject = ?, sender = ?,
-                   recipients = ?, date_iso = ?, body_text = ?, snippet = ?,
+                   recipients = ?, to_text = ?, cc_text = ?, headers_json = ?,
+                   date_iso = ?, body_text = ?, snippet = ?,
                    attachments_json = ?, last_seen_at = ?
             WHERE id = ?
             """,
             (content_hash, parsed.subject, parsed.sender, parsed.recipients,
+             parsed.to, parsed.cc, headers_json,
              parsed.date_iso, parsed.body_text, snippet, attachments_json,
              now_iso(), message_id))
         if changed:
@@ -1621,21 +1749,18 @@ class Store:
     # -- queries ------------------------------------------------------------
     def stats(self) -> dict:
         with self.lock:
-            def one(sql, params=()):
-                return self.conn.execute(sql, params).fetchone()[0]
-            return {
-                "cases": one("SELECT COUNT(*) FROM cases"),
-                "open_cases": one("SELECT COUNT(*) FROM cases WHERE status != '完了'"),
-                "new_cases": one("SELECT COUNT(*) FROM cases WHERE new_flag = 1"),
-                "overdue": one(
-                    "SELECT COUNT(*) FROM cases WHERE status != '完了' "
-                    "AND due_date IS NOT NULL AND due_date < date('now', 'localtime')"),
-                "messages": one("SELECT COUNT(*) FROM messages"),
-                "missing_messages": one(
-                    "SELECT COUNT(*) FROM messages m WHERE NOT EXISTS "
-                    "(SELECT 1 FROM locations l WHERE l.message_id = m.id AND l.present = 1)"),
-                "sources": one("SELECT COUNT(*) FROM sources"),
-            }
+            row = self.conn.execute(
+                "SELECT COUNT(*) AS cases, "
+                "SUM(status != '完了') AS open_cases, "
+                "SUM(new_flag = 1) AS new_cases, "
+                "SUM(status != '完了' AND due_date IS NOT NULL "
+                "AND due_date < date('now', 'localtime')) AS overdue "
+                "FROM cases").fetchone()
+            messages = self.conn.execute(
+                "SELECT COUNT(*) FROM messages").fetchone()[0]
+            return {"cases": row["cases"], "open_cases": row["open_cases"] or 0,
+                    "new_cases": row["new_cases"] or 0,
+                    "overdue": row["overdue"] or 0, "messages": messages}
 
     def _case_where(self, query: str, status: str, source_id: int,
                     folder: str, only_new: bool, only_missing: bool,
@@ -1725,6 +1850,8 @@ class Store:
         field_map = {
             "subject": "m.subject",
             "sender": "m.sender",
+            "to": "m.to_text",
+            "cc": "m.cc_text",
             "recipients": "m.recipients",
             "body": "m.body_text",
             "attachment": "m.attachments_json",
@@ -1747,6 +1874,20 @@ class Store:
                 e, p = expr(column, value)
                 parts.append(e)
                 params.extend(p)
+        header_name = (cond.get("header_name") or "").strip()
+        header_value = (cond.get("header_value") or "").strip()
+        if header_name and header_value:
+            if not re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", header_name):
+                raise ValueError(f"ヘッダ名が不正です: {header_name}")
+            if use_regex:
+                try:
+                    re.compile(header_value)
+                except re.error as exc:
+                    raise ValueError(f"正規表現が不正です: {exc}") from exc
+            parts.append("HEADERMATCH(m.headers_json, ?, ?, ?, ?)")
+            params.extend([header_name, header_value,
+                           1 if use_regex else 0,
+                           1 if case_sensitive else 0])
         folder = (cond.get("folder") or "").strip()
         if folder:
             e, p = expr("l.folder_path", folder)
@@ -1802,7 +1943,7 @@ class Store:
                         self._fts_match_expr([value], columns)]
                     break
         sql = """
-            SELECT c.*, COUNT(DISTINCT m.id) AS match_count,
+            SELECT c.*, COUNT(m.id) AS match_count,
                    (SELECT COUNT(*) FROM messages mm
                     WHERE mm.case_id = c.id) AS message_count
             FROM cases c JOIN messages m ON m.case_id = c.id
@@ -2067,6 +2208,107 @@ class Store:
                 [status, now_iso(), *params])
             self.conn.commit()
             return cur.rowcount
+
+    def count_missing_messages(self) -> int:
+        with self.lock:
+            return self.conn.execute(
+                "SELECT COUNT(*) FROM messages m WHERE NOT EXISTS "
+                "(SELECT 1 FROM locations l WHERE l.message_id = m.id "
+                "AND l.present = 1)").fetchone()[0]
+
+    def _delete_messages(self, ids: list[int]) -> tuple[int, int]:
+        """Delete message records; cases left empty are deleted too.
+        Caller holds the lock. Returns (messages, cases) deleted."""
+        if not ids:
+            return 0, 0
+        placeholders = ",".join("?" * len(ids))
+        case_ids = [int(r[0]) for r in self.conn.execute(
+            f"SELECT DISTINCT case_id FROM messages "
+            f"WHERE id IN ({placeholders})", ids)]
+        self.conn.execute(
+            f"DELETE FROM locations WHERE message_id IN ({placeholders})",
+            ids)
+        if self.fts:
+            try:
+                self.conn.execute(
+                    f"DELETE FROM messages_fts WHERE rowid IN ({placeholders})",
+                    ids)
+            except Exception:
+                pass
+        self.conn.execute(
+            f"DELETE FROM messages WHERE id IN ({placeholders})", ids)
+        cases_deleted = 0
+        for case_id in case_ids:
+            remaining = self.conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE case_id = ?",
+                (case_id,)).fetchone()[0]
+            if remaining:
+                self.conn.execute(
+                    "UPDATE cases SET last_message_at = "
+                    "(SELECT MAX(date_iso) FROM messages "
+                    "WHERE case_id = ?) WHERE id = ?",
+                    (case_id, case_id))
+            else:
+                self.conn.execute(
+                    "DELETE FROM case_aliases WHERE case_id = ?",
+                    (case_id,))
+                self.conn.execute(
+                    "DELETE FROM cases WHERE id = ?", (case_id,))
+                cases_deleted += 1
+        self.conn.commit()
+        self._search_cache.clear()
+        return len(ids), cases_deleted
+
+    def delete_missing_messages(self) -> tuple[int, int]:
+        """Delete DB records of mail whose original is gone everywhere."""
+        with self.lock:
+            ids = [int(r[0]) for r in self.conn.execute(
+                "SELECT m.id FROM messages m WHERE NOT EXISTS "
+                "(SELECT 1 FROM locations l WHERE l.message_id = m.id "
+                "AND l.present = 1)")]
+            return self._delete_messages(ids)
+
+    def delete_missing_message(self, message_id: int) -> tuple[bool, int | None]:
+        """Delete one missing-original message record.
+        Returns (deleted, case_id); case_id is None when the case
+        itself was deleted with it."""
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT case_id FROM messages m WHERE m.id = ? AND NOT EXISTS "
+                "(SELECT 1 FROM locations l WHERE l.message_id = m.id "
+                "AND l.present = 1)", (message_id,)).fetchone()
+            if row is None:
+                return False, None
+            case_id = int(row[0])
+            _, cases_deleted = self._delete_messages([message_id])
+            return True, (None if cases_deleted else case_id)
+
+    def missing_by_folder(self) -> list[sqlite3.Row]:
+        """Missing-original counts grouped by source and folder."""
+        with self.lock:
+            return self.conn.execute(
+                "SELECT l.source_id, s.name AS source_name, l.folder_path, "
+                "COUNT(DISTINCT m.id) AS count "
+                "FROM messages m "
+                "JOIN locations l ON l.message_id = m.id AND l.present = 0 "
+                "JOIN sources s ON s.id = l.source_id "
+                "WHERE NOT EXISTS (SELECT 1 FROM locations p "
+                "WHERE p.message_id = m.id AND p.present = 1) "
+                "GROUP BY l.source_id, l.folder_path "
+                "ORDER BY s.id, l.folder_path").fetchall()
+
+    def delete_missing_in_folder(self, source_id: int,
+                                 folder_path: str) -> tuple[int, int]:
+        """Delete missing-original mail recorded under one folder."""
+        with self.lock:
+            ids = [int(r[0]) for r in self.conn.execute(
+                "SELECT DISTINCT m.id FROM messages m "
+                "JOIN locations l ON l.message_id = m.id AND l.present = 0 "
+                "WHERE l.source_id = ? AND l.folder_path = ? "
+                "AND NOT EXISTS (SELECT 1 FROM locations p "
+                "WHERE p.message_id = m.id AND p.present = 1)",
+                (source_id, folder_path))]
+            return self._delete_messages(ids)
 
     # -- tags -------------------------------------------------------------
     def all_tags(self) -> list[str]:
@@ -2455,6 +2697,46 @@ class App:
                            "found": 0, "total": None, "percent": None, "elapsed": 0,
                            "elapsed_text": "0秒"}
         self.scan_lock = threading.Lock()
+        self._auto_scan_last = time.monotonic()
+        self._auto_scan_thread = None
+
+    def auto_quick_scan_settings(self) -> tuple[bool, float]:
+        enabled = self.store.get_setting("auto_quick_scan", "0") == "1"
+        try:
+            minutes = float(self.store.get_setting(
+                "auto_quick_scan_minutes", "10"))
+        except ValueError:
+            minutes = 10.0
+        return enabled, min(max(minutes, 0.05), 1440.0)
+
+    def reset_auto_scan_timer(self) -> None:
+        self._auto_scan_last = time.monotonic()
+
+    def auto_scan_tick(self, now: float | None = None) -> bool:
+        """Start a quick scan when enabled and the interval elapsed."""
+        enabled, minutes = self.auto_quick_scan_settings()
+        if not enabled:
+            return False
+        now = time.monotonic() if now is None else now
+        if now - self._auto_scan_last < minutes * 60:
+            return False
+        if self.start_scan(quick=True):
+            self._auto_scan_last = now
+            return True
+        return False
+
+    def start_auto_scan_thread(self) -> None:
+        if self._auto_scan_thread is not None:
+            return
+        def loop():
+            while True:
+                time.sleep(15)
+                try:
+                    self.auto_scan_tick()
+                except Exception:
+                    pass  # next tick retries; scan errors surface in UI
+        self._auto_scan_thread = threading.Thread(target=loop, daemon=True)
+        self._auto_scan_thread.start()
 
     def start_scan(self, source_id: int = 0, quick: bool = False) -> bool:
         with self.scan_lock:
@@ -2543,7 +2825,7 @@ def make_handler(app: App):
                 f"<button type='submit' class='sub'>終了</button></form>"
                 if self.is_loopback_client() else "")
             return f"""<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
-<title>{esc(title)} - {APP_NAME}</title><style>:root{{--accent:{valid_accent(store.get_setting('accent_color', DEFAULT_ACCENT))}}}{CSS}</style></head><body>
+<title>{esc(title)} - {APP_NAME}</title><link rel="prefetch" href="/search"><style>:root{{--accent:{valid_accent(store.get_setting('accent_color', DEFAULT_ACCENT))}}}{CSS}</style></head><body>
 <header><a href="/">{APP_NAME}</a><nav>
 <a href="/">案件一覧</a> &nbsp; <a href="/tags">タグ</a> &nbsp; <a href="/sources">メールソース</a>{access_link}</nav>
 <span class="small" style="color:#cdd8ea">未完了 {fmt_num(stats['open_cases'])} 件 /
@@ -2613,7 +2895,7 @@ def make_handler(app: App):
                 self.end_headers()
                 self.wfile.write(data)
             elif re.fullmatch(r"/case/\d+", path):
-                self.view_case(int(path.split("/")[2]))
+                self.view_case(int(path.split("/")[2]), params)
             elif re.fullmatch(r"/message/\d+/attachment/\d+", path):
                 _, _, mid, _, index = path.split("/")
                 self.download_attachment(int(mid), int(index))
@@ -2627,12 +2909,16 @@ def make_handler(app: App):
                 ("keyword", "全体(件名・差出人・宛先・本文)"),
                 ("subject", "件名"),
                 ("sender", "差出人"),
-                ("recipients", "宛先"),
+                ("to", "To"),
+                ("cc", "Cc"),
+                ("recipients", "ToまたはCc"),
                 ("body", "本文"),
                 ("attachment", "添付ファイル名"),
                 ("folder", "フォルダ名"),
             ]
             cond = {key: params.get(key, "") for key, _ in fields}
+            cond["header_name"] = params.get("header_name", "")
+            cond["header_value"] = params.get("header_value", "")
             cond.update({
                 "date_from": params.get("date_from", ""),
                 "date_to": params.get("date_to", ""),
@@ -2653,8 +2939,13 @@ def make_handler(app: App):
                     results_html = f"<p class='warn'>{esc(str(exc))}</p>"
                     rows = []
                 if rows:
+                    date_q = ""
+                    if cond["date_from"] or cond["date_to"]:
+                        date_q = "?" + urllib.parse.urlencode(
+                            {k: cond[k] for k in ("date_from", "date_to")
+                             if cond[k]})
                     trs = "".join(
-                        f"<tr><td><a href='/case/{r['id']}'>{esc(r['title'])}</a></td>"
+                        f"<tr><td><a href='/case/{r['id']}{date_q}'>{esc(r['title'])}</a></td>"
                         f"<td>{esc(r['status'])}</td>"
                         f"<td>{fmt_num(r['match_count'])} 通一致 / "
                         f"全 {fmt_num(r['message_count'])} 通</td>"
@@ -2691,7 +2982,16 @@ def make_handler(app: App):
 <h2>詳細検索</h2>
 <form method="get" action="/search">
 <input type="hidden" name="run" value="1">
-<p>{'<br>'.join(text_input(k, label) for k, label in fields)}</p>
+<p>{'<br>'.join(text_input(k, label) for k, label in fields)}<br>
+<label>任意ヘッダ <input name="header_name" size="22" list="header-names"
+ placeholder="例: X-Mailer" value="{esc(cond['header_name'])}"></label>
+<label>の値 <input name="header_value" size="32"
+ value="{esc(cond['header_value'])}"></label>
+<datalist id="header-names">
+<option value="X-Mailer"><option value="List-Id"><option value="Reply-To">
+<option value="Return-Path"><option value="Authentication-Results">
+<option value="X-Spam-Status"><option value="Message-ID">
+</datalist></p>
 <p><label>日付 <input type="date" name="date_from" value="{esc(cond['date_from'])}">
  〜 <input type="date" name="date_to" value="{esc(cond['date_to'])}"></label>
  <label>ステータス <select name="status">{status_options}</select></label></p>
@@ -2703,7 +3003,9 @@ def make_handler(app: App):
  <a href="/search">条件をクリア</a> <a href="/">案件一覧へ戻る</a></p>
 </form>
 <p class="small">正規表現は Python 形式です。例: 件名に「請求|見積」、差出人に「@example\\.com$」。
-日付・ステータス・チェック項目は、組み合わせ設定にかかわらず常に AND です。</p>
+日付・ステータス・チェック項目は、組み合わせ設定にかかわらず常に AND です。
+To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度行うと
+既存メールにも反映されます。</p>
 {results_html}
 </div>
 """
@@ -2799,6 +3101,12 @@ def make_handler(app: App):
                     return f"<span class='snippet'>{esc(case['last_snippet'] or '')}</span>"
                 return ""
 
+            date_q = ""
+            if (date_from, date_to) != (year_ago.isoformat(),
+                                         today_date.isoformat()):
+                date_q = "?" + urllib.parse.urlencode(
+                    {k: v for k, v in (("date_from", date_from),
+                                       ("date_to", date_to)) if v})
             rows = []
             for case in cases:
                 tds = "".join(
@@ -2809,7 +3117,7 @@ def make_handler(app: App):
                 rows.append(
                     f"<tr><td><input type='checkbox' name='case_id' "
                     f"value='{case['id']}'></td>"
-                    f"<td><a href='/case/{case['id']}'><strong>"
+                    f"<td><a href='/case/{case['id']}{date_q}'><strong>"
                     f"{esc(case['title'])}</strong></a></td>{tds}</tr>")
             def header_cell(key):
                 if key == "due":
@@ -3008,7 +3316,8 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
 </script>"""
             self.send_html(self.page("案件一覧", content))
 
-        def view_case(self, case_id: int):
+        def view_case(self, case_id: int, params: dict | None = None):
+            params = params or {}
             case = store.get_case(case_id)
             if case is None:
                 self.send_html(self.page("404", "<div class='card'>案件が見つかりません。</div>"), 404)
@@ -3018,7 +3327,41 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
                 "case_headers", ",".join(DEFAULT_CASE_HEADERS))
             headers = [h for h in saved_headers.split(",") if h in CASE_HEADERS]
             date_order = store.get_setting("case_date_order", "asc")
-            messages = store.case_messages(case_id)
+            all_messages = store.case_messages(case_id)
+            date_from = params.get("date_from", "")
+            date_to = params.get("date_to", "")
+            show_all = params.get("show_all") == "1"
+            range_note = ""
+            messages = all_messages
+            if (date_from or date_to) and not show_all:
+                def in_range(message):
+                    try:
+                        local = datetime.fromisoformat(
+                            message["date_iso"]).astimezone().date().isoformat()
+                    except ValueError:
+                        return False
+                    return ((not date_from or local >= date_from)
+                            and (not date_to or local <= date_to))
+                messages = [m for m in all_messages if in_range(m)]
+                expand_q = urllib.parse.urlencode(
+                    {k: v for k, v in (("date_from", date_from),
+                                       ("date_to", date_to)) if v}
+                    | {"show_all": "1"})
+                range_note = (
+                    f"<div class='card'>日付範囲 {esc(date_from or '指定なし')}"
+                    f" 〜 {esc(date_to or '指定なし')} のメールのみ表示中"
+                    f" (全 {fmt_num(len(all_messages))} 通中 "
+                    f"{fmt_num(len(messages))} 通) "
+                    f"<a href='/case/{case_id}?{expand_q}'>"
+                    f"範囲外も含めてすべて表示</a></div>")
+            elif date_from or date_to:
+                back_q = urllib.parse.urlencode(
+                    {k: v for k, v in (("date_from", date_from),
+                                       ("date_to", date_to)) if v})
+                range_note = (
+                    f"<div class='card'>日付範囲外も含めてすべて表示中 "
+                    f"<a href='/case/{case_id}?{back_q}'>"
+                    f"範囲内のみ表示に戻す</a></div>")
             if date_order == "desc":
                 messages = list(reversed(messages))
             blocks = []
@@ -3031,11 +3374,13 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
                     for loc in locations) or "場所不明"
                 body = message["body_text"]
                 body_note = ""
+                parsed_raw = None
                 if present:
                     locator = json.loads(present[0]["locator_json"])
                     raw = read_original_raw(locator)
                     if raw:
-                        body = parse_raw_mail(raw).body_text or body
+                        parsed_raw = parse_raw_mail(raw)
+                        body = parsed_raw.body_text or body
                     else:
                         body_note = "(原本を開けなかったため、保存済み本文を表示しています)"
                 else:
@@ -3060,20 +3405,58 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
                 if "sender" in headers:
                     header_lines.append(f"差出人: {esc(message['sender'])}")
                 if "recipients" in headers:
-                    header_lines.append(f"宛先: {esc(message['recipients'])}")
+                    if message["to_text"] or message["cc_text"]:
+                        if message["to_text"]:
+                            header_lines.append(
+                                f"To: {esc(message['to_text'])}")
+                        if message["cc_text"]:
+                            header_lines.append(
+                                f"Cc: {esc(message['cc_text'])}")
+                    else:
+                        header_lines.append(
+                            f"宛先: {esc(message['recipients'])}")
                 if "date" in headers:
                     header_lines.append(
                         f"日時: {esc(format_date(message['date_iso']))}")
                 if "locations" in headers:
                     header_lines.append(f"保存場所: {location_text}")
+                try:
+                    header_pairs = json.loads(message["headers_json"] or "[]")
+                except ValueError:
+                    header_pairs = []
+                if not header_pairs and parsed_raw is not None:
+                    header_pairs = parsed_raw.headers
+                if header_pairs:
+                    header_text = "\n".join(
+                        f"{name}: {value}" for name, value in header_pairs)
+                    all_headers = (
+                        "<details><summary>すべてのヘッダを表示</summary>"
+                        f"<div class='body'>{esc(header_text)}</div></details>")
+                else:
+                    all_headers = (
+                        "<details><summary>すべてのヘッダを表示</summary>"
+                        "<p class='small'>ヘッダ情報が保存されていません。"
+                        "通常スキャンを一度行うと取得されます。</p></details>")
                 subject_line = (
                     f"<strong>{esc(message['subject'])}</strong>{raw_link}<br>"
                     if "subject" in headers else raw_link)
+                delete_form = ""
+                if not present:
+                    delete_form = (
+                        f"<form method='post' "
+                        f"action='/message/{message['id']}/delete-missing' "
+                        f"class='inline' onsubmit=\"return confirm("
+                        f"'このメールの記録を削除します。元に戻せません。"
+                        f"よろしいですか?')\">"
+                        f"<input type='hidden' name='csrf' value='{app.csrf}'>"
+                        f"<button type='submit' class='sub'>"
+                        f"このメールの記録を削除</button></form>")
                 blocks.append(f"""
 <div class="card">
- {subject_line}
+ {subject_line} {delete_form}
  <span class="small">{'<br>'.join(header_lines)}</span>
  {attachment_links if 'attachments' in headers else ''}
+ {all_headers}
  {render_body_html(body, fold_quotes)}
  <span class="small">{esc(body_note)}</span>
 </div>""")
@@ -3125,6 +3508,7 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
   <button type="submit" class="sub">表示を保存</button>
  </form>
 </div>
+{range_note}
 {''.join(blocks)}"""
             self.send_html(self.page(case["title"], content))
 
@@ -3188,7 +3572,12 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
             for source in sources:
                 rows.append(f"""
 <tr><td>{esc(source.name)}</td><td>{esc(SOURCE_TYPES.get(source.type, source.type))}</td>
-<td>{esc(source.path)}</td>
+<td>{esc(source.path)}
+<form method="post" action="/sources/{source.id}/exclude" style="margin-top:6px">
+<input type="hidden" name="csrf" value="{app.csrf}">
+<label class="small">除外するサブディレクトリ (1行に1つ)<br>
+<textarea name="exclude_dirs" rows="2" cols="28">{esc(source.exclude_dirs)}</textarea></label>
+<button type="submit" class="sub">保存</button></form></td>
 <td>{esc(format_date(source.last_scan_at or ''))}<br>
 <span class="small">{esc(source.last_scan_result or '未スキャン')}</span></td>
 <td><form method="post" action="/scan" class="inline">
@@ -3210,14 +3599,59 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
             scan_note = ""
             if app.scan_state["message"]:
                 scan_note = f"<div class='card' id='scan-note'>{esc(app.scan_state['message'])}</div>"
+            msg = params.get("msg", "")
+            msg_note = f"<div class='card'>{esc(msg)}</div>" if msg else ""
+            auto_enabled, auto_minutes = app.auto_quick_scan_settings()
+            missing_count = store.count_missing_messages()
+            missing_rows = "".join(
+                f"<tr><td>{esc(r['source_name'])}</td>"
+                f"<td>{esc(r['folder_path'])}</td>"
+                f"<td>{fmt_num(r['count'])} 通</td>"
+                f"<td><form method='post' "
+                f"action='/messages/delete-missing-folder' class='inline' "
+                f"onsubmit=\"return confirm('このディレクトリの原本なしメール "
+                f"{fmt_num(r['count'])} 通の記録を削除します。元に戻せません。"
+                f"よろしいですか?')\">"
+                f"<input type='hidden' name='csrf' value='{app.csrf}'>"
+                f"<input type='hidden' name='source_id' value='{r['source_id']}'>"
+                f"<input type='hidden' name='folder_path' "
+                f"value=\"{esc(r['folder_path'])}\">"
+                f"<button type='submit' class='sub'>このディレクトリ分を削除</button>"
+                f"</form></td></tr>"
+                for r in store.missing_by_folder())
+            missing_table = (
+                "<table style='margin-top:10px'><tr><th>ソース</th>"
+                "<th>ディレクトリ</th><th>原本なし</th><th></th></tr>"
+                + missing_rows + "</table>") if missing_rows else ""
             content = f"""
-{scan_note}
+{msg_note}{scan_note}
+<div class="card"><h3 style="margin-top:0">定期クイックスキャン</h3>
+<form method="post" action="/settings/auto-quick-scan">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ <label><input type="checkbox" name="enabled" value="1"
+  {'checked' if auto_enabled else ''}> バックグラウンドで定期的にクイックスキャンする</label>
+ <label>間隔 <input type="number" name="minutes" min="1" max="1440"
+  value="{int(auto_minutes)}" size="5"> 分</label>
+ <button type="submit" class="sub">保存</button>
+ <p class="small">アプリ起動中だけ有効です。保存した時点から間隔を数え、
+ スキャン中は重ねて実行しません。</p>
+</form>
+<form method="post" action="/messages/delete-missing" style="margin-top:10px"
+ onsubmit="return confirm('原本のなくなったメール {fmt_num(missing_count)} 通の記録を削除します。メールがなくなった案件はメモやタグごと削除され、元に戻せません。よろしいですか?')">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ <button type="submit" class="sub">原本のなくなったメールを削除 ({fmt_num(missing_count)} 通)</button>
+ <span class="small">除外フォルダに入ったメールや、一時的に読めなくなった場所のメールも対象になります。
+ 個別のメールは案件画面から、ディレクトリ単位では下の一覧から削除できます。</span>
+</form>
+{missing_table}</div>
 <div class="card"><h3 style="margin-top:0">メールソースを追加</h3>
 <form method="post" action="/sources/add">
  <input type="hidden" name="csrf" value="{app.csrf}">
  <label>種別 <select name="type">{type_options}</select></label>
  <label>名前 <input name="name" placeholder="例: 仕事用 Sylpheed"></label>
  <p><label>パス <input name="path" size="70" placeholder="メールデータのフォルダ (Outlookは .pst/.ost ファイルも可)"></label></p>
+ <p><label>除外するサブディレクトリ (1行に1つ、スキャン先からの相対パス)<br>
+ <textarea name="exclude_dirs" rows="3" cols="50" placeholder="例: trash&#10;inbox/old"></textarea></label></p>
  <button type="submit">追加</button>
 </form>
 <p class="small">
@@ -3225,7 +3659,11 @@ Sylpheed: メールボックスのフォルダ (例: %APPDATA%\\Sylpheed\\Mailbo
 Thunderbird: プロファイル内の Mail / ImapMail フォルダ、またはプロファイルフォルダ<br>
 Becky!: データフォルダ (.mb フォルダを含む場所)<br>
 Outlook: .pst / .ost ファイル、または .eml / .msg を置いたフォルダ
-(PST/OSTには pypff、.msgには extract-msg が必要です)</p></div>
+(PST/OSTには pypff、.msgには extract-msg が必要です)</p>
+<p class="small">除外するサブディレクトリは、フォルダ名だけならどの階層でも、
+inbox/old のような相対パスならその場所と配下をスキャンしません。
+すでに取り込んだメールが除外対象に入ると、次回の通常スキャンで
+原本なしとして表示されます。</p></div>
 <table><tr><th>名前</th><th>種別</th><th>パス</th><th>最終スキャン</th><th>操作</th></tr>
 {''.join(rows) if rows else '<tr><td colspan="5">ソースがありません。</td></tr>'}
 </table>
@@ -3356,9 +3794,14 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
             elif path == "/sources/add":
                 try:
                     store.add_source(form.get("name", ""), form.get("type", ""),
-                                     form.get("path", "").strip())
+                                     form.get("path", "").strip(),
+                                     form.get("exclude_dirs", ""))
                 except ValueError:
                     pass
+                self.redirect("/sources")
+            elif re.fullmatch(r"/sources/\d+/exclude", path):
+                store.set_source_exclude_dirs(int(path.split("/")[2]),
+                                              form.get("exclude_dirs", ""))
                 self.redirect("/sources")
             elif re.fullmatch(r"/sources/\d+/delete", path):
                 store.delete_source(int(path.split("/")[2]))
@@ -3372,6 +3815,47 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
                                   form.get("priority", ""), form.get("due_date", ""),
                                   form.get("memo", ""), tags_value)
                 self.redirect(f"/case/{case_id}")
+            elif path == "/settings/auto-quick-scan":
+                try:
+                    minutes = int(form.get("minutes") or 10)
+                except ValueError:
+                    minutes = 10
+                minutes = min(max(minutes, 1), 1440)
+                store.set_setting("auto_quick_scan",
+                                  "1" if form.get("enabled") else "0")
+                store.set_setting("auto_quick_scan_minutes", str(minutes))
+                app.reset_auto_scan_timer()
+                self.redirect("/sources?msg=" + urllib.parse.quote(
+                    f"定期クイックスキャンを"
+                    f"{'有効' if form.get('enabled') else '無効'}にしました"
+                    f" (間隔 {minutes} 分)"))
+            elif path == "/messages/delete-missing":
+                deleted, cases_deleted = store.delete_missing_messages()
+                self.redirect("/sources?msg=" + urllib.parse.quote(
+                    f"原本のなくなったメール {fmt_num(deleted)} 通と、"
+                    f"空になった案件 {fmt_num(cases_deleted)} 件を削除しました"))
+            elif path == "/messages/delete-missing-folder":
+                try:
+                    source_id = int(form.get("source_id") or 0)
+                except ValueError:
+                    source_id = 0
+                folder_path = form.get("folder_path", "")
+                deleted, cases_deleted = store.delete_missing_in_folder(
+                    source_id, folder_path)
+                self.redirect("/sources?msg=" + urllib.parse.quote(
+                    f"{folder_path} の原本なしメール {fmt_num(deleted)} 通と、"
+                    f"空になった案件 {fmt_num(cases_deleted)} 件を削除しました"))
+            elif re.fullmatch(r"/message/\d+/delete-missing", path):
+                deleted, case_id = store.delete_missing_message(
+                    int(path.split("/")[2]))
+                if deleted and case_id is not None:
+                    self.redirect(f"/case/{case_id}")
+                elif deleted:
+                    self.redirect("/?msg=" + urllib.parse.quote(
+                        "メールと、空になった案件を削除しました"))
+                else:
+                    self.redirect("/?msg=" + urllib.parse.quote(
+                        "原本があるため削除しませんでした"))
             elif path == "/cases/bulk-status":
                 case_ids = [int(v) for v in multi.get("case_id", [])
                             if v.isdigit()]
@@ -3724,6 +4208,7 @@ def serve(store: Store, port: int, open_browser: bool = False,
 
     server = QuietHTTPServer((bind_host, port), make_handler(app))
     app.server = server
+    app.start_auto_scan_thread()
     url = f"http://127.0.0.1:{port}/"
     print(f"{APP_NAME} {VERSION}: {url} (Ctrl+C で終了)")
     if bind_host == "0.0.0.0":
