@@ -395,6 +395,32 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertEqual(mcm.valid_accent("teal"), "teal")
         self.assertEqual(mcm.valid_accent("red;evil"), mcm.DEFAULT_ACCENT)
 
+    def test_date_range_and_completed_new_order(self):
+        mailbox = self.root / "sylpheed"
+        inbox = mailbox / "inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "1").write_bytes(make_mail(
+            "d1@example.jp", "古い案件", "本文",
+            date="Mon, 7 Dec 2020 10:00:00 +0900"))
+        (inbox / "2").write_bytes(make_mail(
+            "d2@example.jp", "新しい案件", "本文"))
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        rows = self.store.list_cases(date_from="2025-12-09",
+                                     date_to="2026-12-09")
+        self.assertEqual([r["title"] for r in rows], ["新しい案件"])
+        # A completed case with a new mail stays ahead of non-new cases.
+        with self.store.lock:
+            self.store.conn.execute(
+                "UPDATE cases SET status = '完了', new_flag = 1 "
+                "WHERE title = '古い案件'")
+            self.store.conn.execute(
+                "UPDATE cases SET status = '未対応', new_flag = 0 "
+                "WHERE title = '新しい案件'")
+            self.store.conn.commit()
+        rows = self.store.list_cases()
+        self.assertEqual(rows[0]["title"], "古い案件")
+
     def test_quick_scan_only_new_files(self):
         import os, time
         mailbox = self.root / "sylpheed"
