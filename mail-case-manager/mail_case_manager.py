@@ -53,7 +53,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.4.7"
+VERSION = "0.4.8"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -2137,6 +2137,34 @@ def _signature_start(trailing: list[str]) -> int | None:
     return None
 
 
+def attachment_disposition(name: str,
+                           content_type: str) -> tuple[str, str]:
+    """Effective content type and disposition for an attachment.
+
+    Browser-displayable types (PDF, images, plain text, audio, video)
+    are served inline so they open in the browser instead of being
+    downloaded; everything else downloads. HTML and SVG stay
+    downloads because inline they could run script in this app's
+    origin. A generic type from the sender is corrected from the
+    file name, so a PDF sent as application/octet-stream still
+    displays.
+    """
+    content_type = (content_type or "").split(";")[0].strip().lower()
+    guessed = mimetypes.guess_type(name)[0] or ""
+    if content_type in ("", "application/octet-stream",
+                        "binary/octet-stream") and guessed:
+        content_type = guessed
+    inline_types = {
+        "application/pdf", "text/plain",
+        "image/png", "image/jpeg", "image/gif", "image/webp",
+        "image/bmp", "image/avif",
+    }
+    if (content_type in inline_types
+            or content_type.startswith(("audio/", "video/"))):
+        return content_type, "inline"
+    return content_type or "application/octet-stream", "attachment"
+
+
 class App:
     def __init__(self, store: Store):
         self.store = store
@@ -2913,11 +2941,15 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
                     "再スキャンして場所を更新してください。</div>"), 404)
                 return
             name, content_type, data = result
+            content_type, disposition = attachment_disposition(
+                name, content_type)
             self.send_response(200)
             self.send_header("Content-Type", content_type)
             self.send_header(
                 "Content-Disposition",
-                "attachment; filename*=UTF-8''" + urllib.parse.quote(name))
+                f"{disposition}; filename*=UTF-8''"
+                + urllib.parse.quote(name))
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
