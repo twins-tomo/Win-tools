@@ -52,7 +52,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -1446,7 +1446,8 @@ class Store:
 
     def _case_where(self, query: str, status: str, source_id: int,
                     folder: str, only_new: bool, only_missing: bool,
-                    query_field: str = "all", query_regex: bool = False):
+                    query_field: str = "all", query_regex: bool = False,
+                    date_from: str = "", date_to: str = ""):
         clauses: list[str] = []
         params: list = []
         if status:
@@ -1468,6 +1469,20 @@ class Store:
             clauses.append(
                 "EXISTS (SELECT 1 FROM messages m WHERE m.case_id = c.id AND NOT EXISTS "
                 "(SELECT 1 FROM locations l WHERE l.message_id = m.id AND l.present = 1))")
+        if date_from or date_to:
+            # Cases with at least one mail in the range. date_iso is UTC;
+            # compare by calendar date with a day of slack on both ends.
+            conds, dparams = [], []
+            if date_from:
+                conds.append("date(m.date_iso) >= date(?, '-1 day')")
+                dparams.append(date_from)
+            if date_to:
+                conds.append("date(m.date_iso) <= date(?, '+1 day')")
+                dparams.append(date_to)
+            clauses.append(
+                "EXISTS (SELECT 1 FROM messages m WHERE m.case_id = c.id AND "
+                + " AND ".join(conds) + ")")
+            params.extend(dparams)
         if query:
             message_ids = self._search_message_ids(query, query_field, query_regex)
             if not message_ids:
@@ -1569,10 +1584,12 @@ class Store:
     def count_cases(self, query: str = "", status: str = "", source_id: int = 0,
                     folder: str = "", only_new: bool = False,
                     only_missing: bool = False, query_field: str = "all",
-                    query_regex: bool = False) -> int:
+                    query_regex: bool = False, date_from: str = "",
+                    date_to: str = "") -> int:
         where, params = self._case_where(query, status, source_id, folder,
                                          only_new, only_missing,
-                                         query_field, query_regex)
+                                         query_field, query_regex,
+                                         date_from, date_to)
         if where is None:
             return 0
         with self.lock:
@@ -1584,10 +1601,12 @@ class Store:
                    only_missing: bool = False, limit: int = 200,
                    offset: int = 0, sort: str = "",
                    query_field: str = "all",
-                   query_regex: bool = False) -> list[sqlite3.Row]:
+                   query_regex: bool = False, date_from: str = "",
+                   date_to: str = "") -> list[sqlite3.Row]:
         where, params = self._case_where(query, status, source_id, folder,
                                          only_new, only_missing,
-                                         query_field, query_regex)
+                                         query_field, query_regex,
+                                         date_from, date_to)
         if where is None:
             return []
         if sort == "last_asc":
@@ -2013,7 +2032,7 @@ def make_handler(app: App):
                         f"<td>{esc(r['status'])}</td>"
                         f"<td>{fmt_num(r['match_count'])} 通一致 / "
                         f"全 {fmt_num(r['message_count'])} 通</td>"
-                        f"<td>{esc(format_date(r['last_message_at'] or ''))}</td></tr>"
+                        f"<td class='date'>{esc(format_date(r['last_message_at'] or '')).replace(') ', ')<br>')}</td></tr>"
                         for r in rows)
                     results_html += (
                         f"<p>{fmt_num(len(rows))} 件の案件が一致しました"
@@ -2070,6 +2089,13 @@ def make_handler(app: App):
             if query_field not in SEARCH_FIELDS:
                 query_field = "all"
             query_regex = params.get("qregex") == "1"
+            today_date = datetime.now().date()
+            try:
+                year_ago = today_date.replace(year=today_date.year - 1)
+            except ValueError:  # Feb 29
+                year_ago = today_date.replace(year=today_date.year - 1, day=28)
+            date_from = params.get("date_from", year_ago.isoformat())
+            date_to = params.get("date_to", today_date.isoformat())
             search_error = ""
             if query_regex and query:
                 try:
@@ -2096,7 +2122,7 @@ def make_handler(app: App):
             columns = [c for c in saved_columns.split(",") if c in LIST_COLUMNS]
             total = (0 if search_error else store.count_cases(
                 query, status, source_id, folder, only_new, only_missing,
-                query_field, query_regex))
+                query_field, query_regex, date_from, date_to))
             pages = max(1, (total + page_size - 1) // page_size)
             try:
                 page_no = int(params.get("page") or 1)
@@ -2110,7 +2136,8 @@ def make_handler(app: App):
                 query, status, source_id, folder, only_new, only_missing,
                 limit=page_size, offset=(page_no - 1) * page_size,
                 sort=sort, query_field=query_field,
-                query_regex=query_regex))
+                query_regex=query_regex, date_from=date_from,
+                date_to=date_to))
             sources = store.list_sources()
             today = datetime.now().strftime("%Y-%m-%d")
 
@@ -2134,7 +2161,8 @@ def make_handler(app: App):
                 if key == "count":
                     return f"{fmt_num(case['message_count'])} 通"
                 if key == "last_date":
-                    return esc(format_date(case["last_message_at"] or ""))
+                    return esc(format_date(
+                        case["last_message_at"] or "")).replace(") ", ")<br>")
                 if key == "snippet":
                     return f"<span class='snippet'>{esc(case['last_snippet'] or '')}</span>"
                 return ""
@@ -2243,6 +2271,7 @@ def make_handler(app: App):
  <select name="qfield">{field_options}</select>
  <input name="q" value="{esc(query)}" placeholder="検索語" size="32">
  <label><input type="checkbox" name="qregex" value="1"{' checked' if query_regex else ''}> 正規表現</label>
+ <label>日付 <input type="date" name="date_from" value="{esc(date_from)}"> 〜 <input type="date" name="date_to" value="{esc(date_to)}"></label>
  <select name="status">{status_options}</select>
  <select name="source">{source_options}</select>
  <input name="folder" value="{esc(folder)}" placeholder="フォルダ名" size="16">
