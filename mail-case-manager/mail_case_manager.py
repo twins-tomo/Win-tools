@@ -52,7 +52,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.4.4"
+VERSION = "0.4.5"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -1164,16 +1164,35 @@ class Store:
         self.db_path = self.data_dir / "mail_cases.sqlite3"
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        # Compiled-pattern cache: REGEXP/REGEXPI run once per row, so
+        # recompiling (or even re-looking-up) the pattern each time is
+        # measurable on a full scan.
+        self._regex_cache: dict = {}
+
+        def regexp(pat, val, flags=0):
+            if not val:
+                return 0
+            key = (pat, flags)
+            rx = self._regex_cache.get(key)
+            if rx is None:
+                if len(self._regex_cache) > 64:
+                    self._regex_cache.clear()
+                rx = re.compile(pat, flags)
+                self._regex_cache[key] = rx
+            return 1 if rx.search(val) else 0
+
         self.conn.create_function(
-            "REGEXP", 2,
-            lambda pat, val: 1 if val and re.search(pat, val) else 0)
+            "REGEXP", 2, lambda pat, val: regexp(pat, val))
         self.conn.create_function(
-            "REGEXPI", 2,
-            lambda pat, val: 1 if val and re.search(pat, val, re.I) else 0)
+            "REGEXPI", 2, lambda pat, val: regexp(pat, val, re.I))
         self.conn.create_function(
             "PYCONTAINS", 3,
             lambda val, needle, cs: 1 if val and (
                 needle in val if cs else needle.lower() in val.lower()) else 0)
+        # Top-page search runs the same message search twice (count and
+        # list); cache the ids until a scan changes the messages.
+        self._search_cache: dict = {}
+        self.fts_trigram = False
         self.lock = threading.RLock()
         with self.lock:
             self.conn.executescript(SCHEMA)
@@ -1181,19 +1200,49 @@ class Store:
             self.conn.commit()
 
     def _init_fts(self) -> bool:
-        try:
-            self.conn.execute(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts "
-                "USING fts5(subject, sender, body_text, tokenize='trigram')")
-            return True
-        except sqlite3.Error:
+        # The trigram index is what makes substring search fast, but it
+        # only helps if searches actually use it and if it covers every
+        # searchable column (recipients was missing before v0.4.5, so an
+        # old table is rebuilt and refilled from messages).
+        row = self.conn.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'messages_fts'").fetchone()
+        existing = row[0] if row else ""
+        if existing and ("recipients" not in existing
+                         or "trigram" not in existing):
+            self.conn.execute("DROP TABLE messages_fts")
+            existing = ""
+        if not existing:
             try:
                 self.conn.execute(
-                    "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts "
-                    "USING fts5(subject, sender, body_text)")
-                return True
+                    "CREATE VIRTUAL TABLE messages_fts USING fts5("
+                    "subject, sender, recipients, body_text, "
+                    "tokenize='trigram')")
+                self.fts_trigram = True
             except sqlite3.Error:
-                return False
+                try:
+                    self.conn.execute(
+                        "CREATE VIRTUAL TABLE messages_fts USING fts5("
+                        "subject, sender, recipients, body_text)")
+                except sqlite3.Error:
+                    return False
+        else:
+            self.fts_trigram = "trigram" in existing
+        try:
+            fts_count = self.conn.execute(
+                "SELECT COUNT(*) FROM messages_fts").fetchone()[0]
+            msg_count = self.conn.execute(
+                "SELECT COUNT(*) FROM messages").fetchone()[0]
+            if fts_count != msg_count:
+                self.conn.execute("DELETE FROM messages_fts")
+                self.conn.execute(
+                    "INSERT INTO messages_fts"
+                    "(rowid, subject, sender, recipients, body_text) "
+                    "SELECT id, subject, sender, recipients, body_text "
+                    "FROM messages")
+        except sqlite3.Error:
+            return False
+        return True
 
     # -- sources ---------------------------------------------------------
     def add_source(self, name: str, type_: str, path: str) -> int:
@@ -1362,6 +1411,7 @@ class Store:
 
     def _upsert_message(self, identity: str, thread: str, content_hash: str,
                         parsed: ParsedMail) -> tuple[int, bool]:
+        self._search_cache.clear()
         row = self.conn.execute(
             "SELECT * FROM messages WHERE identity_key = ?", (identity,)).fetchone()
         if row is not None and parsed.message_id and \
@@ -1410,6 +1460,8 @@ class Store:
         message_id = int(row["id"])
         changed = (row["content_hash"] != content_hash or
                    row["subject"] != parsed.subject or
+                   row["sender"] != parsed.sender or
+                   row["recipients"] != parsed.recipients or
                    row["body_text"] != parsed.body_text)
         self.conn.execute(
             """
@@ -1430,8 +1482,10 @@ class Store:
             return
         self.conn.execute("DELETE FROM messages_fts WHERE rowid = ?", (message_id,))
         self.conn.execute(
-            "INSERT INTO messages_fts(rowid, subject, sender, body_text) VALUES (?, ?, ?, ?)",
-            (message_id, parsed.subject, parsed.sender, parsed.body_text))
+            "INSERT INTO messages_fts(rowid, subject, sender, recipients, body_text) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (message_id, parsed.subject, parsed.sender, parsed.recipients,
+             parsed.body_text))
 
     # -- queries ------------------------------------------------------------
     def stats(self) -> dict:
@@ -1519,8 +1573,12 @@ class Store:
                     raise ValueError(f"正規表現が不正です: {exc}") from exc
                 func = "REGEXP" if case_sensitive else "REGEXPI"
                 return f"{func}(?, {column})", [value]
-            return (f"PYCONTAINS({column}, ?, ?)",
-                    [value, 1 if case_sensitive else 0])
+            if case_sensitive:
+                return f"instr({column}, ?) > 0", [value]
+            if self._native_match_ok(value):
+                clause, pattern = self._like_clause(column, value)
+                return clause, [pattern]
+            return (f"PYCONTAINS({column}, ?, ?)", [value, 0])
 
         field_map = {
             "subject": "m.subject",
@@ -1576,12 +1634,38 @@ class Store:
             where.append(
                 "NOT EXISTS (SELECT 1 FROM locations l "
                 "WHERE l.message_id = m.id AND l.present = 1)")
+        # With AND joining, one indexable condition can narrow the
+        # candidates through the trigram index; the exact clauses
+        # above still verify every condition. OR joining cannot,
+        # because other conditions may match outside the candidates.
+        candidate_join = ""
+        candidate_params: list = []
+        if (not use_regex and joiner == "AND"
+                and self.fts and self.fts_trigram):
+            eligible = []
+            if keyword:
+                eligible.append((keyword, ["subject", "sender",
+                                           "recipients", "body_text"]))
+            for key in ("subject", "sender", "recipients", "body"):
+                value = (cond.get(key) or "").strip()
+                if value:
+                    column = {"body": "body_text"}.get(key, key)
+                    eligible.append((value, [column]))
+            for value, columns in eligible:
+                if len(value) >= 3 and self._native_match_ok(value):
+                    candidate_join = (
+                        " JOIN (SELECT rowid AS mid FROM messages_fts "
+                        "WHERE messages_fts MATCH ?) f ON f.mid = m.id")
+                    candidate_params = [
+                        self._fts_match_expr([value], columns)]
+                    break
         sql = """
             SELECT c.*, COUNT(DISTINCT m.id) AS match_count,
                    (SELECT COUNT(*) FROM messages mm
                     WHERE mm.case_id = c.id) AS message_count
             FROM cases c JOIN messages m ON m.case_id = c.id
-        """
+        """ + candidate_join
+        params = candidate_params + params
         if where:
             sql += " WHERE " + " AND ".join(where)
         sql += (" GROUP BY c.id ORDER BY c.last_message_at DESC LIMIT ?")
@@ -1642,6 +1726,31 @@ class Store:
         with self.lock:
             return self.conn.execute(sql, params).fetchall()
 
+    @staticmethod
+    def _native_match_ok(term: str) -> bool:
+        # LIKE and the trigram index fold case for ASCII only, while
+        # PYCONTAINS folds Unicode. They agree unless the term itself
+        # has non-ASCII cased letters (full-width Latin, accents).
+        return not any(ord(c) > 127 and c.lower() != c.upper()
+                       for c in term)
+
+    @staticmethod
+    def _like_clause(column: str, term: str):
+        pattern = "%" + term.replace("\\", "\\\\").replace(
+            "%", "\\%").replace("_", "\\_") + "%"
+        return f"{column} LIKE ? ESCAPE '\\'", pattern
+
+    def _fts_match_expr(self, terms: list[str], columns: list[str]) -> str:
+        # One quoted phrase per term; a trigram phrase match is a
+        # substring match, so candidates are a superset of the exact
+        # matches and still get verified below.
+        parts = []
+        for term in terms:
+            phrase = '"' + term.replace('"', '""') + '"'
+            parts.append("(" + " OR ".join(
+                f"{c} : {phrase}" for c in columns) + ")")
+        return " AND ".join(parts)
+
     def _search_message_ids(self, query: str, field: str = "all",
                             use_regex: bool = False) -> list[int]:
         columns = {
@@ -1651,7 +1760,11 @@ class Store:
         query = query.strip()
         if not query:
             return []
+        cache_key = (query, field, use_regex)
         with self.lock:
+            cached = self._search_cache.get(cache_key)
+            if cached is not None:
+                return list(cached)
             if use_regex:
                 try:
                     re.compile(query)
@@ -1662,17 +1775,66 @@ class Store:
                 rows = self.conn.execute(
                     f"SELECT id FROM messages WHERE {clause} LIMIT 1000",
                     [query] * len(columns)).fetchall()
-                return [int(r[0]) for r in rows]
-            terms = [t for t in re.split(r"\s+", query) if t]
-            clauses, params = [], []
-            for term in terms:
+                result = [int(r[0]) for r in rows]
+            else:
+                result = self._search_message_ids_plain(query, columns)
+            if len(self._search_cache) > 32:
+                self._search_cache.clear()
+            self._search_cache[cache_key] = list(result)
+            return result
+
+    def _search_message_ids_plain(self, query: str,
+                                  columns: list[str]) -> list[int]:
+        terms = [t for t in re.split(r"\s+", query) if t]
+        # Exact-match clauses, used both for verification of index
+        # candidates and for the fallback full scan.
+        clauses, params = [], []
+        for term in terms:
+            if self._native_match_ok(term):
+                sub, sub_params = [], []
+                for c in columns:
+                    clause, pattern = self._like_clause(c, term)
+                    sub.append(clause)
+                    sub_params.append(pattern)
+                clauses.append("(" + " OR ".join(sub) + ")")
+                params.extend(sub_params)
+            else:
                 clauses.append("(" + " OR ".join(
                     f"PYCONTAINS({c}, ?, 0)" for c in columns) + ")")
                 params.extend([term] * len(columns))
-            rows = self.conn.execute(
-                f"SELECT id FROM messages WHERE {' AND '.join(clauses)} "
-                "LIMIT 1000", params).fetchall()
-            return [int(r[0]) for r in rows]
+        exact = " AND ".join(clauses)
+        # The trigram index needs at least 3 characters per term, so
+        # short terms (a 2-character Japanese word, say) cannot use it;
+        # longer terms in the same query still narrow the candidates.
+        long_terms = [t for t in terms
+                      if len(t) >= 3 and self._native_match_ok(t)]
+        if self.fts and self.fts_trigram and long_terms:
+            match_expr = self._fts_match_expr(long_terms, columns)
+            result: list[int] = []
+            offset = 0
+            while len(result) < 1000:
+                candidates = [int(r[0]) for r in self.conn.execute(
+                    "SELECT rowid FROM messages_fts "
+                    "WHERE messages_fts MATCH ? "
+                    "ORDER BY rowid LIMIT 1000 OFFSET ?",
+                    (match_expr, offset)).fetchall()]
+                if not candidates:
+                    break
+                offset += len(candidates)
+                placeholders = ",".join("?" * len(candidates))
+                rows = self.conn.execute(
+                    f"SELECT id FROM messages "
+                    f"WHERE id IN ({placeholders}) AND {exact} "
+                    "ORDER BY id",
+                    candidates + params).fetchall()
+                result.extend(int(r[0]) for r in rows)
+                if len(candidates) < 1000:
+                    break
+            return result[:1000]
+        rows = self.conn.execute(
+            f"SELECT id FROM messages WHERE {exact} LIMIT 1000",
+            params).fetchall()
+        return [int(r[0]) for r in rows]
 
     def get_case(self, case_id: int) -> sqlite3.Row | None:
         with self.lock:
