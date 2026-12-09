@@ -351,6 +351,21 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertNotIn("<details", mcm.render_body_html(body, False))
         short = "a\n> x\n> y\nb"
         self.assertNotIn("<details", mcm.render_body_html(short, True))
+        # A signature after the quote still folds, signature visible.
+        signed = body + "\n-- \n山田太郎\n山田株式会社\ntaro@example.jp"
+        folded = mcm.render_body_html(signed, True)
+        self.assertIn("<details", folded)
+        self.assertIn("引用 6 行", folded)
+        self.assertLess(folded.index("</details>"),
+                        folded.index("山田太郎"))
+        # Separator variants and a marker-only signature also fold.
+        ruled = body + "\n----------\n山田太郎"
+        self.assertIn("<details", mcm.render_body_html(ruled, True))
+        marker = body + "\n山田太郎\nTEL 075-000-0000"
+        self.assertIn("<details", mcm.render_body_html(marker, True))
+        # Reply text after the quote keeps it unfolded.
+        replied = body + "\nありがとうございます。\n確認しました。"
+        self.assertNotIn("<details", mcm.render_body_html(replied, True))
 
     def test_number_date_elapsed_formats(self):
         self.assertEqual(mcm.fmt_num(1234567), "1,234,567")
