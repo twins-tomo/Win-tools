@@ -367,6 +367,27 @@ class MailCaseManagerTest(unittest.TestCase):
         replied = body + "\nありがとうございます。\n確認しました。"
         self.assertNotIn("<details", mcm.render_body_html(replied, True))
 
+    def test_attachment_disposition_inline_pdf(self):
+        self.assertEqual(
+            mcm.attachment_disposition("a.pdf", "application/pdf"),
+            ("application/pdf", "inline"))
+        # A PDF sent with a generic type is corrected from the name.
+        self.assertEqual(
+            mcm.attachment_disposition("a.pdf", "application/octet-stream"),
+            ("application/pdf", "inline"))
+        self.assertEqual(
+            mcm.attachment_disposition("a.png", "image/png"),
+            ("image/png", "inline"))
+        # HTML/SVG and office documents still download.
+        self.assertEqual(
+            mcm.attachment_disposition("a.html", "text/html")[1],
+            "attachment")
+        self.assertEqual(
+            mcm.attachment_disposition("a.svg", "image/svg+xml")[1],
+            "attachment")
+        self.assertEqual(
+            mcm.attachment_disposition("a.xlsx", "")[1], "attachment")
+
     def test_number_date_elapsed_formats(self):
         self.assertEqual(mcm.fmt_num(1234567), "1,234,567")
         self.assertEqual(mcm.format_elapsed(9), "9秒")
