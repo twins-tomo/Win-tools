@@ -53,7 +53,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -461,6 +461,27 @@ def _rel_folder(root: Path, directory: Path) -> str:
         return directory.name
     parts = [p for p in rel.parts if p not in (".", "")]
     return "/".join(parts) if parts else root.name
+
+
+def rewrite_path_prefix(value: str, old_root: str, new_root: str) -> str:
+    """Replace a leading old_root in a stored path with new_root.
+
+    Matching is case-insensitive and separator-insensitive so a move
+    like d:\\mail to e:\\mail rewrites d:\\mail\\inbox\\1 but not
+    d:\\mailbox\\1."""
+    if not value or not old_root:
+        return value
+    old = old_root.rstrip("\\/")
+    new = new_root.rstrip("\\/")
+    normalized = value.replace("\\", "/")
+    old_norm = old.replace("\\", "/")
+    if normalized.lower() == old_norm.lower():
+        return new
+    if normalized.lower().startswith(old_norm.lower() + "/"):
+        rest = normalized[len(old_norm):]
+        sep = "\\" if "\\" in new_root else "/"
+        return new + rest.replace("/", sep)
+    return value
 
 
 def parse_exclude_dirs(value: str) -> list[str]:
@@ -1486,6 +1507,57 @@ class Store:
                  "\n".join(parse_exclude_dirs(exclude_dirs))))
             self.conn.commit()
             return int(cur.lastrowid)
+
+    def update_source(self, source_id: int, name: str,
+                      new_path: str) -> int:
+        """Rename a source and/or move its path.
+
+        Stored original locations under the old path are rewritten to
+        the new path so attachments open immediately and the next scan
+        matches the same locations. Returns locations rewritten."""
+        new_path = (new_path or "").strip()
+        if not new_path:
+            raise ValueError("パスを指定してください")
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT name, path FROM sources WHERE id = ?",
+                (source_id,)).fetchone()
+            if row is None:
+                return 0
+            old_path = row["path"]
+            self.conn.execute(
+                "UPDATE sources SET name = ?, path = ? WHERE id = ?",
+                (name.strip() or row["name"], new_path, source_id))
+            rewritten = 0
+            if old_path.rstrip("\\/").lower() != new_path.rstrip("\\/").lower():
+                locations = self.conn.execute(
+                    "SELECT id, container, locator_json FROM locations "
+                    "WHERE source_id = ?", (source_id,)).fetchall()
+                for loc in locations:
+                    container = rewrite_path_prefix(
+                        loc["container"], old_path, new_path)
+                    try:
+                        locator = json.loads(loc["locator_json"] or "{}")
+                    except ValueError:
+                        locator = {}
+                    changed = container != loc["container"]
+                    for key in ("path", "folder_dir"):
+                        if isinstance(locator.get(key), str):
+                            updated = rewrite_path_prefix(
+                                locator[key], old_path, new_path)
+                            if updated != locator[key]:
+                                locator[key] = updated
+                                changed = True
+                    if changed:
+                        self.conn.execute(
+                            "UPDATE locations SET container = ?, "
+                            "locator_json = ? WHERE id = ?",
+                            (container,
+                             json.dumps(locator, ensure_ascii=False),
+                             loc["id"]))
+                        rewritten += 1
+            self.conn.commit()
+            return rewritten
 
     def set_source_exclude_dirs(self, source_id: int, exclude_dirs: str) -> None:
         with self.lock:
@@ -3572,7 +3644,14 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
             for source in sources:
                 rows.append(f"""
 <tr><td>{esc(source.name)}</td><td>{esc(SOURCE_TYPES.get(source.type, source.type))}</td>
-<td>{esc(source.path)}
+<td>
+<form method="post" action="/sources/{source.id}/edit">
+<input type="hidden" name="csrf" value="{app.csrf}">
+<label class="small">名前 <input name="name" value="{esc(source.name)}" size="18"></label><br>
+<label class="small">パス <input name="path" value="{esc(source.path)}" size="42"></label>
+<button type="submit" class="sub">保存</button>
+<div class="small">メールボックスを移動したときはパスを書き換えて保存してください。保存済みの原本参照も新しいパスへ付け替えます。</div>
+</form>
 <form method="post" action="/sources/{source.id}/exclude" style="margin-top:6px">
 <input type="hidden" name="csrf" value="{app.csrf}">
 <label class="small">除外するサブディレクトリ (1行に1つ)<br>
@@ -3799,6 +3878,16 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
                 except ValueError:
                     pass
                 self.redirect("/sources")
+            elif re.fullmatch(r"/sources/\d+/edit", path):
+                try:
+                    rewritten = store.update_source(
+                        int(path.split("/")[2]), form.get("name", ""),
+                        form.get("path", ""))
+                    self.redirect("/sources?msg=" + urllib.parse.quote(
+                        f"ソースを保存しました。原本参照 {fmt_num(rewritten)} 件を"
+                        "新しいパスへ付け替えました"))
+                except ValueError as exc:
+                    self.redirect("/sources?msg=" + urllib.parse.quote(str(exc)))
             elif re.fullmatch(r"/sources/\d+/exclude", path):
                 store.set_source_exclude_dirs(int(path.split("/")[2]),
                                               form.get("exclude_dirs", ""))
