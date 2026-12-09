@@ -18,14 +18,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import mail_case_manager as mcm  # noqa: E402
 
 
-def make_mail(message_id, subject, body, references=None, date="Mon, 7 Dec 2026 10:00:00 +0900"):
+def make_mail(message_id, subject, body, references=None, date="Mon, 7 Dec 2026 10:00:00 +0900",
+              to="me@example.jp", cc=None, extra_headers=None):
     headers = [
         "From: Sender <sender@example.jp>",
-        "To: me@example.jp",
+        f"To: {to}",
         f"Subject: {subject}",
         f"Date: {date}",
         f"Message-ID: <{message_id}>",
     ]
+    if cc:
+        headers.append(f"Cc: {cc}")
+    if extra_headers:
+        headers.extend(extra_headers)
     if references:
         headers.append("References: " + " ".join(f"<{r}>" for r in references))
         headers.append(f"In-Reply-To: <{references[-1]}>")
@@ -180,7 +185,7 @@ class MailCaseManagerTest(unittest.TestCase):
         (folder / "mail1.eml").unlink()
         result = self.store.scan_source(source)
         self.assertEqual(result["found"], 0)
-        self.assertEqual(self.store.stats()["missing_messages"], 1)
+        self.assertEqual(self.store.count_cases(only_missing=True), 1)
         # Stored body text remains searchable even though the original is gone.
         self.assertEqual(len(self.store.list_cases(query="Outlook本文")), 1)
 
@@ -648,6 +653,147 @@ class MailCaseManagerTest(unittest.TestCase):
         self.store.scan_source(self.store.get_source(source.id))
         titles = {c["title"]: c["tags"] for c in self.store.list_cases()}
         self.assertEqual(titles["2月の請求書"], "")
+
+
+    def test_excluded_subdirectories(self):
+        mailbox = self.root / "sylpheed"
+        for folder, mid in (("inbox", "e1@example.jp"),
+                            ("trash", "e2@example.jp"),
+                            ("inbox/old", "e3@example.jp"),
+                            ("other/old", "e4@example.jp")):
+            directory = mailbox / folder
+            directory.mkdir(parents=True)
+            (directory / "1").write_bytes(make_mail(mid, folder, "本文"))
+        source_id = self.store.add_source(
+            "t", "sylpheed", str(mailbox), exclude_dirs="trash\ninbox/old")
+        source = self.store.get_source(source_id)
+        self.assertEqual(mcm.count_source_messages(source), 2)
+        result = self.store.scan_source(source)
+        self.assertEqual(result["found"], 2)
+        titles = sorted(c["title"] for c in self.store.list_cases())
+        self.assertEqual(titles, ["inbox", "other/old"])
+        # Changing the exclusion and rescanning picks the rest up.
+        self.store.set_source_exclude_dirs(source_id, "")
+        result = self.store.scan_source(self.store.get_source(source_id))
+        self.assertEqual(result["found"], 4)
+        self.assertEqual(len(self.store.list_cases()), 4)
+
+    def test_to_cc_and_arbitrary_header_search(self):
+        mailbox, _ = self._mailbox_with([
+            make_mail("h1@example.jp", "案件1", "本文",
+                      to="alice@example.jp", cc="bob@example.jp",
+                      extra_headers=["X-Mailer: TestMailer 1.0",
+                                     "List-Id: news.example.jp"]),
+            make_mail("h2@example.jp", "案件2", "本文",
+                      to="bob@example.jp",
+                      extra_headers=["X-Mailer: Other 2.0"]),
+        ])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        def titles(cond):
+            return sorted(r["title"] for r in self.store.search_cases(cond))
+        self.assertEqual(titles({"to": "alice"}), ["案件1"])
+        self.assertEqual(titles({"to": "bob"}), ["案件2"])
+        self.assertEqual(titles({"cc": "bob"}), ["案件1"])
+        self.assertEqual(titles({"recipients": "bob"}), ["案件1", "案件2"])
+        self.assertEqual(titles({"header_name": "X-Mailer",
+                                 "header_value": "TestMailer"}), ["案件1"])
+        self.assertEqual(titles({"header_name": "list-id",
+                                 "header_value": "news"}), ["案件1"])
+        self.assertEqual(titles({"header_name": "X-Mailer",
+                                 "header_value": r"Other \d",
+                                 "regex": True}), ["案件2"])
+        with self.assertRaises(ValueError):
+            self.store.search_cases({"header_name": "bad name",
+                                     "header_value": "x"})
+        message = self.store.case_messages(
+            self.store.list_cases()[0]["id"])[0]
+        pairs = dict(json.loads(message["headers_json"]))
+        self.assertIn("X-Mailer", pairs)
+
+
+    def test_delete_missing_messages(self):
+        mailbox, inbox = self._mailbox_with([
+            make_mail("d1@example.jp", "残る案件", "本文",
+                      references=["root@example.jp"]),
+            make_mail("d2@example.jp", "Re: 残る案件", "本文",
+                      references=["root@example.jp"]),
+            make_mail("d3@example.jp", "消える案件", "本文"),
+        ])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        (inbox / "2").unlink()
+        (inbox / "3").unlink()
+        self.store.scan_source(self.store.get_source(source.id))
+        self.assertEqual(self.store.count_missing_messages(), 2)
+        deleted, cases_deleted = self.store.delete_missing_messages()
+        self.assertEqual((deleted, cases_deleted), (2, 1))
+        cases = self.store.list_cases()
+        self.assertEqual([c["title"] for c in cases], ["残る案件"])
+        self.assertEqual(len(self.store.case_messages(cases[0]["id"])), 1)
+        self.assertEqual(self.store.delete_missing_messages(), (0, 0))
+
+    def test_auto_quick_scan_tick(self):
+        mailbox, _ = self._mailbox_with([
+            make_mail("q1@example.jp", "案件", "本文")])
+        self.add("sylpheed", mailbox)
+        app = mcm.App(self.store)
+        self.assertFalse(app.auto_scan_tick(now=10 ** 9))  # disabled
+        self.store.set_setting("auto_quick_scan", "1")
+        self.store.set_setting("auto_quick_scan_minutes", "10")
+        app._auto_scan_last = 1000.0
+        self.assertFalse(app.auto_scan_tick(now=1000.0 + 599))
+        self.assertTrue(app.auto_scan_tick(now=1000.0 + 600))
+        # Wait for the background scan to finish.
+        import time
+        for _ in range(100):
+            if not app.scan_state["running"]:
+                break
+            time.sleep(0.05)
+        self.assertFalse(app.scan_state["running"])
+        self.assertEqual(len(self.store.list_cases()), 1)
+
+
+    def test_delete_missing_individually_and_by_folder(self):
+        mailbox = self.root / "sylpheed"
+        for folder, mid in (("inbox", "f1@example.jp"),
+                            ("inbox", "f2@example.jp"),
+                            ("old", "f3@example.jp"),
+                            ("keep", "f4@example.jp")):
+            directory = mailbox / folder
+            directory.mkdir(parents=True, exist_ok=True)
+            name = "1" if not (directory / "1").exists() else "2"
+            refs = ["root@example.jp"] if folder == "inbox" else None
+            (directory / name).write_bytes(
+                make_mail(mid, folder, "本文", references=refs))
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        for folder in ("inbox", "old"):
+            for path in (mailbox / folder).iterdir():
+                path.unlink()
+        self.store.scan_source(self.store.get_source(source.id))
+        rows = {(r["folder_path"], r["count"])
+                for r in self.store.missing_by_folder()}
+        self.assertEqual(rows, {("inbox", 2), ("old", 1)})
+        # Individual deletion from the case page path.
+        inbox_case = [c for c in self.store.list_cases()
+                      if c["title"] == "inbox"][0]
+        message = self.store.case_messages(inbox_case["id"])[0]
+        deleted, case_id = self.store.delete_missing_message(message["id"])
+        self.assertTrue(deleted)
+        self.assertEqual(case_id, inbox_case["id"])
+        # A message whose original exists is not deleted this way.
+        keep_case = [c for c in self.store.list_cases()
+                     if c["title"] == "keep"][0]
+        keep_message = self.store.case_messages(keep_case["id"])[0]
+        self.assertEqual(
+            self.store.delete_missing_message(keep_message["id"]),
+            (False, None))
+        # Folder-unit deletion.
+        deleted, cases_deleted = self.store.delete_missing_in_folder(
+            source.id, "old")
+        self.assertEqual((deleted, cases_deleted), (1, 1))
+        self.assertEqual(self.store.count_missing_messages(), 1)
 
 
 
