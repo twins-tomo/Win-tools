@@ -52,7 +52,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -83,6 +83,11 @@ CASE_HEADERS = {
     "attachments": "添付",
 }
 DEFAULT_CASE_HEADERS = list(CASE_HEADERS)
+
+
+def break_date(text: str) -> str:
+    """Escape a formatted date and break after the year and the weekday."""
+    return esc(text).replace("年", "年<br>", 1).replace(") ", ")<br>")
 
 
 def valid_accent(value: str) -> str:
@@ -1120,6 +1125,9 @@ CREATE TABLE IF NOT EXISTS locations (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_case ON messages(case_id);
 CREATE INDEX IF NOT EXISTS idx_locations_source ON locations(source_id, present);
+CREATE INDEX IF NOT EXISTS idx_messages_case_date ON messages(case_id, date_iso);
+CREATE INDEX IF NOT EXISTS idx_cases_order ON cases(new_flag DESC, last_message_at DESC);
+CREATE INDEX IF NOT EXISTS idx_cases_status ON cases(status, last_message_at DESC);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL DEFAULT ''
@@ -2032,7 +2040,7 @@ def make_handler(app: App):
                         f"<td>{esc(r['status'])}</td>"
                         f"<td>{fmt_num(r['match_count'])} 通一致 / "
                         f"全 {fmt_num(r['message_count'])} 通</td>"
-                        f"<td class='date'>{esc(format_date(r['last_message_at'] or '')).replace(') ', ')<br>')}</td></tr>"
+                        f"<td class='date'>{break_date(format_date(r['last_message_at'] or ''))}</td></tr>"
                         for r in rows)
                     results_html += (
                         f"<p>{fmt_num(len(rows))} 件の案件が一致しました"
@@ -2161,8 +2169,8 @@ def make_handler(app: App):
                 if key == "count":
                     return f"{fmt_num(case['message_count'])} 通"
                 if key == "last_date":
-                    return esc(format_date(
-                        case["last_message_at"] or "")).replace(") ", ")<br>")
+                    return break_date(format_date(
+                        case["last_message_at"] or ""))
                 if key == "snippet":
                     return f"<span class='snippet'>{esc(case['last_snippet'] or '')}</span>"
                 return ""
