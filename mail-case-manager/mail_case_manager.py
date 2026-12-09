@@ -38,6 +38,7 @@ import sqlite3
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 import webbrowser
 from dataclasses import dataclass, field
@@ -52,7 +53,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.4.5"
+VERSION = "0.4.6"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -1193,11 +1194,26 @@ class Store:
         # list); cache the ids until a scan changes the messages.
         self._search_cache: dict = {}
         self.fts_trigram = False
+        self._fts_trigram_capable = False
+        self._fts_rebuild_needed = False
+        self._fts_rebuilding = False
+        self._fts_dirty_ids: set[int] = set()
+        self._fts_rebuild_thread: threading.Thread | None = None
         self.lock = threading.RLock()
         with self.lock:
             self.conn.executescript(SCHEMA)
             self.fts = self._init_fts()
             self.conn.commit()
+        if self._fts_rebuild_needed:
+            # Refilling the index can take a while with many mails.
+            # Doing it here would delay the tray icon and the web UI
+            # with no visible sign of life, so refill in the
+            # background and let search fall back to a plain scan
+            # until the index is ready.
+            self._fts_rebuilding = True
+            self._fts_rebuild_thread = threading.Thread(
+                target=self._rebuild_fts, daemon=True)
+            self._fts_rebuild_thread.start()
 
     def _init_fts(self) -> bool:
         # The trigram index is what makes substring search fast, but it
@@ -1218,7 +1234,7 @@ class Store:
                     "CREATE VIRTUAL TABLE messages_fts USING fts5("
                     "subject, sender, recipients, body_text, "
                     "tokenize='trigram')")
-                self.fts_trigram = True
+                self._fts_trigram_capable = True
             except sqlite3.Error:
                 try:
                     self.conn.execute(
@@ -1227,22 +1243,94 @@ class Store:
                 except sqlite3.Error:
                     return False
         else:
-            self.fts_trigram = "trigram" in existing
+            self._fts_trigram_capable = "trigram" in existing
         try:
             fts_count = self.conn.execute(
                 "SELECT COUNT(*) FROM messages_fts").fetchone()[0]
             msg_count = self.conn.execute(
                 "SELECT COUNT(*) FROM messages").fetchone()[0]
-            if fts_count != msg_count:
-                self.conn.execute("DELETE FROM messages_fts")
-                self.conn.execute(
+        except sqlite3.Error:
+            return False
+        if fts_count != msg_count:
+            if fts_count:
+                # Start from an empty table; deleting every indexed
+                # row one by one can be as slow as refilling.
+                self.conn.execute("DROP TABLE messages_fts")
+                if self._fts_trigram_capable:
+                    self.conn.execute(
+                        "CREATE VIRTUAL TABLE messages_fts USING fts5("
+                        "subject, sender, recipients, body_text, "
+                        "tokenize='trigram')")
+                else:
+                    self.conn.execute(
+                        "CREATE VIRTUAL TABLE messages_fts USING fts5("
+                        "subject, sender, recipients, body_text)")
+            self._fts_rebuild_needed = True
+            print(f"全文検索インデックスを作り直しています"
+                  f"({msg_count} 通、バックグラウンド実行)",
+                  file=sys.stderr, flush=True)
+        else:
+            self.fts_trigram = self._fts_trigram_capable
+        return True
+
+    def _rebuild_fts(self) -> None:
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            last_id = 0
+            while True:
+                cur = conn.execute(
                     "INSERT INTO messages_fts"
                     "(rowid, subject, sender, recipients, body_text) "
                     "SELECT id, subject, sender, recipients, body_text "
-                    "FROM messages")
-        except sqlite3.Error:
-            return False
-        return True
+                    "FROM messages WHERE id > ? ORDER BY id LIMIT 1000",
+                    (last_id,))
+                conn.commit()
+                if cur.rowcount < 1000:
+                    break
+                last_id = conn.execute(
+                    "SELECT MAX(rowid) FROM messages_fts").fetchone()[0]
+            while True:
+                # Catch up mails scanned while refilling, plus any
+                # that arrived after their batch had passed.
+                conn.execute(
+                    "INSERT INTO messages_fts"
+                    "(rowid, subject, sender, recipients, body_text) "
+                    "SELECT id, subject, sender, recipients, body_text "
+                    "FROM messages WHERE id NOT IN "
+                    "(SELECT rowid FROM messages_fts)")
+                conn.commit()
+                with self.lock:
+                    dirty = list(self._fts_dirty_ids)
+                    self._fts_dirty_ids.clear()
+                    if not dirty:
+                        self._fts_rebuilding = False
+                        self.fts_trigram = self._fts_trigram_capable
+                        self._search_cache.clear()
+                        break
+                for message_id in dirty:
+                    conn.execute(
+                        "DELETE FROM messages_fts WHERE rowid = ?",
+                        (message_id,))
+                    conn.execute(
+                        "INSERT INTO messages_fts"
+                        "(rowid, subject, sender, recipients, body_text) "
+                        "SELECT id, subject, sender, recipients, body_text "
+                        "FROM messages WHERE id = ?", (message_id,))
+                conn.commit()
+            print("全文検索インデックスの作り直しが終わりました",
+                  file=sys.stderr, flush=True)
+        except Exception:
+            traceback.print_exc()
+            with self.lock:
+                self._fts_rebuilding = False
+        finally:
+            conn.close()
+
+    def wait_fts_rebuild(self, timeout: float | None = None) -> bool:
+        thread = self._fts_rebuild_thread
+        if thread is not None:
+            thread.join(timeout)
+        return not self._fts_rebuilding
 
     # -- sources ---------------------------------------------------------
     def add_source(self, name: str, type_: str, path: str) -> int:
@@ -1479,6 +1567,11 @@ class Store:
 
     def _fts_upsert(self, message_id: int, parsed: ParsedMail) -> None:
         if not self.fts:
+            return
+        if self._fts_rebuilding:
+            # The background refill owns the index right now; it
+            # re-indexes these ids when it catches up.
+            self._fts_dirty_ids.add(message_id)
             return
         self.conn.execute("DELETE FROM messages_fts WHERE rowid = ?", (message_id,))
         self.conn.execute(
@@ -3191,14 +3284,23 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     data_dir = Path(args.data_dir).expanduser() if args.data_dir else default_data_dir()
-    store = Store(data_dir)
     command = args.command or "serve"
+    if command == "serve" and (sys.stdout is None or sys.stderr is None):
+        # pythonw.exe (no console): send output to a log file instead.
+        # This must happen before Store() so that a startup failure
+        # (index rebuild, locked database, ...) lands in the log
+        # instead of vanishing with the process.
+        data_dir.mkdir(parents=True, exist_ok=True)
+        log = open(data_dir / "app.log", "a", encoding="utf-8",
+                   buffering=1)
+        sys.stdout = sys.stderr = log
+        print(f"{APP_NAME} {VERSION} を起動しています", flush=True)
+    try:
+        store = Store(data_dir)
+    except Exception:
+        traceback.print_exc()
+        return 1
     if command == "serve":
-        if sys.stdout is None or sys.stderr is None:
-            # pythonw.exe (no console): send output to a log file instead.
-            log = open(data_dir / "app.log", "a", encoding="utf-8",
-                       buffering=1)
-            sys.stdout = sys.stderr = log
         port = getattr(args, "port", None)
         if not port:
             try:
@@ -3207,9 +3309,13 @@ def main(argv: list[str] | None = None) -> int:
                 port = DEFAULT_PORT
             if not (1024 <= port <= 65535):
                 port = DEFAULT_PORT
-        serve(store, port,
-              open_browser=getattr(args, "open_browser", False),
-              use_tray=not getattr(args, "no_tray", False))
+        try:
+            serve(store, port,
+                  open_browser=getattr(args, "open_browser", False),
+                  use_tray=not getattr(args, "no_tray", False))
+        except Exception:
+            traceback.print_exc()
+            return 1
     elif command == "scan":
         for result in store.scan_all(quick=args.quick):
             print(f"{result['source']}: 検出 {result['found']} / 新規 {result['new']} / "
