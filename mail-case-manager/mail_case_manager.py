@@ -52,7 +52,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.4.2"
+VERSION = "0.4.4"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -1770,15 +1770,16 @@ class Store:
 # --------------------------------------------------------------------------
 
 CSS = """
+*{box-sizing:border-box}
 body{font-family:"Segoe UI","Hiragino Sans","Noto Sans JP",sans-serif;margin:0;
  background:#f6f7f9;color:#1c2430}
-header{background:var(--accent);color:#fff;padding:10px 18px;display:flex;gap:18px;align-items:center}
+header{background:var(--accent);color:#fff;padding:10px 18px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
 header a{color:#fff;text-decoration:none;font-weight:600}
 header nav a{font-weight:400;opacity:.9}
-main{max-width:1100px;margin:18px auto;padding:0 14px 40px}
+main{max-width:1160px;margin:18px auto;padding:0 14px 40px}
 .card{background:#fff;border:1px solid #dde2ea;border-radius:8px;padding:14px 16px;margin-bottom:14px}
-table{width:100%;border-collapse:collapse;background:#fff}
-th,td{border-bottom:1px solid #e5e9f0;padding:8px;text-align:left;vertical-align:top;font-size:14px}
+table{width:100%;border-collapse:collapse;background:#fff;table-layout:auto}
+th,td{border-bottom:1px solid #e5e9f0;padding:8px;text-align:left;vertical-align:top;font-size:14px;overflow-wrap:anywhere;word-break:break-word}
 th{background:#eef2f8}
 .badge{display:inline-block;padding:1px 8px;border-radius:10px;background:#e8edf5;font-size:12px}
 .new{background:#ffe1a8}.overdue{background:#ffc9c9}.missing{background:#e0e0e0;color:#666}
@@ -1790,7 +1791,7 @@ button.sub{background:#e8edf5;color:var(--accent)}
 .small{font-size:12px;color:#5a6577}.snippet{color:#5a6577;font-size:13px}
 form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
 label{font-size:13px;color:#3c4657}
-td.date,th.date{white-space:nowrap;min-width:175px}
+td.date,th.date{white-space:nowrap;min-width:115px}
 details.quote{margin:6px 0}details.quote summary{cursor:pointer;color:#5a6577;font-size:13px;background:#eef2f8;border:1px solid #dde2ea;border-radius:6px;padding:6px 10px}
 """
 
@@ -2159,9 +2160,14 @@ def make_handler(app: App):
                     return esc(case["priority"])
                 if key == "due":
                     due = case["due_date"] or ""
-                    if due and due < today and case["status"] != "完了":
-                        return f"<span class='badge overdue'>{esc(due)}</span>"
-                    return esc(due)
+                    if not due:
+                        return ""
+                    text = break_date(format_date(due + "T12:00:00+09:00"))
+                    # Drop the time part (期限は日付のみ).
+                    text = text.rsplit("<br>", 1)[0]
+                    if due < today and case["status"] != "完了":
+                        return f"<span class='badge overdue'>{text}</span>"
+                    return text
                 if key == "tags":
                     return esc(case["tags"])
                 if key == "sender":
@@ -2179,7 +2185,8 @@ def make_handler(app: App):
             for case in cases:
                 tds = "".join(
                     f"<td class='date'>{cell(case, key)}</td>"
-                    if key == "last_date" else f"<td>{cell(case, key)}</td>"
+                    if key in ("last_date", "due")
+                    else f"<td>{cell(case, key)}</td>"
                     for key in columns)
                 rows.append(
                     f"<tr><td><input type='checkbox' name='case_id' "
@@ -2187,6 +2194,8 @@ def make_handler(app: App):
                     f"<td><a href='/case/{case['id']}'><strong>"
                     f"{esc(case['title'])}</strong></a></td>{tds}</tr>")
             def header_cell(key):
+                if key == "due":
+                    return f"<th class='date'>{LIST_COLUMNS[key]}</th>"
                 if key != "last_date":
                     return f"<th>{LIST_COLUMNS[key]}</th>"
                 next_sort = "last_asc" if sort == "last_desc" else "last_desc"
