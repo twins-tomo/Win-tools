@@ -452,6 +452,8 @@ class MailCaseManagerTest(unittest.TestCase):
             self.store.conn.commit()
         self.store.conn.close()
         self.store = mcm.Store(self.root / "data")
+        # The refill runs in the background so startup is not blocked.
+        self.assertTrue(self.store.wait_fts_rebuild(timeout=10))
         self.assertTrue(self.store.fts_trigram)
         self.assertEqual(len(self.store.list_cases(
             "me@example", query_field="recipients")), 1)
