@@ -544,6 +544,112 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertTrue(result["errors"])
         self.assertIsNone(self.store.get_source(source.id).last_scan_at)
 
+    def _mailbox_with(self, mails):
+        mailbox = self.root / "sylpheed"
+        inbox = mailbox / "inbox"
+        inbox.mkdir(parents=True)
+        for i, data in enumerate(mails, 1):
+            (inbox / str(i)).write_bytes(data)
+        return mailbox, inbox
+
+    def test_manual_merge_keeps_thread_alias(self):
+        mailbox, inbox = self._mailbox_with([
+            make_mail("a1@example.jp", "依頼A", "本文A",
+                      date="Mon, 7 Dec 2026 10:00:00 +0900"),
+            # No In-Reply-To to the first mail: a separate case.
+            make_mail("b1@example.jp", "Re: 依頼A", "本文B",
+                      references=["missing@example.jp"],
+                      date="Tue, 8 Dec 2026 10:00:00 +0900"),
+        ])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        cases = self.store.list_cases()
+        self.assertEqual(len(cases), 2)
+        first, second = sorted(cases, key=lambda c: c["id"])
+        self.store.update_case(first["id"], "対応中", "高",
+                               "2026-12-20", "メモA", "重要, 請求")
+        self.store.update_case(second["id"], "未対応", "中",
+                               "2026-12-15", "メモB", "請求, 経理")
+        merged_id = self.store.merge_cases([c["id"] for c in cases])
+        self.assertEqual(merged_id, first["id"])
+        merged = self.store.get_case(merged_id)
+        self.assertEqual(merged["status"], "未対応")
+        self.assertEqual(merged["priority"], "高")
+        self.assertEqual(merged["due_date"], "2026-12-15")
+        self.assertIn("メモA", merged["memo"])
+        self.assertIn("メモB", merged["memo"])
+        self.assertEqual(mcm.parse_tags(merged["tags"]),
+                         ["重要", "請求", "経理"])
+        self.assertEqual(len(self.store.case_messages(merged_id)), 2)
+        # Later mail in the merged-away thread joins the merged case.
+        (inbox / "3").write_bytes(make_mail(
+            "b2@example.jp", "Re: 依頼A", "続き",
+            references=["missing@example.jp"],
+            date="Wed, 9 Dec 2026 10:00:00 +0900"))
+        self.store.scan_source(self.store.get_source(source.id))
+        self.assertEqual(len(self.store.list_cases()), 1)
+        self.assertEqual(len(self.store.case_messages(merged_id)), 3)
+        self.assertIsNone(self.store.merge_cases([merged_id]))
+
+    def test_tags_normalize_bulk_and_filter(self):
+        mailbox, _ = self._mailbox_with([
+            make_mail("t1@example.jp", "案件1", "本文"),
+            make_mail("t2@example.jp", "案件2", "本文"),
+        ])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        cases = self.store.list_cases()
+        self.store.update_case(cases[0]["id"], "未対応", "中", "", "",
+                               "請求、請求, 経理; 重要")
+        self.assertEqual(mcm.parse_tags(
+            self.store.get_case(cases[0]["id"])["tags"]),
+            ["請求", "経理", "重要"])
+        changed = self.store.bulk_update_tags(
+            [c["id"] for c in cases], ["請求", "月末"])
+        self.assertEqual(changed, 2)
+        self.assertEqual(self.store.all_tags(),
+                         ["月末", "経理", "請求", "重要"])
+        self.assertEqual(self.store.count_cases(tag="月末"), 2)
+        self.assertEqual(self.store.count_cases(tag="経理"), 1)
+        self.assertEqual(len(self.store.list_cases(tag="請求")), 2)
+        changed = self.store.bulk_update_tags(
+            [cases[0]["id"]], ["請求"], remove=True)
+        self.assertEqual(changed, 1)
+        self.assertEqual(self.store.count_cases(tag="請求"), 1)
+
+    def test_auto_tag_rules_on_scan_and_existing(self):
+        mailbox, inbox = self._mailbox_with([
+            make_mail("r1@example.jp", "12月の請求書", "添付します"),
+        ])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        self.store.add_tag_rule("請求", "subject", "請求書")
+        self.store.add_tag_rule("経理", "all", r"請求|invoice", regex=True)
+        with self.assertRaises(ValueError):
+            self.store.add_tag_rule("x", "all", "[bad", regex=True)
+        # Existing mail is tagged only when applied explicitly.
+        case = self.store.list_cases()[0]
+        self.assertEqual(case["tags"], "")
+        self.assertEqual(self.store.apply_tag_rules_to_existing(), 1)
+        self.assertEqual(mcm.parse_tags(
+            self.store.get_case(case["id"])["tags"]), ["請求", "経理"])
+        # New mail matching a rule is tagged during the scan.
+        (inbox / "2").write_bytes(make_mail(
+            "r2@example.jp", "1月の請求書", "添付します"))
+        self.store.scan_source(self.store.get_source(source.id))
+        titles = {c["title"]: c["tags"] for c in self.store.list_cases()}
+        self.assertEqual(mcm.parse_tags(titles["1月の請求書"]),
+                         ["請求", "経理"])
+        # Deleting a rule stops it applying to later mail.
+        for rule in self.store.list_tag_rules():
+            self.store.delete_tag_rule(rule["id"])
+        (inbox / "3").write_bytes(make_mail(
+            "r3@example.jp", "2月の請求書", "添付します"))
+        self.store.scan_source(self.store.get_source(source.id))
+        titles = {c["title"]: c["tags"] for c in self.store.list_cases()}
+        self.assertEqual(titles["2月の請求書"], "")
+
+
 
 if __name__ == "__main__":
     unittest.main()
