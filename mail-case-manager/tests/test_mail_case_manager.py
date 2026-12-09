@@ -342,10 +342,12 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertEqual(self.store.get_setting("missing", "x"), "x")
 
     def test_fold_quoted_lines(self):
-        body = "reply\n" + "\n".join(f"> quoted {i}" for i in range(6)) + "\nend"
+        body = "reply\n" + "\n".join(f"> quoted {i}" for i in range(6))
         folded = mcm.render_body_html(body, True)
         self.assertIn("<details", folded)
         self.assertIn("引用 6 行", folded)
+        middle = body + "\nend"
+        self.assertNotIn("<details", mcm.render_body_html(middle, True))
         self.assertNotIn("<details", mcm.render_body_html(body, False))
         short = "a\n> x\n> y\nb"
         self.assertNotIn("<details", mcm.render_body_html(short, True))
@@ -356,7 +358,7 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertEqual(mcm.format_elapsed(125), "2分5秒")
         self.assertEqual(mcm.format_elapsed(3725), "1時間2分5秒")
         self.assertRegex(mcm.format_date("2026-12-08T04:40:00+00:00"),
-                         r"^2026年12月8日 \d+時40分$")
+                         r"^2026年12月8日\([月火水木金土日]\) \d+時40分$")
 
     def test_advanced_search_with_regex(self):
         mailbox = self.root / "sylpheed"
@@ -375,6 +377,23 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertEqual(rows, [])
         with self.assertRaises(ValueError):
             self.store.search_cases({"subject": "(", "regex": True})
+
+    def test_top_search_field_and_regex(self):
+        mailbox = self.root / "sylpheed"
+        inbox = mailbox / "inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "1").write_bytes(make_mail(
+            "t1@example.jp", "請求書の送付", "本文です"))
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        self.assertTrue(self.store.list_cases(
+            "請求|見積", query_field="subject", query_regex=True))
+        self.assertEqual(self.store.list_cases(
+            "請求", query_field="body"), [])
+        self.assertTrue(self.store.list_cases("請求", query_field="all"))
+        self.assertEqual(mcm.valid_accent("#A1B2C3"), "#a1b2c3")
+        self.assertEqual(mcm.valid_accent("teal"), "teal")
+        self.assertEqual(mcm.valid_accent("red;evil"), mcm.DEFAULT_ACCENT)
 
     def test_quick_scan_only_new_files(self):
         import os, time
