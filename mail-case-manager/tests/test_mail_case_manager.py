@@ -796,6 +796,32 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertEqual(self.store.count_missing_messages(), 1)
 
 
+    def test_update_source_path_after_mailbox_move(self):
+        mailbox, inbox = self._mailbox_with([
+            make_mail("m1@example.jp", "依頼", "本文")])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        moved = self.root / "moved-mail"
+        mailbox.rename(moved)
+        rewritten = self.store.update_source(source.id, "移動後", str(moved))
+        self.assertEqual(rewritten, 1)
+        updated = self.store.get_source(source.id)
+        self.assertEqual(updated.name, "移動後")
+        self.assertEqual(updated.path, str(moved))
+        message = self.store.case_messages(
+            self.store.list_cases()[0]["id"])[0]
+        location = self.store.message_locations(message["id"])[0]
+        locator = json.loads(location["locator_json"])
+        self.assertTrue(locator["path"].startswith(str(moved)))
+        self.assertIsNotNone(mcm.read_original_raw(locator))
+        result = self.store.scan_source(updated)
+        self.assertEqual(result["found"], 1)
+        self.assertEqual(result["missing_locations"], 0)
+        self.assertEqual(len(self.store.list_cases()), 1)
+        with self.assertRaises(ValueError):
+            self.store.update_source(source.id, "x", "  ")
+
+
 
 if __name__ == "__main__":
     unittest.main()
