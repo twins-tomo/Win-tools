@@ -53,7 +53,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.4.6"
+VERSION = "0.4.7"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -2065,25 +2065,76 @@ def render_body_html(body: str, fold_quotes: bool = True) -> str:
     if not fold_quotes:
         return f'<div class="body">{esc(body)}</div>'
     lines = body.split("\n")
-    # Only a quoted block at the very end of the mail is folded; quoted
-    # lines in the middle (inline replies etc.) stay visible.
-    tail_start = 0
-    for i, line in enumerate(lines):
-        if line.strip() and not line.lstrip().startswith(">"):
-            tail_start = i + 1
-    head = "\n".join(lines[:tail_start])
-    tail = lines[tail_start:]
+
+    def is_quote(line: str) -> bool:
+        return line.lstrip().startswith(">")
+
+    # Only a quoted block at the end of the mail is folded; quoted
+    # lines in the middle (inline replies etc.) stay visible. A
+    # signature after the quote does not count as a reply, so the
+    # quote before it still folds and the signature stays visible.
+    last_quote = max((i for i, ln in enumerate(lines) if is_quote(ln)),
+                     default=-1)
+    if last_quote < 0:
+        return f'<div class="body">{esc(body)}</div>'
+    trailing = lines[last_quote + 1:]
+    sig_start = _signature_start(trailing)
+    if sig_start is None:
+        return f'<div class="body">{esc(body)}</div>'
+    quote_start = last_quote
+    while quote_start > 0 and (is_quote(lines[quote_start - 1])
+                               or not lines[quote_start - 1].strip()):
+        quote_start -= 1
+    # Blank lines before the quote belong to the head, not the fold.
+    while quote_start <= last_quote and not lines[quote_start].strip():
+        quote_start += 1
+    quoted = [ln for ln in lines[quote_start:last_quote + 1]
+              if is_quote(ln)]
+    if len(quoted) < 4:
+        return f'<div class="body">{esc(body)}</div>'
     parts: list[str] = []
+    head = "\n".join(lines[:quote_start])
     if head:
         parts.append(esc(head))
-    quoted = [ln for ln in tail if ln.lstrip().startswith(">")]
-    if len(quoted) >= 4 and len(quoted) == len([ln for ln in tail if ln.strip()]):
-        parts.append(
-            f'<details class="quote"><summary>引用 {len(quoted)} 行'
-            f'(クリックで展開)</summary>{esc(chr(10).join(tail))}</details>')
-    elif tail:
-        parts.append(esc("\n".join(tail)))
+    parts.append(
+        f'<details class="quote"><summary>引用 {len(quoted)} 行'
+        f'(クリックで展開)</summary>'
+        f'{esc(chr(10).join(lines[quote_start:last_quote + 1]))}</details>')
+    signature = "\n".join(trailing[sig_start:])
+    if signature.strip():
+        parts.append(esc(signature))
     return '<div class="body">' + "\n".join(parts) + "</div>"
+
+
+_SIGNATURE_MARKER = re.compile(
+    r"[\w.+-]+@[\w-]+(\.[\w-]+)+|https?://|www\.|"
+    r"TEL|電話|FAX|携帯|Mobile|〒|\d{3}-\d{4}|"
+    r"株式会社|有限会社|合同会社|一般社団法人|大学|研究所|センター",
+    re.IGNORECASE)
+
+
+def _signature_start(trailing: list[str]) -> int | None:
+    """Index where a trailing signature starts, or None.
+
+    An empty trailing part (quote at the very end) returns its length.
+    A signature is a short block after a separator line ("--" and
+    friends), or a short block carrying a signature-like line (mail
+    address, phone, affiliation, ...). Anything else is treated as
+    reply text, which keeps the quote unfolded.
+    """
+    first = next((i for i, ln in enumerate(trailing) if ln.strip()), None)
+    if first is None:
+        return len(trailing)
+    block = [ln for ln in trailing[first:] if ln.strip()]
+    head = block[0].strip()
+    if re.fullmatch(r"--\s*", head):
+        return first if len(block) <= 30 else None
+    if re.fullmatch(r"[-_=*~#・ー―─━＿＝＊■◆◇○●]{3,}\s*", head):
+        return first if len(block) <= 15 else None
+    if len(block) <= 10 and any(_SIGNATURE_MARKER.search(ln)
+                                 for ln in block):
+        return first
+    return None
 
 
 class App:
