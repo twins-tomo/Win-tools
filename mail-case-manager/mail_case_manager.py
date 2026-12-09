@@ -52,10 +52,46 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.3.5"
+VERSION = "0.4.0"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
+ACCENT_PRESETS = {
+    "#23406b": "紺 (既定)",
+    "#1f6f5b": "深緑",
+    "#7a3b2e": "茶",
+    "#5b3a8e": "紫",
+    "#8e2f4f": "臙脂",
+    "#205e7a": "青緑",
+    "#4a4a4a": "灰",
+    "#8a6d1f": "金茶",
+}
+DEFAULT_ACCENT = "#23406b"
+SEARCH_FIELDS = {
+    "all": "全体 (件名・差出人・宛先・本文)",
+    "subject": "件名",
+    "sender": "差出人",
+    "recipients": "宛先",
+    "body": "本文",
+}
+CASE_HEADERS = {
+    "subject": "件名",
+    "sender": "差出人",
+    "recipients": "宛先",
+    "date": "日時",
+    "locations": "保存場所",
+    "attachments": "添付",
+}
+DEFAULT_CASE_HEADERS = list(CASE_HEADERS)
+
+
+def valid_accent(value: str) -> str:
+    value = (value or "").strip()
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+        return value.lower()
+    if re.fullmatch(r"[a-zA-Z]{3,24}", value):
+        return value.lower()
+    return DEFAULT_ACCENT
 # Selectable list columns: key -> header label (title column is always shown)
 LIST_COLUMNS = {
     "status": "ステータス",
@@ -250,7 +286,8 @@ def format_date(iso: str) -> str:
     except ValueError:
         return iso
     local = dt.astimezone()
-    return (f"{local.year}年{local.month}月{local.day}日 "
+    weekday = "月火水木金土日"[local.weekday()]
+    return (f"{local.year}年{local.month}月{local.day}日({weekday}) "
             f"{local.hour}時{local.minute:02d}分")
 
 
@@ -1408,7 +1445,8 @@ class Store:
             }
 
     def _case_where(self, query: str, status: str, source_id: int,
-                    folder: str, only_new: bool, only_missing: bool):
+                    folder: str, only_new: bool, only_missing: bool,
+                    query_field: str = "all", query_regex: bool = False):
         clauses: list[str] = []
         params: list = []
         if status:
@@ -1431,7 +1469,7 @@ class Store:
                 "EXISTS (SELECT 1 FROM messages m WHERE m.case_id = c.id AND NOT EXISTS "
                 "(SELECT 1 FROM locations l WHERE l.message_id = m.id AND l.present = 1))")
         if query:
-            message_ids = self._search_message_ids(query)
+            message_ids = self._search_message_ids(query, query_field, query_regex)
             if not message_ids:
                 return None, []
             placeholders = ",".join("?" * len(message_ids))
@@ -1530,9 +1568,11 @@ class Store:
 
     def count_cases(self, query: str = "", status: str = "", source_id: int = 0,
                     folder: str = "", only_new: bool = False,
-                    only_missing: bool = False) -> int:
+                    only_missing: bool = False, query_field: str = "all",
+                    query_regex: bool = False) -> int:
         where, params = self._case_where(query, status, source_id, folder,
-                                         only_new, only_missing)
+                                         only_new, only_missing,
+                                         query_field, query_regex)
         if where is None:
             return 0
         with self.lock:
@@ -1542,9 +1582,12 @@ class Store:
     def list_cases(self, query: str = "", status: str = "", source_id: int = 0,
                    folder: str = "", only_new: bool = False,
                    only_missing: bool = False, limit: int = 200,
-                   offset: int = 0, sort: str = "") -> list[sqlite3.Row]:
+                   offset: int = 0, sort: str = "",
+                   query_field: str = "all",
+                   query_regex: bool = False) -> list[sqlite3.Row]:
         where, params = self._case_where(query, status, source_id, folder,
-                                         only_new, only_missing)
+                                         only_new, only_missing,
+                                         query_field, query_regex)
         if where is None:
             return []
         if sort == "last_asc":
@@ -1572,28 +1615,36 @@ class Store:
         with self.lock:
             return self.conn.execute(sql, params).fetchall()
 
-    def _search_message_ids(self, query: str) -> list[int]:
-        terms = [t for t in re.split(r"\s+", query.strip()) if t]
-        if not terms:
+    def _search_message_ids(self, query: str, field: str = "all",
+                            use_regex: bool = False) -> list[int]:
+        columns = {
+            "subject": ["subject"], "sender": ["sender"],
+            "recipients": ["recipients"], "body": ["body_text"],
+        }.get(field, ["subject", "sender", "recipients", "body_text"])
+        query = query.strip()
+        if not query:
             return []
         with self.lock:
-            if self.fts and all(len(t) >= 3 for t in terms):
-                match = " AND ".join('"' + t.replace('"', '""') + '"' for t in terms)
+            if use_regex:
                 try:
-                    rows = self.conn.execute(
-                        "SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? LIMIT 1000",
-                        (match,)).fetchall()
-                    return [int(r[0]) for r in rows]
-                except sqlite3.Error:
-                    pass
-            clauses = []
-            params: list = []
+                    re.compile(query)
+                except re.error as exc:
+                    raise ValueError(f"正規表現が不正です: {exc}") from exc
+                clause = "(" + " OR ".join(
+                    f"REGEXPI(?, {c})" for c in columns) + ")"
+                rows = self.conn.execute(
+                    f"SELECT id FROM messages WHERE {clause} LIMIT 1000",
+                    [query] * len(columns)).fetchall()
+                return [int(r[0]) for r in rows]
+            terms = [t for t in re.split(r"\s+", query) if t]
+            clauses, params = [], []
             for term in terms:
-                clauses.append("(subject LIKE ? OR sender LIKE ? OR body_text LIKE ?)")
-                params.extend([f"%{term}%"] * 3)
+                clauses.append("(" + " OR ".join(
+                    f"PYCONTAINS({c}, ?, 0)" for c in columns) + ")")
+                params.extend([term] * len(columns))
             rows = self.conn.execute(
-                f"SELECT id FROM messages WHERE {' AND '.join(clauses)} LIMIT 1000",
-                params).fetchall()
+                f"SELECT id FROM messages WHERE {' AND '.join(clauses)} "
+                "LIMIT 1000", params).fetchall()
             return [int(r[0]) for r in rows]
 
     def get_case(self, case_id: int) -> sqlite3.Row | None:
@@ -1694,7 +1745,7 @@ class Store:
 CSS = """
 body{font-family:"Segoe UI","Hiragino Sans","Noto Sans JP",sans-serif;margin:0;
  background:#f6f7f9;color:#1c2430}
-header{background:#23406b;color:#fff;padding:10px 18px;display:flex;gap:18px;align-items:center}
+header{background:var(--accent);color:#fff;padding:10px 18px;display:flex;gap:18px;align-items:center}
 header a{color:#fff;text-decoration:none;font-weight:600}
 header nav a{font-weight:400;opacity:.9}
 main{max-width:1100px;margin:18px auto;padding:0 14px 40px}
@@ -1705,13 +1756,14 @@ th{background:#eef2f8}
 .badge{display:inline-block;padding:1px 8px;border-radius:10px;background:#e8edf5;font-size:12px}
 .new{background:#ffe1a8}.overdue{background:#ffc9c9}.missing{background:#e0e0e0;color:#666}
 input,select,textarea{padding:6px 8px;border:1px solid #c4ccd8;border-radius:6px;font-size:14px}
-button{padding:6px 14px;border:0;border-radius:6px;background:#23406b;color:#fff;cursor:pointer}
-button.sub{background:#e8edf5;color:#23406b}
+button{padding:6px 14px;border:0;border-radius:6px;background:var(--accent);color:#fff;cursor:pointer}
+button.sub{background:#e8edf5;color:var(--accent)}
 .body{white-space:pre-wrap;word-break:break-word;background:#fbfcfe;border:1px solid #e5e9f0;
  border-radius:6px;padding:12px;font-size:14px;line-height:1.6}
 .small{font-size:12px;color:#5a6577}.snippet{color:#5a6577;font-size:13px}
 form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
 label{font-size:13px;color:#3c4657}
+td.date,th.date{white-space:nowrap;min-width:175px}
 details.quote{margin:6px 0}details.quote summary{cursor:pointer;color:#5a6577;font-size:13px;background:#eef2f8;border:1px solid #dde2ea;border-radius:6px;padding:6px 10px}
 """
 
@@ -1730,32 +1782,24 @@ def render_body_html(body: str, fold_quotes: bool = True) -> str:
     if not fold_quotes:
         return f'<div class="body">{esc(body)}</div>'
     lines = body.split("\n")
+    # Only a quoted block at the very end of the mail is folded; quoted
+    # lines in the middle (inline replies etc.) stay visible.
+    tail_start = 0
+    for i, line in enumerate(lines):
+        if line.strip() and not line.lstrip().startswith(">"):
+            tail_start = i + 1
+    head = "\n".join(lines[:tail_start])
+    tail = lines[tail_start:]
     parts: list[str] = []
-    buf: list[str] = []
-    buf_quoted = None
-
-    def flush():
-        if not buf:
-            return
-        text = "\n".join(buf)
-        if buf_quoted and len(buf) >= 4:
-            parts.append(
-                f'<details class="quote"><summary>引用 {len(buf)} 行'
-                f'（クリックで展開）</summary>{esc(text)}</details>')
-        else:
-            parts.append(esc(text))
-        buf.clear()
-
-    for line in lines:
-        quoted = line.lstrip().startswith(">")
-        if buf_quoted is None or quoted == buf_quoted:
-            buf.append(line)
-            buf_quoted = quoted
-        else:
-            flush()
-            buf.append(line)
-            buf_quoted = quoted
-    flush()
+    if head:
+        parts.append(esc(head))
+    quoted = [ln for ln in tail if ln.lstrip().startswith(">")]
+    if len(quoted) >= 4 and len(quoted) == len([ln for ln in tail if ln.strip()]):
+        parts.append(
+            f'<details class="quote"><summary>引用 {len(quoted)} 行'
+            f'(クリックで展開)</summary>{esc(chr(10).join(tail))}</details>')
+    elif tail:
+        parts.append(esc("\n".join(tail)))
     return '<div class="body">' + "\n".join(parts) + "</div>"
 
 
@@ -1791,9 +1835,9 @@ class App:
                     percent=percent,
                     elapsed=int(time.time() - started),
                     elapsed_text=format_elapsed(int(time.time() - started)),
-                    message=f"スキャン中: {source_name}（{detail}"
+                    message=f"スキャン中: {source_name}({detail}"
                             + (f"、{percent}%" if percent is not None else "")
-                            + "）")
+                            + ")")
 
         def run():
             try:
@@ -1856,7 +1900,7 @@ def make_handler(app: App):
                 f"<button type='submit' class='sub'>終了</button></form>"
                 if self.is_loopback_client() else "")
             return f"""<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
-<title>{esc(title)} - {APP_NAME}</title><style>{CSS}</style></head><body>
+<title>{esc(title)} - {APP_NAME}</title><style>:root{{--accent:{valid_accent(store.get_setting('accent_color', DEFAULT_ACCENT))}}}{CSS}</style></head><body>
 <header><a href="/">{APP_NAME}</a><nav>
 <a href="/">案件一覧</a> &nbsp; <a href="/sources">メールソース</a>{access_link}</nav>
 <span class="small" style="color:#cdd8ea">未完了 {fmt_num(stats['open_cases'])} 件 /
@@ -1935,7 +1979,7 @@ def make_handler(app: App):
 
         def view_search(self, params: dict):
             fields = [
-                ("keyword", "全体（件名・差出人・宛先・本文）"),
+                ("keyword", "全体(件名・差出人・宛先・本文)"),
                 ("subject", "件名"),
                 ("sender", "差出人"),
                 ("recipients", "宛先"),
@@ -1973,7 +2017,7 @@ def make_handler(app: App):
                         for r in rows)
                     results_html += (
                         f"<p>{fmt_num(len(rows))} 件の案件が一致しました"
-                        + ("（上限500件）" if len(rows) >= 500 else "") + "</p>"
+                        + ("(上限500件)" if len(rows) >= 500 else "") + "</p>"
                         "<table><tr><th>案件</th><th>ステータス</th>"
                         "<th>一致</th><th>最新日時</th></tr>"
                         + trs + "</table>")
@@ -1995,8 +2039,8 @@ def make_handler(app: App):
             joiner_options = "".join(
                 f"<option value='{v}'{' selected' if cond['joiner'] == v else ''}>"
                 f"{label}</option>"
-                for v, label in (("AND", "すべての条件に一致（AND）"),
-                                 ("OR", "いずれかの条件に一致（OR）")))
+                for v, label in (("AND", "すべての条件に一致(AND)"),
+                                 ("OR", "いずれかの条件に一致(OR)")))
             body = f"""
 <div class="card">
 <h2>詳細検索</h2>
@@ -2022,6 +2066,16 @@ def make_handler(app: App):
 
         def view_cases(self, params: dict):
             query = params.get("q", "")
+            query_field = params.get("qfield", "all")
+            if query_field not in SEARCH_FIELDS:
+                query_field = "all"
+            query_regex = params.get("qregex") == "1"
+            search_error = ""
+            if query_regex and query:
+                try:
+                    re.compile(query)
+                except re.error as exc:
+                    search_error = f"正規表現が不正です: {exc}"
             status = params.get("status", "")
             source_id = int(params.get("source") or 0)
             folder = params.get("folder", "")
@@ -2040,8 +2094,9 @@ def make_handler(app: App):
             saved_columns = store.get_setting(
                 "columns", ",".join(DEFAULT_COLUMNS))
             columns = [c for c in saved_columns.split(",") if c in LIST_COLUMNS]
-            total = store.count_cases(query, status, source_id, folder,
-                                      only_new, only_missing)
+            total = (0 if search_error else store.count_cases(
+                query, status, source_id, folder, only_new, only_missing,
+                query_field, query_regex))
             pages = max(1, (total + page_size - 1) // page_size)
             try:
                 page_no = int(params.get("page") or 1)
@@ -2051,11 +2106,11 @@ def make_handler(app: App):
             sort = params.get("sort", "")
             if sort not in ("last_asc", "last_desc"):
                 sort = ""
-            cases = store.list_cases(query, status, source_id, folder,
-                                     only_new, only_missing,
-                                     limit=page_size,
-                                     offset=(page_no - 1) * page_size,
-                                     sort=sort)
+            cases = ([] if search_error else store.list_cases(
+                query, status, source_id, folder, only_new, only_missing,
+                limit=page_size, offset=(page_no - 1) * page_size,
+                sort=sort, query_field=query_field,
+                query_regex=query_regex))
             sources = store.list_sources()
             today = datetime.now().strftime("%Y-%m-%d")
 
@@ -2086,7 +2141,10 @@ def make_handler(app: App):
 
             rows = []
             for case in cases:
-                tds = "".join(f"<td>{cell(case, key)}</td>" for key in columns)
+                tds = "".join(
+                    f"<td class='date'>{cell(case, key)}</td>"
+                    if key == "last_date" else f"<td>{cell(case, key)}</td>"
+                    for key in columns)
                 rows.append(
                     f"<tr><td><input type='checkbox' name='case_id' "
                     f"value='{case['id']}'></td>"
@@ -2101,7 +2159,8 @@ def make_handler(app: App):
                 q["sort"] = next_sort
                 q.pop("page", None)
                 href = "/?" + urllib.parse.urlencode(q)
-                return (f"<th><a href='{href}' title='クリックで並び替え'>"
+                return (f"<th class='date'><a href='{href}' "
+                        f"title='クリックで並び替え'>"
                         f"{LIST_COLUMNS[key]}{arrow}</a></th>")
 
             header_cells = "".join(header_cell(key) for key in columns)
@@ -2131,7 +2190,7 @@ def make_handler(app: App):
                 return "/?" + urllib.parse.urlencode(q)
 
             pager_parts = [f"全 {fmt_num(total)} 件 / {fmt_num(page_no)} ページ目"
-                           f"（全 {fmt_num(pages)} ページ）"]
+                           f"(全 {fmt_num(pages)} ページ)"]
             if page_no > 1:
                 pager_parts.append(f"<a href='{page_url(page_no - 1)}'>前へ</a>")
             window = sorted(
@@ -2167,28 +2226,45 @@ def make_handler(app: App):
                              f"<div id='scan-bar-wrap' style='display:none;"
                              f"background:#e8edf5;border-radius:6px;height:12px;"
                              f"margin-top:8px'><div id='scan-bar' style='height:12px;"
-                             f"border-radius:6px;background:#23406b;width:0%'>"
+                             f"border-radius:6px;background:var(--accent);width:0%'>"
                              f"</div></div></div>")
-            msg = params.get("msg", "")
+            field_options = "".join(
+                f"<option value='{k}'{' selected' if k == query_field else ''}>"
+                f"{label}</option>" for k, label in SEARCH_FIELDS.items())
+            accent = valid_accent(store.get_setting("accent_color", DEFAULT_ACCENT))
+            accent_options = "".join(
+                f"<option value='{v}'{' selected' if v == accent else ''}>"
+                f"{label} {v}</option>" for v, label in ACCENT_PRESETS.items())
+            msg = search_error or params.get("msg", "")
             msg_note = f"<div class='card'>{esc(msg)}</div>" if msg else ""
             content = f"""
 {msg_note}{scan_note}
 <form class="filters" method="get" action="/">
- <input name="q" value="{esc(query)}" placeholder="件名・差出人・本文を検索" size="32">
+ <select name="qfield">{field_options}</select>
+ <input name="q" value="{esc(query)}" placeholder="検索語" size="32">
+ <label><input type="checkbox" name="qregex" value="1"{' checked' if query_regex else ''}> 正規表現</label>
  <select name="status">{status_options}</select>
  <select name="source">{source_options}</select>
  <input name="folder" value="{esc(folder)}" placeholder="フォルダ名" size="16">
  <label><input type="checkbox" name="new" value="1"{' checked' if only_new else ''}> 新着あり</label>
  <label><input type="checkbox" name="missing" value="1"{' checked' if only_missing else ''}> 原本なし</label>
- <label>表示 <select name="page_size">{size_options}</select></label>
  <input type="hidden" name="sort" value="{esc(sort)}">
- <button type="submit">絞り込み</button> <a href="/search">詳細検索</a>
+ <button type="submit">検索</button> <a href="/search">詳細検索</a>
+ <label style="margin-left:auto">表示件数 <select name="page_size">{size_options}</select></label>
 </form>
-<details class="card"><summary>表示する列を選ぶ</summary>
+<details class="card"><summary>表示する列とアクセントカラーを選ぶ</summary>
 <form method="post" action="/settings/columns">
  <input type="hidden" name="csrf" value="{app.csrf}">
  {column_checks}
  <button type="submit" class="sub">列を保存</button>
+</form>
+<form method="post" action="/settings/accent" style="margin-top:10px">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ <label>アクセントカラー <select name="preset" onchange="this.form.picker.value=this.value">{accent_options}</select></label>
+ <input type="color" name="picker" value="{esc(accent if accent.startswith('#') else DEFAULT_ACCENT)}">
+ <input name="custom" placeholder="色名や #rrggbb で直接指定" size="26">
+ <button type="submit" class="sub">色を保存</button>
+ <span class="small">直接指定が空なら、色ピッカーか一覧の選択を使います。色名は red、teal などの英語名です。</span>
 </form></details>
 <form method="post" action="/scan" class="inline">
  <input type="hidden" name="csrf" value="{app.csrf}">
@@ -2231,7 +2307,7 @@ async function pollScan(){{
     const note = document.getElementById('scan-note');
     if (s.running) {{
       if (note) {{
-        note.firstChild.textContent = s.message + '（経過 ' + (s.elapsed_text || s.elapsed + '秒') + '）';
+        note.firstChild.textContent = s.message + '(経過 ' + (s.elapsed_text || s.elapsed + '秒') + ')';
         const wrap = document.getElementById('scan-bar-wrap');
         const bar = document.getElementById('scan-bar');
         if (s.percent !== null && wrap && bar) {{
@@ -2254,7 +2330,13 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
                 self.send_html(self.page("404", "<div class='card'>案件が見つかりません。</div>"), 404)
                 return
             fold_quotes = store.get_setting("fold_quotes", "1") == "1"
+            saved_headers = store.get_setting(
+                "case_headers", ",".join(DEFAULT_CASE_HEADERS))
+            headers = [h for h in saved_headers.split(",") if h in CASE_HEADERS]
+            date_order = store.get_setting("case_date_order", "asc")
             messages = store.case_messages(case_id)
+            if date_order == "desc":
+                messages = list(reversed(messages))
             blocks = []
             for message in messages:
                 locations = store.message_locations(int(message["id"]))
@@ -2271,9 +2353,9 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
                     if raw:
                         body = parse_raw_mail(raw).body_text or body
                     else:
-                        body_note = "（原本を開けなかったため、保存済み本文を表示しています）"
+                        body_note = "(原本を開けなかったため、保存済み本文を表示しています)"
                 else:
-                    body_note = "（原本が見つからないため、保存済み本文を表示しています。添付は開けません）"
+                    body_note = "(原本が見つからないため、保存済み本文を表示しています。添付は開けません)"
                 attachments = json.loads(message["attachments_json"] or "[]")
                 attachment_links = ""
                 if attachments:
@@ -2290,14 +2372,24 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
                 raw_link = (f" <a href='/message/{message['id']}/raw'>.emlで保存</a>"
                             if present and json.loads(present[0]["locator_json"]).get("kind")
                             in ("file", "range", "becky") else "")
+                header_lines = []
+                if "sender" in headers:
+                    header_lines.append(f"差出人: {esc(message['sender'])}")
+                if "recipients" in headers:
+                    header_lines.append(f"宛先: {esc(message['recipients'])}")
+                if "date" in headers:
+                    header_lines.append(
+                        f"日時: {esc(format_date(message['date_iso']))}")
+                if "locations" in headers:
+                    header_lines.append(f"保存場所: {location_text}")
+                subject_line = (
+                    f"<strong>{esc(message['subject'])}</strong>{raw_link}<br>"
+                    if "subject" in headers else raw_link)
                 blocks.append(f"""
 <div class="card">
- <strong>{esc(message['subject'])}</strong>{raw_link}<br>
- <span class="small">差出人: {esc(message['sender'])}<br>
- 宛先: {esc(message['recipients'])}<br>
- 日時: {esc(format_date(message['date_iso']))}<br>
- 保存場所: {location_text}</span>
- {attachment_links}
+ {subject_line}
+ <span class="small">{'<br>'.join(header_lines)}</span>
+ {attachment_links if 'attachments' in headers else ''}
  {render_body_html(body, fold_quotes)}
  <span class="small">{esc(body_note)}</span>
 </div>""")
@@ -2307,6 +2399,10 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
             priority_options = "".join(
                 f"<option{' selected' if p == case['priority'] else ''}>{p}</option>"
                 for p in PRIORITIES)
+            header_checks = " ".join(
+                f"<label><input type='checkbox' name='header' value='{key}'"
+                f"{' checked' if key in headers else ''}> {label}</label>"
+                for key, label in CASE_HEADERS.items())
             content = f"""
 <div class="card">
  <h2 style="margin-top:0">{esc(case['title'])}</h2>
@@ -2325,6 +2421,16 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
   <label><input type="checkbox" name="fold_quotes" value="1"
    {'checked' if fold_quotes else ''} onchange="this.form.submit()">
    引用部分を折りたたむ</label>
+ </form>
+ <form method="post" action="/settings/case-view" style="margin-top:8px">
+  <input type="hidden" name="csrf" value="{app.csrf}">
+  <input type="hidden" name="next" value="/case/{case_id}">
+  表示するヘッダ: {header_checks}
+  <label>日付順 <select name="date_order">
+   <option value="asc"{' selected' if date_order == 'asc' else ''}>昇順 (古い順)</option>
+   <option value="desc"{' selected' if date_order == 'desc' else ''}>降順 (新しい順)</option>
+  </select></label>
+  <button type="submit" class="sub">表示を保存</button>
  </form>
 </div>
 {''.join(blocks)}"""
@@ -2382,7 +2488,7 @@ async function poll(){{
   const r = await fetch('/api/scan-status'); const s = await r.json();
   const note = document.getElementById('scan-note');
   if (s.running) {{
-    if (note) note.textContent = s.message + '（経過 ' + (s.elapsed_text || s.elapsed + '秒') + '）';
+    if (note) note.textContent = s.message + '(経過 ' + (s.elapsed_text || s.elapsed + '秒') + ')';
     setTimeout(poll, 1000);
   }}
   else if (s.message) {{ location.reload(); }}
@@ -2418,13 +2524,13 @@ if ({'true' if app.scan_state['running'] else 'false'}) poll();
  <label>ポート <input name="port" type="number" min="1024" max="65535"
   value="{esc(current_port)}" size="8" required></label>
  <button type="submit" class="sub">保存</button>
- <span class="small">変更はアプリの再起動後に有効になります（既定 {DEFAULT_PORT}）。</span>
+ <span class="small">変更はアプリの再起動後に有効になります(既定 {DEFAULT_PORT})。</span>
 </form></div>
 <div class="card"><h3 style="margin-top:0">アクセス許可IP</h3>
-<p class="small">既定では、このPC（127.0.0.1）以外からのアクセスはすべて遮断されます。
+<p class="small">既定では、このPC(127.0.0.1)以外からのアクセスはすべて遮断されます。
 別のPCやスマホから開きたい場合だけ、その端末のIPアドレスをここに追加してください。
-CIDR表記（例: 192.168.1.0/24）も使えます。追加・削除のうち、外部IPの追加は
-アプリの再起動後に有効になります（削除は即時有効）。
+CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外部IPの追加は
+アプリの再起動後に有効になります(削除は即時有効)。
 許可したIPからは認証なしで開けるようになるため、信頼できる端末だけを登録してください。</p>
 <form method="post" action="/access/add">
  <input type="hidden" name="csrf" value="{app.csrf}">
@@ -2433,7 +2539,7 @@ CIDR表記（例: 192.168.1.0/24）も使えます。追加・削除のうち、
  <button type="submit">追加</button>
 </form></div>
 <table><tr><th>許可IP / ネットワーク</th><th>メモ</th><th>追加日</th><th>操作</th></tr>
-{''.join(rows) if rows else '<tr><td colspan="4">許可IPはありません（このPCからのみ開けます）。</td></tr>'}
+{''.join(rows) if rows else '<tr><td colspan="4">許可IPはありません(このPCからのみ開けます)。</td></tr>'}
 </table>"""
             self.send_html(self.page("アクセス許可IP", content))
 
@@ -2555,6 +2661,19 @@ CIDR表記（例: 192.168.1.0/24）も使えます。追加・削除のうち、
                 chosen = [c for c in multi.get("column", []) if c in LIST_COLUMNS]
                 store.set_setting("columns", ",".join(chosen))
                 self.redirect("/")
+            elif path == "/settings/accent":
+                custom = form.get("custom", "").strip()
+                value = custom or form.get("picker", "") or form.get("preset", "")
+                store.set_setting("accent_color", valid_accent(value))
+                self.redirect("/")
+            elif path == "/settings/case-view":
+                chosen = [c for c in multi.get("header", []) if c in CASE_HEADERS]
+                store.set_setting("case_headers", ",".join(chosen))
+                order = form.get("date_order", "asc")
+                store.set_setting("case_date_order",
+                                  order if order in ("asc", "desc") else "asc")
+                nxt = form.get("next", "/")
+                self.redirect(nxt if re.fullmatch(r"/case/\d+", nxt) else "/")
             elif path == "/shutdown":
                 if not self.is_loopback_client():
                     self.send_html(self.page("エラー", "<div class='card'>この操作はこのPCからだけできます。</div>"), 403)
@@ -2811,9 +2930,9 @@ def serve(store: Store, port: int, open_browser: bool = False,
     print(f"{APP_NAME} {VERSION}: {url} (Ctrl+C で終了)")
     if bind_host == "0.0.0.0":
         allowed = ", ".join(e["network"] for e in store.list_allowed_ips())
-        print(f"許可IPのみアクセス可: {allowed}（それ以外は403）")
+        print(f"許可IPのみアクセス可: {allowed}(それ以外は403)")
     else:
-        print("このPCからのみアクセス可（許可IPを追加すると再起動後に有効）")
+        print("このPCからのみアクセス可(許可IPを追加すると再起動後に有効)")
     print(f"データフォルダ: {store.data_dir}")
     if use_tray and sys.platform == "win32":
         threading.Thread(target=run_tray_icon, args=(url, server.shutdown),
@@ -2839,7 +2958,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command")
     serve_parser = sub.add_parser("serve", help="ローカルWeb画面を起動")
     serve_parser.add_argument("--port", type=int, default=None,
-                              help="ポート番号（既定: 設定値または39187）")
+                              help="ポート番号(既定: 設定値または39187)")
     serve_parser.add_argument("--open-browser", action="store_true",
                               help="起動時にブラウザで画面を開く")
     serve_parser.add_argument("--no-browser", action="store_true",
@@ -2906,11 +3025,11 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 1
-        print(f"許可しました: {args.network}（再起動後に有効）")
+        print(f"許可しました: {args.network}(再起動後に有効)")
     elif command == "list-allowed-ips":
         entries = store.list_allowed_ips()
         if not entries:
-            print("許可IPはありません（このPCからのみアクセス可）")
+            print("許可IPはありません(このPCからのみアクセス可)")
         for entry in entries:
             print(f"{entry['id']}: {entry['network']} {entry['note']}".rstrip())
     elif command == "remove-allowed-ip":
