@@ -53,7 +53,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -1283,6 +1283,7 @@ CREATE TABLE IF NOT EXISTS tag_rules (
     keyword TEXT NOT NULL,
     regex INTEGER NOT NULL DEFAULT 0,
     cond_json TEXT NOT NULL DEFAULT '',
+    set_status TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
 );
@@ -1477,6 +1478,9 @@ class Store:
                      "TEXT NOT NULL DEFAULT '[]'"),
                     ("tag_rules", "cond_json",
                      "ALTER TABLE tag_rules ADD COLUMN cond_json "
+                     "TEXT NOT NULL DEFAULT ''"),
+                    ("tag_rules", "set_status",
+                     "ALTER TABLE tag_rules ADD COLUMN set_status "
                      "TEXT NOT NULL DEFAULT ''")):
                 cols = [r[1] for r in self.conn.execute(
                     f"PRAGMA table_info({table})")]
@@ -1894,12 +1898,14 @@ class Store:
                  snippet, attachments_json, now_iso(), now_iso()))
             message_id = int(cur.lastrowid)
             self._fts_upsert(message_id, parsed)
+            set_status = self._apply_tag_rules_to_case(
+                case_id, parsed, folder_path)
             self.conn.execute(
                 "UPDATE cases SET updated_at = ?, "
                 "last_message_at = MAX(COALESCE(last_message_at, ''), ?), "
                 "new_flag = CASE WHEN ? THEN 1 ELSE new_flag END WHERE id = ?",
-                (now_iso(), parsed.date_iso or "", 1 if case_had_messages else 0, case_id))
-            self._apply_tag_rules_to_case(case_id, parsed, folder_path)
+                (now_iso(), parsed.date_iso or "",
+                 1 if case_had_messages and not set_status else 0, case_id))
             return message_id, True
         message_id = int(row["id"])
         changed = (row["content_hash"] != content_hash or
@@ -2611,21 +2617,29 @@ class Store:
             self._tag_rules_cache = None
             return int(cur.lastrowid)
 
-    def add_tag_rule_cond(self, tag: str, cond: dict) -> int:
-        """Add an auto-tag rule with an advanced-search-style condition."""
+    def add_tag_rule_cond(self, tag: str, cond: dict,
+                          set_status: str = "") -> int:
+        """Add an auto-tag rule with an advanced-search-style condition.
+
+        set_status, when given, is also applied to matching cases
+        (for mail that should start out 完了, say)."""
         tags = parse_tags(tag)
         if not tags:
             raise ValueError("付けるタグを指定してください")
+        if set_status and set_status not in STATUSES:
+            raise ValueError(f"ステータスが不正です: {set_status}")
         validate_cond(cond)
         with self.lock:
             cur = None
             for one in tags:
                 cur = self.conn.execute(
                     "INSERT INTO tag_rules(tag, field, keyword, regex, "
-                    "cond_json, created_at) VALUES (?, 'all', ?, ?, ?, ?)",
+                    "cond_json, set_status, created_at) "
+                    "VALUES (?, 'all', ?, ?, ?, ?, ?)",
                     (one, cond_summary(cond),
                      1 if cond.get("regex") else 0,
-                     json.dumps(cond, ensure_ascii=False), now_iso()))
+                     json.dumps(cond, ensure_ascii=False),
+                     set_status, now_iso()))
             self.conn.commit()
             self._tag_rules_cache = None
             return int(cur.lastrowid)
@@ -2697,34 +2711,44 @@ class Store:
         return any(results) if cond.get("joiner") == "OR" else all(results)
 
     def _apply_tag_rules_to_case(self, case_id: int, parsed,
-                                 folder_path: str = "") -> None:
+                                 folder_path: str = "") -> str:
         """Tag a case when a newly scanned mail matches a rule.
-        Caller holds the scan transaction; no commit here."""
+        Caller holds the scan transaction; no commit here.
+        Returns the status a matched rule set, or ''."""
         rules = self._enabled_tag_rules()
         if not rules:
-            return
+            return ""
         values = {"subject": parsed.subject, "sender": parsed.sender,
                   "to": parsed.to, "cc": parsed.cc,
                   "recipients": parsed.recipients, "body": parsed.body_text,
                   "attachment": " ".join(
                       a.get("name", "") for a in parsed.attachments),
                   "folder": folder_path}
-        matched = [r["tag"] for r in rules
+        matched = [r for r in rules
                    if self._cond_matches(self.rule_cond(r), values,
                                          parsed.headers)]
         if not matched:
-            return
+            return ""
         row = self.conn.execute(
             "SELECT tags FROM cases WHERE id = ?",
             (case_id,)).fetchone()
         if row is None:
-            return
+            return ""
         current = parse_tags(row[0])
-        updated = current + [t for t in matched if t not in current]
-        if updated != current:
+        updated = current + [r["tag"] for r in matched
+                             if r["tag"] not in current]
+        set_status = ""
+        for rule in matched:
+            if rule["set_status"] in STATUSES:
+                set_status = rule["set_status"]
+        if updated != current or set_status:
             self.conn.execute(
-                "UPDATE cases SET tags = ? WHERE id = ?",
-                (format_tags(updated), case_id))
+                "UPDATE cases SET tags = ?"
+                + (", status = ?" if set_status else "")
+                + " WHERE id = ?",
+                (format_tags(updated), set_status, case_id)
+                if set_status else (format_tags(updated), case_id))
+        return set_status
 
     def apply_tag_rules_to_existing(self, date_from: str = "",
                                     date_to: str = "",
@@ -2743,10 +2767,22 @@ class Store:
             if folder:
                 cond["folder"] = folder
             rows = self.search_cases(cond, limit=100000)
-            changed = self.bulk_update_tags(
-                [int(r["id"]) for r in rows], [rule["tag"]])
-            if changed:
-                changed_cases.update(int(r["id"]) for r in rows)
+            case_ids = [int(r["id"]) for r in rows]
+            set_status = rule["set_status"] \
+                if rule["set_status"] in STATUSES else ""
+            with self.lock:
+                for case_id in case_ids:
+                    row = self.conn.execute(
+                        "SELECT tags, status FROM cases WHERE id = ?",
+                        (case_id,)).fetchone()
+                    if row is None:
+                        continue
+                    if (rule["tag"] not in parse_tags(row[0])
+                            or (set_status and row[1] != set_status)):
+                        changed_cases.add(case_id)
+            self.bulk_update_tags(case_ids, [rule["tag"]])
+            if set_status:
+                self.bulk_update_status(case_ids, set_status)
         return len(changed_cases)
 
     def remove_tags_by_condition(self, cond: dict, tags=None,
@@ -2870,6 +2906,11 @@ th,td{border-bottom:1px solid #e5e9f0;padding:8px;text-align:left;vertical-align
 th{background:#eef2f8}
 .badge{display:inline-block;padding:1px 8px;border-radius:10px;background:#e8edf5;font-size:12px}
 .new{background:#ffe1a8}.overdue{background:#ffc9c9}.missing{background:#e0e0e0;color:#666}
+.status-0{background:#ffd9d9;color:#7a1f1f}.status-1{background:#d3e5ff;color:#1d4470}
+.status-2{background:#ffe9b8;color:#6b5310}.status-3{background:#e0e0e0;color:#666}
+tr.done td{background:#f0f0f0;color:#777}
+tr.done td a{color:#666}
+select.row-status{padding:2px 4px;font-size:13px}
 input,select,textarea{padding:6px 8px;border:1px solid #c4ccd8;border-radius:6px;font-size:14px}
 button{padding:6px 14px;border:0;border-radius:6px;background:var(--accent);color:#fff;cursor:pointer}
 button.sub{background:#e8edf5;color:var(--accent)}
@@ -3148,13 +3189,13 @@ def make_handler(app: App):
         def read_form(self) -> dict[str, str]:
             length = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(length).decode("utf-8", "replace")
-            parsed = urllib.parse.parse_qs(raw)
+            parsed = urllib.parse.parse_qs(raw, keep_blank_values=True)
             return {k: v[0] for k, v in parsed.items()}
 
         def read_form_multi(self) -> dict[str, list[str]]:
             length = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(length).decode("utf-8", "replace")
-            return urllib.parse.parse_qs(raw)
+            return urllib.parse.parse_qs(raw, keep_blank_values=True)
 
         def check_csrf(self, form: dict) -> bool:
             return secrets.compare_digest(form.get("csrf", ""), app.csrf)
@@ -3188,7 +3229,7 @@ def make_handler(app: App):
                 return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
-            params = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+            params = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items()}
             if path == "/":
                 self.view_cases(params)
             elif path == "/search":
@@ -3384,10 +3425,19 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
 
             def cell(case, key):
                 if key == "status":
-                    badges = [f"<span class='badge'>{esc(case['status'])}</span>"]
+                    status_index = (STATUSES.index(case["status"])
+                                    if case["status"] in STATUSES else 0)
+                    options = "".join(
+                        f"<option{' selected' if st == case['status'] else ''}>"
+                        f"{st}</option>" for st in STATUSES)
+                    select = (
+                        f"<select name='row_status_{case['id']}' "
+                        f"class='row-status status-{status_index}' "
+                        f"onchange=\"this.form.action='/cases/{case['id']}/status';"
+                        f"this.form.submit()\">{options}</select>")
                     if case["new_flag"]:
-                        badges.append("<span class='badge new'>新着</span>")
-                    return " ".join(badges)
+                        select += " <span class='badge new'>新着</span>"
+                    return select
                 if key == "priority":
                     return esc(case["priority"])
                 if key == "due":
@@ -3426,8 +3476,9 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
                     if key in ("last_date", "due")
                     else f"<td>{cell(case, key)}</td>"
                     for key in columns)
+                row_class = " class='done'" if case["status"] == "完了" else ""
                 rows.append(
-                    f"<tr><td><input type='checkbox' name='case_id' "
+                    f"<tr{row_class}><td><input type='checkbox' name='case_id' "
                     f"value='{case['id']}'></td>"
                     f"<td><a href='/case/{case['id']}{date_q}'><strong>"
                     f"{esc(case['title'])}</strong></a></td>{tds}</tr>")
@@ -3542,7 +3593,8 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
  <select name="qfield">{field_options}</select>
  <input name="q" value="{esc(query)}" placeholder="検索語" size="32">
  <label><input type="checkbox" name="qregex" value="1"{' checked' if query_regex else ''}> 正規表現</label>
- <label>日付 <input type="date" name="date_from" value="{esc(date_from)}"> 〜 <input type="date" name="date_to" value="{esc(date_to)}"></label>
+ <label>日付 <input type="date" name="date_from" value="{esc(date_from)}"> 以降 〜 <input type="date" name="date_to" value="{esc(date_to)}"> 以前</label>
+ <span class="small">どちらか一方だけでも、両方空欄なら全範囲です</span>
  <select name="status">{status_options}</select>
  <select name="tag">{tag_filter_options}</select>
  <select name="source">{source_options}</select>
@@ -3849,7 +3901,8 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
             rules = store.list_tag_rules()
             rule_rows = "".join(
                 f"<tr><td>{esc(r['tag'])}</td>"
-                f"<td>{esc(cond_summary(store.rule_cond(r)))}</td>"
+                f"<td>{esc(cond_summary(store.rule_cond(r)))}"
+                f"{' / ステータスを「' + esc(r['set_status']) + '」に' if r['set_status'] else ''}</td>"
                 f"<td><form method='post' action='/tags/rules/{r['id']}/delete' "
                 f"class='inline' onsubmit=\"return confirm('この条件を削除しますか?')\">"
                 f"<input type='hidden' name='csrf' value='{app.csrf}'>"
@@ -3890,6 +3943,10 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
  <p><label>付けるタグ <input name="tag" list="known-tags" placeholder="例: 請求" size="20"></label></p>
  <datalist id="known-tags">{tag_options}</datalist>
  <p>{cond_inputs_html()}</p>
+ <p><label>ステータスも変更 <select name="set_status">
+ <option value="">変更しない</option>
+ {''.join(f'<option>{st}</option>' for st in STATUSES)}</select></label>
+ <span class="small">最初から完了にしたいメールなどに使えます</span></p>
  <button type="submit">条件を追加</button>
 </form>
 <table style="margin-top:12px"><tr><th>タグ</th><th>条件</th><th></th></tr>
@@ -4229,6 +4286,16 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
                 else:
                     self.redirect("/?msg=" + urllib.parse.quote(
                         "原本があるため削除しませんでした"))
+            elif re.fullmatch(r"/cases/\d+/status", path):
+                case_id = int(path.split("/")[2])
+                store.bulk_update_status(
+                    [case_id], form.get(f"row_status_{case_id}", ""))
+                referer = self.headers.get("Referer", "")
+                parsed_ref = urllib.parse.urlparse(referer)
+                back = (parsed_ref.path
+                        + (f"?{parsed_ref.query}" if parsed_ref.query else "")
+                        if parsed_ref.path == "/" else "/")
+                self.redirect(back)
             elif path == "/cases/bulk-status":
                 case_ids = [int(v) for v in multi.get("case_id", [])
                             if v.isdigit()]
@@ -4269,8 +4336,9 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
                     "トップページに表示するタグを保存しました"))
             elif path == "/tags/rules/add":
                 try:
-                    store.add_tag_rule_cond(form.get("tag", ""),
-                                            cond_from_form(form))
+                    store.add_tag_rule_cond(
+                        form.get("tag", ""), cond_from_form(form),
+                        set_status=form.get("set_status", ""))
                     self.redirect("/tags?msg=" + urllib.parse.quote(
                         "自動タグ付けの条件を追加しました。"
                         "次回スキャンで新しいメールに適用されます"))
