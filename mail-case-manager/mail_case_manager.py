@@ -34,10 +34,7 @@ import mimetypes
 import os
 import re
 import secrets
-import shutil
-import socket
 import sqlite3
-import subprocess
 import sys
 import threading
 import time
@@ -56,112 +53,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.7.2"
-TAILSCALE_NETWORK = ipaddress.ip_network("100.64.0.0/10")
-
-
-def _tailscale_executable() -> str:
-    found = shutil.which("tailscale")
-    if found:
-        return found
-    for env_name in ("ProgramFiles", "ProgramFiles(x86)"):
-        base = os.environ.get(env_name)
-        if base:
-            candidate = Path(base) / "Tailscale" / "tailscale.exe"
-            if candidate.exists():
-                return str(candidate)
-    return ""
-
-
-def parse_tailscale_status(data: dict) -> dict:
-    """Normalize `tailscale status --json` output for display."""
-    self_node = data.get("Self") or {}
-    peers = []
-    for peer in (data.get("Peer") or {}).values():
-        ips = [ip for ip in peer.get("TailscaleIPs") or []
-               if ":" not in ip]
-        if not ips:
-            continue
-        peers.append({
-            "name": peer.get("HostName") or peer.get("DNSName") or ips[0],
-            "dns_name": (peer.get("DNSName") or "").rstrip("."),
-            "ips": ips,
-            "online": bool(peer.get("Online")),
-            "os": peer.get("OS") or "",
-        })
-    peers.sort(key=lambda peer: (not peer["online"], peer["name"].lower()))
-    return {
-        "installed": True,
-        "running": data.get("BackendState") == "Running",
-        "backend_state": data.get("BackendState") or "",
-        "self_ips": [ip for ip in self_node.get("TailscaleIPs") or []
-                     if ":" not in ip],
-        "dns_name": (self_node.get("DNSName") or "").rstrip("."),
-        "peers": peers,
-        "error": "",
-    }
-
-
-def tailscale_status() -> dict:
-    """Ask the local Tailscale client about this PC and its peers."""
-    executable = _tailscale_executable()
-    if not executable:
-        return {"installed": False, "running": False, "backend_state": "",
-                "self_ips": [], "dns_name": "", "peers": [],
-                "error": "Tailscaleが見つかりません"}
-    try:
-        kwargs = {}
-        if sys.platform == "win32":
-            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-        result = subprocess.run(
-            [executable, "status", "--json"], capture_output=True,
-            text=True, timeout=5, **kwargs)
-        if result.returncode != 0:
-            raise RuntimeError((result.stderr or result.stdout).strip()
-                               or "tailscale status が失敗しました")
-        return parse_tailscale_status(json.loads(result.stdout))
-    except Exception as exc:
-        return {"installed": True, "running": False, "backend_state": "",
-                "self_ips": [], "dns_name": "", "peers": [],
-                "error": str(exc)}
-
-
-def local_tailscale_ips(status: dict | None = None) -> list[str]:
-    ips = list((status or {}).get("self_ips") or [])
-    if not ips:
-        try:
-            for info in socket.getaddrinfo(socket.gethostname(), None,
-                                           socket.AF_INET):
-                ip = info[4][0]
-                if ipaddress.ip_address(ip) in TAILSCALE_NETWORK:
-                    ips.append(ip)
-        except OSError:
-            pass
-    return sorted(set(ips))
-
-
-def bind_hosts(store, tailscale_ips: list[str] | None = None) -> list[str]:
-    """Interfaces to listen on.
-
-    Loopback always. When every external allowance is a Tailscale
-    address, listen only on loopback plus this PC's Tailscale address,
-    so the LAN does not even see the port. Other allowances keep the
-    previous all-interfaces behavior, guarded by the IP allow-list.
-    """
-    external = []
-    for entry in store.list_allowed_ips():
-        network = ipaddress.ip_network(entry["network"])
-        if not network.is_loopback:
-            external.append(network)
-    if not external:
-        return ["127.0.0.1"]
-    if all(network.version == 4 and network.subnet_of(TAILSCALE_NETWORK)
-           for network in external):
-        ips = local_tailscale_ips() if tailscale_ips is None else tailscale_ips
-        return ["127.0.0.1", *ips]
-    return ["0.0.0.0"]
-
-
+VERSION = "0.7.1"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -4228,64 +4120,8 @@ if ({'true' if app.scan_state['running'] else 'false'}) poll();
             error = params.get("error", "")
             error_note = (f"<div class='card'>{esc(error)}</div>" if error else "")
             current_port = store.get_setting("port", str(DEFAULT_PORT))
-            ts = tailscale_status()
-            allowed_networks = {e["network"] for e in entries}
-            if not ts["installed"]:
-                ts_body = (
-                    "<p class='small'>このPCにTailscaleが見つかりません。"
-                    "PCとスマホなど外から開きたい端末の両方にTailscaleを入れ、"
-                    "同じアカウントでログインしてください。ポート開放は不要です。"
-                    "<a href='https://tailscale.com/download' target='_blank' "
-                    "rel='noopener'>Tailscaleのダウンロード</a></p>")
-            elif not ts["running"]:
-                ts_body = (
-                    "<p class='small'>Tailscaleは入っていますが、接続されていません。"
-                    f"状態: {esc(ts['backend_state'] or ts['error'])}。"
-                    "Tailscaleを起動してログインしてから、この画面を再読み込みしてください。</p>")
-            else:
-                urls = "".join(
-                    f"<li><code>http://{esc(ip)}:{esc(current_port)}/</code></li>"
-                    for ip in ts["self_ips"])
-                if ts["dns_name"]:
-                    urls += (f"<li><code>http://{esc(ts['dns_name'])}:"
-                             f"{esc(current_port)}/</code></li>")
-                peer_rows = []
-                for peer in ts["peers"]:
-                    for ip in peer["ips"]:
-                        network = f"{ip}/32"
-                        if network in allowed_networks:
-                            action = "許可済み"
-                        else:
-                            action = (
-                                "<form method='post' action='/access/add' "
-                                "class='inline'>"
-                                f"<input type='hidden' name='csrf' value='{app.csrf}'>"
-                                f"<input type='hidden' name='network' value='{esc(ip)}'>"
-                                f"<input type='hidden' name='note' "
-                                f"value='Tailscale: {esc(peer['name'])}'>"
-                                "<button type='submit' class='sub'>"
-                                "この端末を許可</button></form>")
-                        peer_rows.append(
-                            f"<tr><td>{esc(peer['name'])}</td>"
-                            f"<td>{esc(peer['os'])}</td><td>{esc(ip)}</td>"
-                            f"<td>{'オンライン' if peer['online'] else 'オフライン'}</td>"
-                            f"<td>{action}</td></tr>")
-                ts_body = f"""
-<p class="small">Tailscaleに接続中です。外の端末からは次のURLで開けます
-(端末を許可してアプリを再起動した後)。</p>
-<ul>{urls}</ul>
-<table><tr><th>端末</th><th>OS</th><th>Tailscale IP</th><th>状態</th><th>操作</th></tr>
-{''.join(peer_rows) if peer_rows else '<tr><td colspan="5">他の端末がまだありません。スマホなどにもTailscaleを入れて同じアカウントでログインしてください。</td></tr>'}
-</table>
-<p class="small">許可は端末ごとのIP単位です。許可した端末からは認証なしで開けますが、
-Tailscaleのアカウントに入っている端末しかそのIPでは接続できません。
-端末をなくしたら、Tailscale側でその端末を削除し、ここでも許可を削除してください。</p>"""
-            tailscale_card = f"""
-<div class="card"><h3 style="margin-top:0">Tailscaleで外から開く</h3>
-{ts_body}</div>"""
             content = f"""
 {error_note}
-{tailscale_card}
 <div class="card"><h3 style="margin-top:0">ポート番号</h3>
 <form method="post" action="/settings/port">
  <input type="hidden" name="csrf" value="{app.csrf}">
@@ -4835,10 +4671,8 @@ def serve(store: Store, port: int, open_browser: bool = False,
           on_ready=None) -> None:
     app = App(store)
     # Default-deny: listen on loopback only unless an external IP is
-    # allow-listed. Tailscale-only allowances bind just loopback plus
-    # this PC's Tailscale address; other allowances listen everywhere
-    # and non-listed IPs get 403 on every request.
-    hosts = bind_hosts(store)
+    # allow-listed; even then, non-listed IPs get 403 on every request.
+    bind_host = "0.0.0.0" if store.has_external_allowed_ip() else "127.0.0.1"
     class QuietHTTPServer(ThreadingHTTPServer):
         daemon_threads = True
 
@@ -4850,31 +4684,16 @@ def serve(store: Store, port: int, open_browser: bool = False,
                 return
             super().handle_error(request, client_address)
 
-    servers = [QuietHTTPServer((host, port), make_handler(app))
-               for host in hosts]
-
-    class ServerGroup:
-        """Shutdown handle covering every bound interface."""
-        def shutdown(self):
-            for one in servers:
-                one.shutdown()
-
-    server = ServerGroup()
+    server = QuietHTTPServer((bind_host, port), make_handler(app))
     app.server = server
     app.start_auto_scan_thread()
     url = f"http://127.0.0.1:{port}/"
     print(f"{APP_NAME} {VERSION}: {url} (Ctrl+C で終了)")
-    if hosts == ["127.0.0.1"]:
-        if store.has_external_allowed_ip():
-            print("許可IPはありますが、このPCのTailscaleアドレスを"
-                  "検出できないため、このPCからのみアクセス可です。"
-                  "Tailscaleを起動して再起動してください")
-        else:
-            print("このPCからのみアクセス可(許可IPを追加すると再起動後に有効)")
-    else:
+    if bind_host == "0.0.0.0":
         allowed = ", ".join(e["network"] for e in store.list_allowed_ips())
-        print(f"待ち受け: {', '.join(hosts)} / 許可IPのみアクセス可: "
-              f"{allowed}(それ以外は403)")
+        print(f"許可IPのみアクセス可: {allowed}(それ以外は403)")
+    else:
+        print("このPCからのみアクセス可(許可IPを追加すると再起動後に有効)")
     print(f"データフォルダ: {store.data_dir}")
     if on_ready is not None:
         on_ready(server)
@@ -4886,15 +4705,12 @@ def serve(store: Store, port: int, open_browser: bool = False,
                          daemon=True).start()
     if open_browser:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
-    for extra in servers[1:]:
-        threading.Thread(target=extra.serve_forever, daemon=True).start()
     try:
-        servers[0].serve_forever()
+        server.serve_forever()
     except KeyboardInterrupt:
         print("\n終了しました。")
     finally:
-        for one in servers:
-            one.server_close()
+        server.server_close()
 
 
 # --------------------------------------------------------------------------
