@@ -939,5 +939,25 @@ class StatusAndDateTest(unittest.TestCase):
             self.assertEqual(case["status"], "完了")
 
 
+class OriginalMessageFoldTest(unittest.TestCase):
+    def test_separator_without_quote_marks_folds(self):
+        body = ("了解しました。\n\n-----Original Message-----\n"
+                "From: a@example.jp\nSent: Monday\nTo: b@example.jp\n"
+                "Subject: 件名\n\n元の本文です。")
+        html = mcm.render_body_html(body)
+        self.assertIn("<details", html)
+        self.assertIn("了解しました", html.split("<details")[0])
+
+    def test_wrote_line_folds(self):
+        body = ("ありがとうございます。\n"
+                "2026年12月11日 田中さんは書きました:\n"
+                "一行目\n二行目\n三行目\n四行目")
+        self.assertIn("<details", mcm.render_body_html(body))
+
+    def test_plain_body_not_folded(self):
+        body = "一行目\n二行目\n三行目\n四行目\n五行目"
+        self.assertNotIn("<details", mcm.render_body_html(body))
+
+
 if __name__ == "__main__":
     unittest.main()
