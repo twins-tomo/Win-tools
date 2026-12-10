@@ -53,7 +53,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.6.2"
+VERSION = "0.7.0"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -216,6 +216,35 @@ def decode_bytes(data: bytes, charset: str | None = None) -> str:
     return data.decode("utf-8", "replace")
 
 
+def format_address_header(msg, name: str) -> str:
+    """Address header as plain text without quoting escapes.
+
+    str() of a parsed address header quotes display names that
+    contain special characters and escapes inner double quotes as
+    backslash-quote, which showed up literally in the Cc line.
+    Format from the parsed addresses instead."""
+    value = msg.get(name)
+    # A colon in the address can be parsed as group syntax and parts
+    # dropped; keep the raw text in that case.
+    groups = getattr(value, "groups", None) or ()
+    if getattr(value, "defects", None) or any(
+            getattr(g, "display_name", None) for g in groups):
+        return safe_header_text(msg, name).replace('\\"', '"')
+    addresses = getattr(value, "addresses", None)
+    if addresses:
+        parts = []
+        for addr in addresses:
+            display = clean_text(getattr(addr, "display_name", "") or "")
+            spec = clean_text(getattr(addr, "addr_spec", "") or "")
+            if display and spec:
+                parts.append(f"{display} <{spec}>")
+            elif spec or display:
+                parts.append(spec or display)
+        if parts:
+            return ", ".join(parts)
+    return safe_header_text(msg, name).replace('\\"', '"')
+
+
 def safe_header_text(msg, name: str) -> str:
     """Header value as text; broken encoded-words decode with replacement
     instead of raising (e.g. truncated ISO-2022-JP in Subject/From)."""
@@ -373,9 +402,9 @@ def parse_raw_mail(raw: bytes) -> ParsedMail:
     in_reply = extract_message_ids(safe_header_text(msg, "In-Reply-To"))
     parsed.in_reply_to = in_reply[0] if in_reply else ""
     parsed.subject = safe_header_text(msg, "Subject") or "(件名なし)"
-    parsed.sender = safe_header_text(msg, "From")
-    parsed.to = safe_header_text(msg, "To")
-    parsed.cc = safe_header_text(msg, "Cc")
+    parsed.sender = format_address_header(msg, "From")
+    parsed.to = format_address_header(msg, "To")
+    parsed.cc = format_address_header(msg, "Cc")
     parsed.recipients = ", ".join(v for v in (parsed.to, parsed.cc) if v)
     parsed.headers = [[clean_text(name), clean_text(str(value))]
                       for name, value in msg.items()]
@@ -1253,6 +1282,7 @@ CREATE TABLE IF NOT EXISTS tag_rules (
     field TEXT NOT NULL DEFAULT 'all',
     keyword TEXT NOT NULL,
     regex INTEGER NOT NULL DEFAULT 0,
+    cond_json TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
 );
@@ -1279,6 +1309,91 @@ def default_data_dir() -> Path:
         fallback = Path(base) / "MailCaseManager"
         fallback.mkdir(parents=True, exist_ok=True)
         return fallback
+
+
+COND_FIELDS = [
+    ("keyword", "全体(件名・差出人・宛先・本文)"),
+    ("subject", "件名"),
+    ("sender", "差出人"),
+    ("to", "To"),
+    ("cc", "Cc"),
+    ("recipients", "ToまたはCc"),
+    ("body", "本文"),
+    ("attachment", "添付ファイル名"),
+    ("folder", "フォルダ名"),
+]
+
+
+def cond_from_form(form: dict) -> dict:
+    """Advanced-search-style condition dict from form fields."""
+    cond = {key: (form.get(key) or "").strip() for key, _ in COND_FIELDS}
+    cond["header_name"] = (form.get("header_name") or "").strip()
+    cond["header_value"] = (form.get("header_value") or "").strip()
+    cond["joiner"] = "OR" if form.get("joiner") == "OR" else "AND"
+    cond["regex"] = form.get("regex") == "1"
+    cond["case_sensitive"] = form.get("case_sensitive") == "1"
+    return cond
+
+
+def validate_cond(cond: dict) -> None:
+    """Raise ValueError unless the condition specifies something valid."""
+    values = [cond.get(key) or "" for key, _ in COND_FIELDS]
+    if not any(values) and not (cond.get("header_name")
+                                and cond.get("header_value")):
+        raise ValueError("条件を1つ以上指定してください")
+    if cond.get("header_value") and not re.fullmatch(
+            r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", cond.get("header_name") or ""):
+        raise ValueError(f"ヘッダ名が不正です: {cond.get('header_name')}")
+    if cond.get("regex"):
+        for value in values + [cond.get("header_value") or ""]:
+            if value:
+                try:
+                    re.compile(value)
+                except re.error as exc:
+                    raise ValueError(f"正規表現が不正です: {exc}") from exc
+
+
+def cond_summary(cond: dict) -> str:
+    parts = [f"{label}: {cond[key]}" for key, label in COND_FIELDS
+             if cond.get(key)]
+    if cond.get("header_name") and cond.get("header_value"):
+        parts.append(f"{cond['header_name']}: {cond['header_value']}")
+    joiner = " / " if cond.get("joiner") == "OR" else " + "
+    text = joiner.join(parts)
+    if cond.get("regex"):
+        text += " (正規表現)"
+    if cond.get("case_sensitive"):
+        text += " (大文字小文字を区別)"
+    return text
+
+
+def cond_inputs_html(values: dict | None = None) -> str:
+    """Form inputs for an advanced-search-style condition."""
+    values = values or {}
+    rows = "".join(
+        f"<label>{label} <input name='{key}' size='36' "
+        f"value=\"{esc(values.get(key, ''))}\"></label><br>"
+        for key, label in COND_FIELDS)
+    joiner = values.get("joiner", "AND")
+    joiner_options = "".join(
+        f"<option value='{v}'{' selected' if joiner == v else ''}>{label}</option>"
+        for v, label in (("AND", "すべての条件に一致(AND)"),
+                         ("OR", "いずれかの条件に一致(OR)")))
+    regex_mark = " checked" if values.get("regex") else ""
+    case_mark = " checked" if values.get("case_sensitive") else ""
+    return (
+        rows
+        + f"<label>任意ヘッダ <input name='header_name' size='22' "
+          f"list='header-names' placeholder='例: X-Mailer' "
+          f"value=\"{esc(values.get('header_name', ''))}\"></label> "
+          f"<label>の値 <input name='header_value' size='32' "
+          f"value=\"{esc(values.get('header_value', ''))}\"></label><br>"
+          f"<label>条件の組み合わせ <select name='joiner'>"
+          f"{joiner_options}</select></label> "
+          f"<label><input type='checkbox' name='regex' value='1'{regex_mark}> "
+          f"正規表現を使う</label> "
+          f"<label><input type='checkbox' name='case_sensitive' value='1'"
+          f"{case_mark}> 大文字小文字を区別</label>")
 
 
 class Store:
@@ -1359,7 +1474,10 @@ class Store:
                      "TEXT NOT NULL DEFAULT ''"),
                     ("messages", "headers_json",
                      "ALTER TABLE messages ADD COLUMN headers_json "
-                     "TEXT NOT NULL DEFAULT '[]'")):
+                     "TEXT NOT NULL DEFAULT '[]'"),
+                    ("tag_rules", "cond_json",
+                     "ALTER TABLE tag_rules ADD COLUMN cond_json "
+                     "TEXT NOT NULL DEFAULT ''")):
                 cols = [r[1] for r in self.conn.execute(
                     f"PRAGMA table_info({table})")]
                 if column not in cols:
@@ -1659,7 +1777,8 @@ class Store:
                     identity, thread, content_hash = identity_and_thread(parsed)
                     with self.lock:
                         message_id, is_new = self._upsert_message(
-                            identity, thread, content_hash, parsed)
+                            identity, thread, content_hash, parsed,
+                            item.folder_path)
                         container = str(item.locator.get("path", ""))
                         self.conn.execute(
                             """
@@ -1723,7 +1842,8 @@ class Store:
                 for s in self.list_sources() if s.enabled]
 
     def _upsert_message(self, identity: str, thread: str, content_hash: str,
-                        parsed: ParsedMail) -> tuple[int, bool]:
+                        parsed: ParsedMail,
+                        folder_path: str = "") -> tuple[int, bool]:
         self._search_cache.clear()
         row = self.conn.execute(
             "SELECT * FROM messages WHERE identity_key = ?", (identity,)).fetchone()
@@ -1779,7 +1899,7 @@ class Store:
                 "last_message_at = MAX(COALESCE(last_message_at, ''), ?), "
                 "new_flag = CASE WHEN ? THEN 1 ELSE new_flag END WHERE id = ?",
                 (now_iso(), parsed.date_iso or "", 1 if case_had_messages else 0, case_id))
-            self._apply_tag_rules_to_case(case_id, parsed)
+            self._apply_tag_rules_to_case(case_id, parsed, folder_path)
             return message_id, True
         message_id = int(row["id"])
         changed = (row["content_hash"] != content_hash or
@@ -2418,6 +2538,21 @@ class Store:
                     counts[tag] = counts.get(tag, 0) + 1
         return sorted(counts.items())
 
+    def tag_status_counts(self, tags: list[str]) -> dict:
+        """Per tag: (cases with status 未対応, all cases)."""
+        result = {tag: [0, 0] for tag in tags}
+        if not tags:
+            return result
+        with self.lock:
+            for value, status in self.conn.execute(
+                    "SELECT tags, status FROM cases"):
+                for tag in parse_tags(value):
+                    if tag in result:
+                        result[tag][1] += 1
+                        if status == "未対応":
+                            result[tag][0] += 1
+        return result
+
     def bulk_update_tags(self, case_ids: list[int], tags,
                          remove: bool = False) -> int:
         """Add tags to (or remove them from) the selected cases.
@@ -2476,6 +2611,42 @@ class Store:
             self._tag_rules_cache = None
             return int(cur.lastrowid)
 
+    def add_tag_rule_cond(self, tag: str, cond: dict) -> int:
+        """Add an auto-tag rule with an advanced-search-style condition."""
+        tags = parse_tags(tag)
+        if not tags:
+            raise ValueError("付けるタグを指定してください")
+        validate_cond(cond)
+        with self.lock:
+            cur = None
+            for one in tags:
+                cur = self.conn.execute(
+                    "INSERT INTO tag_rules(tag, field, keyword, regex, "
+                    "cond_json, created_at) VALUES (?, 'all', ?, ?, ?, ?)",
+                    (one, cond_summary(cond),
+                     1 if cond.get("regex") else 0,
+                     json.dumps(cond, ensure_ascii=False), now_iso()))
+            self.conn.commit()
+            self._tag_rules_cache = None
+            return int(cur.lastrowid)
+
+    @staticmethod
+    def rule_cond(rule) -> dict:
+        """Condition dict for a rule row (legacy rows included)."""
+        raw = rule["cond_json"] if "cond_json" in rule.keys() else ""
+        if raw:
+            try:
+                return json.loads(raw)
+            except ValueError:
+                pass
+        cond = {key: "" for key, _ in COND_FIELDS}
+        field = rule["field"] if rule["field"] in cond else "keyword"
+        cond["keyword" if field == "all" else field] = rule["keyword"]
+        cond.update({"header_name": "", "header_value": "",
+                     "joiner": "AND", "regex": bool(rule["regex"]),
+                     "case_sensitive": False})
+        return cond
+
     def delete_tag_rule(self, rule_id: int) -> None:
         with self.lock:
             self.conn.execute("DELETE FROM tag_rules WHERE id = ?", (rule_id,))
@@ -2489,31 +2660,63 @@ class Store:
         return self._tag_rules_cache
 
     @staticmethod
-    def _rule_matches(rule, values: dict) -> bool:
-        fields = (["subject", "sender", "recipients", "body"]
-                  if rule["field"] == "all" else [rule["field"]])
-        for field in fields:
-            value = values.get(field) or ""
-            if rule["regex"]:
-                if re.search(rule["keyword"], value, re.I):
-                    return True
-            elif rule["keyword"].lower() in value.lower():
-                return True
-        return False
+    def _cond_matches(cond: dict, values: dict, headers: list) -> bool:
+        """Evaluate an advanced-search-style condition on one mail."""
+        regex = bool(cond.get("regex"))
+        case_sensitive = bool(cond.get("case_sensitive"))
 
-    def _apply_tag_rules_to_case(self, case_id: int, parsed) -> None:
+        def hit(needle: str, text: str) -> bool:
+            if regex:
+                return re.search(
+                    needle, text or "",
+                    0 if case_sensitive else re.I) is not None
+            if case_sensitive:
+                return needle in (text or "")
+            return needle.lower() in (text or "").lower()
+
+        results = []
+        keyword = cond.get("keyword") or ""
+        if keyword:
+            results.append(any(
+                hit(keyword, values.get(field, ""))
+                for field in ("subject", "sender", "recipients", "body")))
+        for key, _label in COND_FIELDS:
+            if key == "keyword":
+                continue
+            needle = cond.get(key) or ""
+            if needle:
+                results.append(hit(needle, values.get(key, "")))
+        if cond.get("header_name") and cond.get("header_value"):
+            wanted = cond["header_name"].lower()
+            results.append(any(
+                str(name).lower() == wanted
+                and hit(cond["header_value"], str(value))
+                for name, value in headers))
+        if not results:
+            return False
+        return any(results) if cond.get("joiner") == "OR" else all(results)
+
+    def _apply_tag_rules_to_case(self, case_id: int, parsed,
+                                 folder_path: str = "") -> None:
         """Tag a case when a newly scanned mail matches a rule.
         Caller holds the scan transaction; no commit here."""
         rules = self._enabled_tag_rules()
         if not rules:
             return
         values = {"subject": parsed.subject, "sender": parsed.sender,
-                  "recipients": parsed.recipients, "body": parsed.body_text}
-        matched = [r["tag"] for r in rules if self._rule_matches(r, values)]
+                  "to": parsed.to, "cc": parsed.cc,
+                  "recipients": parsed.recipients, "body": parsed.body_text,
+                  "attachment": " ".join(
+                      a.get("name", "") for a in parsed.attachments),
+                  "folder": folder_path}
+        matched = [r["tag"] for r in rules
+                   if self._cond_matches(self.rule_cond(r), values,
+                                         parsed.headers)]
         if not matched:
             return
         row = self.conn.execute(
-            "SELECT tags FROM cases WHERE id = ?", (case_id,)).fetchone()
+            "SELECT tags FROM cases WHERE id = ?",
+            (case_id,)).fetchone()
         if row is None:
             return
         current = parse_tags(row[0])
@@ -2523,43 +2726,60 @@ class Store:
                 "UPDATE cases SET tags = ? WHERE id = ?",
                 (format_tags(updated), case_id))
 
-    def apply_tag_rules_to_existing(self) -> int:
-        """Apply every enabled rule to mail already imported.
+    def apply_tag_rules_to_existing(self, date_from: str = "",
+                                    date_to: str = "",
+                                    status: str = "",
+                                    folder: str = "") -> int:
+        """Apply every enabled rule to mail already imported, optionally
+        limited to a mail date range, case status, and folder.
         Returns how many cases gained a tag."""
-        columns = {"subject": "subject", "sender": "sender",
-                   "recipients": "recipients", "body": "body_text"}
         changed_cases: set[int] = set()
-        with self.lock:
-            for rule in self._enabled_tag_rules():
-                fields = (list(columns) if rule["field"] == "all"
-                          else [rule["field"]])
-                clauses, params = [], []
-                for field in fields:
-                    if rule["regex"]:
-                        clauses.append(f"REGEXPI(?, {columns[field]})")
-                        params.append(rule["keyword"])
-                    else:
-                        clauses.append(f"PYCONTAINS({columns[field]}, ?, 0)")
-                        params.append(rule["keyword"])
-                case_ids = [int(r[0]) for r in self.conn.execute(
-                    "SELECT DISTINCT case_id FROM messages WHERE "
-                    + " OR ".join(clauses), params)]
-                for case_id in case_ids:
-                    row = self.conn.execute(
-                        "SELECT tags FROM cases WHERE id = ?",
-                        (case_id,)).fetchone()
-                    if row is None:
-                        continue
-                    current = parse_tags(row[0])
-                    if rule["tag"] not in current:
-                        self.conn.execute(
-                            "UPDATE cases SET tags = ?, updated_at = ? "
-                            "WHERE id = ?",
-                            (format_tags(current + [rule["tag"]]),
-                             now_iso(), case_id))
-                        changed_cases.add(case_id)
-            self.conn.commit()
+        for rule in self._enabled_tag_rules():
+            cond = dict(self.rule_cond(rule))
+            cond.update({"date_from": date_from, "date_to": date_to,
+                         "status": status,
+                         "has_attachment": False, "only_new": False,
+                         "only_missing": False})
+            if folder:
+                cond["folder"] = folder
+            rows = self.search_cases(cond, limit=100000)
+            changed = self.bulk_update_tags(
+                [int(r["id"]) for r in rows], [rule["tag"]])
+            if changed:
+                changed_cases.update(int(r["id"]) for r in rows)
         return len(changed_cases)
+
+    def remove_tags_by_condition(self, cond: dict, tags=None,
+                                 date_from: str = "", date_to: str = "",
+                                 status: str = "") -> int:
+        """Remove tags from cases matching a condition.
+
+        With tags given, only those tags are removed (and only where
+        present); without, every tag on matching cases is removed.
+        Returns how many cases changed."""
+        validate_cond(cond)
+        full = dict(cond)
+        full.update({"date_from": date_from, "date_to": date_to,
+                     "status": status, "has_attachment": False,
+                     "only_new": False, "only_missing": False})
+        rows = self.search_cases(full, limit=100000)
+        case_ids = [int(r["id"]) for r in rows]
+        wanted = parse_tags(tags) if tags else []
+        if wanted:
+            return self.bulk_update_tags(case_ids, wanted, remove=True)
+        changed = 0
+        with self.lock:
+            for case_id in case_ids:
+                row = self.conn.execute(
+                    "SELECT tags FROM cases WHERE id = ?",
+                    (case_id,)).fetchone()
+                if row is not None and parse_tags(row[0]):
+                    self.conn.execute(
+                        "UPDATE cases SET tags = '', updated_at = ? "
+                        "WHERE id = ?", (now_iso(), case_id))
+                    changed += 1
+            self.conn.commit()
+        return changed
 
     # -- manual merge -------------------------------------------------------
     def merge_cases(self, case_ids: list[int]) -> int | None:
@@ -2659,6 +2879,9 @@ button.sub{background:#e8edf5;color:var(--accent)}
 form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
 label{font-size:13px;color:#3c4657}
 td.date,th.date{white-space:nowrap;min-width:115px}
+table.sources{table-layout:fixed}
+table.sources td input,table.sources td textarea{max-width:100%}
+table.sources td button{margin:2px 2px 2px 0;white-space:nowrap}
 details.quote{margin:6px 0}details.quote summary{cursor:pointer;color:#5a6577;font-size:13px;background:#eef2f8;border:1px solid #dde2ea;border-radius:6px;padding:6px 10px}
 """
 
@@ -3304,8 +3527,17 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
                 f"{label} {v}</option>" for v, label in ACCENT_PRESETS.items())
             msg = search_error or params.get("msg", "")
             msg_note = f"<div class='card'>{esc(msg)}</div>" if msg else ""
+            top_tags = parse_tags(store.get_setting("top_tags", ""))
+            top_tag_counts = store.tag_status_counts(top_tags)
+            top_tag_chips = "".join(
+                f"<a class='badge' href='/?tag={urllib.parse.quote(tag)}'>"
+                f"{esc(tag)}: 未対応 {fmt_num(top_tag_counts[tag][0])} 件"
+                f" (全 {fmt_num(top_tag_counts[tag][1])} 件)</a> "
+                for tag in top_tags)
+            top_tags_html = (
+                f"<p>{top_tag_chips}</p>" if top_tag_chips else "")
             content = f"""
-{msg_note}{scan_note}
+{msg_note}{scan_note}{top_tags_html}
 <form class="filters" method="get" action="/">
  <select name="qfield">{field_options}</select>
  <input name="q" value="{esc(query)}" placeholder="検索語" size="32">
@@ -3345,6 +3577,9 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
  <button type="submit" class="sub">クイックスキャン</button>
 </form>
 <span class="small">メールソフト側でサブフォルダへ移動したメールは、再スキャンで自動追従します。</span>
+<p class="small">新着表示の条件: すでに案件があるスレッドに新しいメールを取り込むと「新着」が付きます。
+初回取り込みの案件には付きません。案件画面で保存するか、一括ステータス変更をすると消えます。
+案件を開いただけや、タグ付けだけでは消えません。</p>
 <p>{pager}</p>
 <form method="post" action="/cases/bulk-status">
  <input type="hidden" name="csrf" value="{app.csrf}">
@@ -3492,15 +3727,16 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
                             in ("file", "range", "becky") else "")
                 header_lines = []
                 if "sender" in headers:
-                    header_lines.append(f"差出人: {esc(message['sender'])}")
+                    header_lines.append(
+                        f"差出人: {esc(message['sender'].replace(chr(92) + chr(34), chr(34)))}")
                 if "recipients" in headers:
                     if message["to_text"] or message["cc_text"]:
                         if message["to_text"]:
                             header_lines.append(
-                                f"To: {esc(message['to_text'])}")
+                                f"To: {esc(message['to_text'].replace(chr(92) + chr(34), chr(34)))}")
                         if message["cc_text"]:
                             header_lines.append(
-                                f"Cc: {esc(message['cc_text'])}")
+                                f"Cc: {esc(message['cc_text'].replace(chr(92) + chr(34), chr(34)))}")
                     else:
                         header_lines.append(
                             f"宛先: {esc(message['recipients'])}")
@@ -3613,45 +3849,76 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
             rules = store.list_tag_rules()
             rule_rows = "".join(
                 f"<tr><td>{esc(r['tag'])}</td>"
-                f"<td>{esc(SEARCH_FIELDS.get(r['field'], r['field']))}</td>"
-                f"<td>{esc(r['keyword'])}"
-                f"{' (正規表現)' if r['regex'] else ''}</td>"
+                f"<td>{esc(cond_summary(store.rule_cond(r)))}</td>"
                 f"<td><form method='post' action='/tags/rules/{r['id']}/delete' "
                 f"class='inline' onsubmit=\"return confirm('この条件を削除しますか?')\">"
                 f"<input type='hidden' name='csrf' value='{app.csrf}'>"
                 f"<button type='submit' class='sub'>削除</button></form></td></tr>"
                 for r in rules)
-            field_options = "".join(
-                f"<option value='{k}'>{label}</option>"
-                for k, label in SEARCH_FIELDS.items())
             tag_options = "".join(
                 f"<option value='{esc(t)}'>" for t in store.all_tags())
+            top_tags = parse_tags(store.get_setting("top_tags", ""))
+            top_tag_checks = " ".join(
+                f"<label><input type='checkbox' name='top_tag' "
+                f"value='{esc(t)}'{' checked' if t in top_tags else ''}> "
+                f"{esc(t)}</label>"
+                for t in store.all_tags()) or \
+                "<span class='small'>既存タグはまだありません</span>"
+            status_options = "<option value=''>すべてのステータス</option>" + "".join(
+                f"<option>{st}</option>" for st in STATUSES)
             content = f"""
 {msg_note}
+<div class="card"><h3 style="margin-top:0">トップページに表示するタグ</h3>
+<p class="small">選んだタグを案件一覧の上部に、未対応案件数と一緒に表示します。</p>
+<form method="post" action="/tags/top">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ {top_tag_checks}
+ <label>追加 <input name="top_tags_new" placeholder="カンマ区切りで複数可" size="24"></label>
+ <button type="submit" class="sub">保存</button>
+</form></div>
 <div class="card"><h3 style="margin-top:0">タグ一覧</h3>
 <table><tr><th>タグ</th><th>案件数</th><th></th></tr>
 {tag_rows or '<tr><td colspan="3">タグはまだありません。案件画面や案件一覧の一括タグ付けで付けられます。</td></tr>'}
 </table></div>
 <div class="card"><h3 style="margin-top:0">スキャン時の自動タグ付け</h3>
 <p class="small">条件に合う新しいメールを取り込んだとき、その案件へ自動でタグを付けます。
+条件は詳細検索と同じように指定できます。
 すでに取り込んだメールへは、下の「既存メールにも適用」でまとめて付けられます。
 条件を複数登録すれば、1つの案件に複数のタグが付きます。</p>
 <form method="post" action="/tags/rules/add">
  <input type="hidden" name="csrf" value="{app.csrf}">
- <label>付けるタグ <input name="tag" list="known-tags" placeholder="例: 請求" size="20"></label>
+ <p><label>付けるタグ <input name="tag" list="known-tags" placeholder="例: 請求" size="20"></label></p>
  <datalist id="known-tags">{tag_options}</datalist>
- <label>検索対象 <select name="field">{field_options}</select></label>
- <label>検索語 <input name="keyword" placeholder="例: 請求書" size="28"></label>
- <label><input type="checkbox" name="regex" value="1"> 正規表現</label>
+ <p>{cond_inputs_html()}</p>
  <button type="submit">条件を追加</button>
 </form>
-<table style="margin-top:12px"><tr><th>タグ</th><th>検索対象</th><th>検索語</th><th></th></tr>
-{rule_rows or '<tr><td colspan="4">条件はまだありません。</td></tr>'}
+<table style="margin-top:12px"><tr><th>タグ</th><th>条件</th><th></th></tr>
+{rule_rows or '<tr><td colspan="3">条件はまだありません。</td></tr>'}
 </table>
 <form method="post" action="/tags/rules/apply" style="margin-top:12px"
- onsubmit="return confirm('登録した条件を既存メールすべてへ適用しますか?')">
+ onsubmit="return confirm('登録した条件を既存メールへ適用しますか?')">
  <input type="hidden" name="csrf" value="{app.csrf}">
+ <label>メール日付 <input type="date" name="date_from"> 〜
+ <input type="date" name="date_to"></label>
+ <label>ステータス <select name="status">{status_options}</select></label>
+ <label>フォルダ名 <input name="folder" size="16"></label>
  <button type="submit" class="sub">既存メールにも適用</button>
+ <span class="small">日付・ステータス・フォルダは空欄なら制限なしです。
+ フォルダを指定した場合は条件側のフォルダより優先します。</span>
+</form></div>
+<div class="card"><h3 style="margin-top:0">条件に合う案件のタグを一括削除</h3>
+<p class="small">条件に合う案件からタグを外します。削除するタグを指定すれば
+そのタグだけを、空欄ならすべてのタグを外します。元に戻せません。</p>
+<form method="post" action="/tags/remove-by-condition"
+ onsubmit="return confirm('条件に合う案件のタグを削除します。元に戻せません。よろしいですか?')">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ <p>{cond_inputs_html()}</p>
+ <p><label>メール日付 <input type="date" name="date_from"> 〜
+ <input type="date" name="date_to"></label>
+ <label>ステータス <select name="status">{status_options}</select></label></p>
+ <p><label>削除するタグ <input name="remove_tags" list="known-tags"
+ placeholder="空欄ならすべてのタグ" size="28"></label>
+ <button type="submit" class="sub">タグを一括削除</button></p>
 </form></div>"""
             self.send_html(self.page("タグ", content))
 
@@ -3760,7 +4027,7 @@ Outlook: .pst / .ost ファイル、または .eml / .msg を置いたフォル�
 inbox/old のような相対パスならその場所と配下をスキャンしません。
 すでに取り込んだメールが除外対象に入ると、次回の通常スキャンで
 原本なしとして表示されます。</p></div>
-<table><tr><th>名前</th><th>種別</th><th>パス</th><th>最終スキャン</th><th>操作</th></tr>
+<table class="sources"><colgroup><col style="width:16%"><col style="width:13%"><col style="width:39%"><col style="width:18%"><col style="width:14%"></colgroup><tr><th>名前</th><th>種別</th><th>パス</th><th>最終スキャン</th><th>操作</th></tr>
 {''.join(rows) if rows else '<tr><td colspan="5">ソースがありません。</td></tr>'}
 </table>
 <script>
@@ -3993,12 +4260,17 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
                         "まとめる案件を2件以上チェックしてください"))
                 else:
                     self.redirect(f"/case/{merged_id}")
+            elif path == "/tags/top":
+                chosen = multi.get("top_tag", []) + parse_tags(
+                    form.get("top_tags_new", ""))
+                store.set_setting("top_tags", format_tags(
+                    list(dict.fromkeys(chosen))))
+                self.redirect("/tags?msg=" + urllib.parse.quote(
+                    "トップページに表示するタグを保存しました"))
             elif path == "/tags/rules/add":
                 try:
-                    store.add_tag_rule(form.get("tag", ""),
-                                       form.get("field", "all"),
-                                       form.get("keyword", ""),
-                                       regex=form.get("regex") == "1")
+                    store.add_tag_rule_cond(form.get("tag", ""),
+                                            cond_from_form(form))
                     self.redirect("/tags?msg=" + urllib.parse.quote(
                         "自動タグ付けの条件を追加しました。"
                         "次回スキャンで新しいメールに適用されます"))
@@ -4009,10 +4281,26 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
                 self.redirect("/tags?msg=" + urllib.parse.quote(
                     "自動タグ付けの条件を削除しました"))
             elif path == "/tags/rules/apply":
-                changed = store.apply_tag_rules_to_existing()
+                changed = store.apply_tag_rules_to_existing(
+                    date_from=form.get("date_from", ""),
+                    date_to=form.get("date_to", ""),
+                    status=form.get("status", ""),
+                    folder=form.get("folder", ""))
                 self.redirect("/tags?msg=" + urllib.parse.quote(
                     f"既存メールへ適用し、{fmt_num(changed)} 件の案件に"
                     "タグを付けました"))
+            elif path == "/tags/remove-by-condition":
+                try:
+                    changed = store.remove_tags_by_condition(
+                        cond_from_form(form),
+                        tags=form.get("remove_tags", ""),
+                        date_from=form.get("date_from", ""),
+                        date_to=form.get("date_to", ""),
+                        status=form.get("status", ""))
+                    self.redirect("/tags?msg=" + urllib.parse.quote(
+                        f"{fmt_num(changed)} 件の案件からタグを削除しました"))
+                except ValueError as exc:
+                    self.redirect("/tags?msg=" + urllib.parse.quote(str(exc)))
             elif path == "/cases/bulk-status-by-date":
                 if not (form.get("date_from") or form.get("date_to")):
                     self.redirect("/?msg=" + urllib.parse.quote(
@@ -4096,7 +4384,20 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
 # Windows system tray icon (ctypes only; no extra packages)
 # --------------------------------------------------------------------------
 
-def run_tray_icon(url: str, on_exit) -> bool:
+_tray_balloon = {"show": None}
+
+
+def tray_balloon(title: str, text: str) -> None:
+    show = _tray_balloon.get("show")
+    if show is not None:
+        try:
+            show(title, text)
+        except Exception:
+            pass
+
+
+def run_tray_icon(url: str, on_exit,
+                  initial_message: str | None = None) -> bool:
     """Show a tray icon with Open / Exit menu. Returns False if unavailable."""
     if sys.platform != "win32":
         return False
@@ -4286,7 +4587,9 @@ def run_tray_icon(url: str, on_exit) -> bool:
     state["nid"] = nid
     if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
         return False
-    show_balloon(APP_NAME, f"起動しました。クリックで画面を開きます: {url}")
+    _tray_balloon["show"] = show_balloon
+    show_balloon(APP_NAME, initial_message
+                 or f"起動しました。クリックで画面を開きます: {url}")
     msg = wintypes.MSG()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
         user32.TranslateMessage(ctypes.byref(msg))
@@ -4296,7 +4599,8 @@ def run_tray_icon(url: str, on_exit) -> bool:
 
 
 def serve(store: Store, port: int, open_browser: bool = False,
-          use_tray: bool = True) -> None:
+          use_tray: bool = True, tray_started: bool = False,
+          on_ready=None) -> None:
     app = App(store)
     # Default-deny: listen on loopback only unless an external IP is
     # allow-listed; even then, non-listed IPs get 403 on every request.
@@ -4323,7 +4627,12 @@ def serve(store: Store, port: int, open_browser: bool = False,
     else:
         print("このPCからのみアクセス可(許可IPを追加すると再起動後に有効)")
     print(f"データフォルダ: {store.data_dir}")
-    if use_tray and sys.platform == "win32":
+    if on_ready is not None:
+        on_ready(server)
+    if tray_started:
+        tray_balloon(APP_NAME,
+                     f"起動しました。クリックで画面を開きます: {url}")
+    elif use_tray and sys.platform == "win32":
         threading.Thread(target=run_tray_icon, args=(url, server.shutdown),
                          daemon=True).start()
     if open_browser:
@@ -4383,10 +4692,46 @@ def main(argv: list[str] | None = None) -> int:
                    buffering=1)
         sys.stdout = sys.stderr = log
         print(f"{APP_NAME} {VERSION} を起動しています", flush=True)
+    tray_started = False
+    server_holder: dict = {}
+    if command == "serve" and not getattr(args, "no_tray", False) \
+            and sys.platform == "win32":
+        # Show the tray icon and a starting message immediately,
+        # before the database/index initialization below.
+        early_port = getattr(args, "port", None) or DEFAULT_PORT
+        db_path = data_dir / "mail_cases.sqlite3"
+        if not getattr(args, "port", None) and db_path.exists():
+            try:
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro",
+                                       uri=True)
+                row = conn.execute(
+                    "SELECT value FROM settings WHERE key = 'port'"
+                ).fetchone()
+                conn.close()
+                if row and 1024 <= int(row[0]) <= 65535:
+                    early_port = int(row[0])
+            except Exception:
+                pass
+
+        def early_exit():
+            server = server_holder.get("server")
+            if server is not None:
+                server.shutdown()
+            else:
+                os._exit(0)
+
+        threading.Thread(
+            target=run_tray_icon,
+            args=(f"http://127.0.0.1:{early_port}/", early_exit,
+                  "起動中です。準備ができたらお知らせします。"),
+            daemon=True).start()
+        tray_started = True
     try:
         store = Store(data_dir)
     except Exception:
         traceback.print_exc()
+        tray_balloon(APP_NAME,
+                     "起動に失敗しました。data/app.log を確認してください。")
         return 1
     if command == "serve":
         port = getattr(args, "port", None)
@@ -4400,7 +4745,9 @@ def main(argv: list[str] | None = None) -> int:
         try:
             serve(store, port,
                   open_browser=getattr(args, "open_browser", False),
-                  use_tray=not getattr(args, "no_tray", False))
+                  use_tray=not getattr(args, "no_tray", False),
+                  tray_started=tray_started,
+                  on_ready=lambda srv: server_holder.update(server=srv))
         except Exception:
             traceback.print_exc()
             return 1
