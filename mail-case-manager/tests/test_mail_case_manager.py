@@ -914,5 +914,30 @@ class MailCaseManagerTest(unittest.TestCase):
 
 
 
+class StatusAndDateTest(unittest.TestCase):
+    def test_tag_rule_can_set_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mailbox = root / "mail"
+            mailbox.mkdir()
+            (mailbox / "1").write_bytes(make_mail(
+                "r1@example.jp", "Report", "monthly report"))
+            store = mcm.Store(root / "db.sqlite3")
+            store.add_tag_rule_cond("報告", {"subject": "Report"},
+                                    set_status="完了")
+            source = store.get_source(
+                store.add_source("mail", "sylpheed", str(mailbox)))
+            store.scan_source(source)
+            case = store.list_cases("", "", 0, "", False, False)[0]
+            self.assertEqual(case["status"], "完了")
+            self.assertEqual(case["tags"], "報告")
+            # Existing-mail application sets status too.
+            store.bulk_update_status([case["id"]], "未対応")
+            changed = store.apply_tag_rules_to_existing()
+            self.assertEqual(changed, 1)
+            case = store.list_cases("", "", 0, "", False, False)[0]
+            self.assertEqual(case["status"], "完了")
+
+
 if __name__ == "__main__":
     unittest.main()
