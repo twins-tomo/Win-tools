@@ -849,6 +849,70 @@ class MailCaseManagerTest(unittest.TestCase):
             len(self.store.search_cases({"sender": "xab"})), 1)
 
 
+    def test_cc_quote_not_escaped(self):
+        raw = make_mail("q1@example.jp", "件名", "本文",
+                        cc='"A \\"B\\" C" <cc@example.jp>')
+        parsed = mcm.parse_raw_mail(raw)
+        self.assertEqual(parsed.cc, 'A "B" C <cc@example.jp>')
+        self.assertNotIn("\\", parsed.cc)
+
+    def test_tag_rule_condition_and_apply_range(self):
+        mailbox = self.root / "sylpheed"
+        inbox = mailbox / "inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "1").write_bytes(make_mail(
+            "r1@example.jp", "請求書 1月分", "本文",
+            date="Mon, 5 Jan 2026 10:00:00 +0900",
+            cc="billing@example.jp"))
+        (inbox / "2").write_bytes(make_mail(
+            "r2@example.jp", "請求書 2月分", "本文",
+            date="Mon, 2 Feb 2026 10:00:00 +0900",
+            cc="other@example.jp"))
+        source = self.add("sylpheed", mailbox)
+        cond = mcm.cond_from_form(
+            {"subject": "請求書", "cc": "billing@example.jp"})
+        self.store.add_tag_rule_cond("請求", cond)
+        self.store.scan_source(source)
+        cases = {c["title"]: c for c in self.store.list_cases()}
+        self.assertIn("請求", mcm.parse_tags(cases["請求書 1月分"]["tags"]))
+        self.assertNotIn("請求", mcm.parse_tags(cases["請求書 2月分"]["tags"]))
+        # Apply-to-existing limited by date range and condition.
+        self.store.add_tag_rule_cond(
+            "全請求", mcm.cond_from_form({"subject": "請求書"}))
+        changed = self.store.apply_tag_rules_to_existing(
+            date_from="2026-02-01", date_to="2026-02-28")
+        self.assertEqual(changed, 1)
+        cases = {c["title"]: c for c in self.store.list_cases()}
+        self.assertNotIn("全請求", mcm.parse_tags(cases["請求書 1月分"]["tags"]))
+        self.assertIn("全請求", mcm.parse_tags(cases["請求書 2月分"]["tags"]))
+        # Bulk-remove only the named tag from matching cases.
+        changed = self.store.remove_tags_by_condition(
+            mcm.cond_from_form({"subject": "請求書"}), tags="全請求")
+        self.assertEqual(changed, 1)
+        cases = {c["title"]: c for c in self.store.list_cases()}
+        self.assertIn("請求", mcm.parse_tags(cases["請求書 1月分"]["tags"]))
+        # Bulk-remove every tag from matching cases.
+        changed = self.store.remove_tags_by_condition(
+            mcm.cond_from_form({"subject": "請求書"}))
+        self.assertEqual(changed, 1)
+        self.assertEqual(self.store.tag_counts(), [])
+        with self.assertRaises(ValueError):
+            self.store.add_tag_rule_cond("x", mcm.cond_from_form({}))
+
+    def test_tag_status_counts(self):
+        mailbox, inbox = self._mailbox_with([
+            make_mail("t1@example.jp", "依頼1", "本文"),
+            make_mail("t2@example.jp", "依頼2", "本文")])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        ids = [c["id"] for c in self.store.list_cases()]
+        self.store.bulk_update_tags(ids, ["重要"])
+        self.store.bulk_update_status([ids[0]], "完了")
+        counts = self.store.tag_status_counts(["重要", "なし"])
+        self.assertEqual(counts["重要"], [1, 2])
+        self.assertEqual(counts["なし"], [0, 0])
+
+
 
 if __name__ == "__main__":
     unittest.main()
