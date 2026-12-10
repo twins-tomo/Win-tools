@@ -53,7 +53,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -2388,6 +2388,11 @@ class Store:
             self.conn.commit()
 
     # -- bulk status updates ----------------------------------------------
+    def clear_new_flag(self, case_id: int) -> None:
+        with self.lock, self.conn:
+            self.conn.execute(
+                "UPDATE cases SET new_flag = 0 WHERE id = ?", (case_id,))
+
     def bulk_update_status(self, case_ids: list[int], status: str) -> int:
         if status not in STATUSES or not case_ids:
             return 0
@@ -2905,7 +2910,7 @@ table{width:100%;border-collapse:collapse;background:#fff;table-layout:auto}
 th,td{border-bottom:1px solid #e5e9f0;padding:8px;text-align:left;vertical-align:top;font-size:14px;overflow-wrap:anywhere;word-break:break-word}
 th{background:#eef2f8}
 .badge{display:inline-block;padding:1px 8px;border-radius:10px;background:#e8edf5;font-size:12px}
-.new{background:#ffe1a8}.overdue{background:#ffc9c9}.missing{background:#e0e0e0;color:#666}
+.new{background:#ffe1a8}button.badge.new{cursor:pointer;border:0;font:inherit}.overdue{background:#ffc9c9}.missing{background:#e0e0e0;color:#666}
 .status-0{background:#ffd9d9;color:#7a1f1f}.status-1{background:#d3e5ff;color:#1d4470}
 .status-2{background:#ffe9b8;color:#6b5310}.status-3{background:#e0e0e0;color:#666}
 tr.done td{background:#f0f0f0;color:#777}
@@ -2941,6 +2946,23 @@ def render_body_html(body: str, fold_quotes: bool = True) -> str:
     if not fold_quotes:
         return f'<div class="body">{esc(body)}</div>'
     lines = body.split("\n")
+
+    # Quoted originals without ">" markers: a separator line such as
+    # "-----Original Message-----" (or a forwarded-message marker, an
+    # Outlook underscore rule before From: headers, or an "On ... wrote:"
+    # line) and everything after it folds as one block.
+    separator = _original_message_start(lines)
+    if separator is not None and len(lines) - separator >= 4:
+        parts = []
+        head = "\n".join(lines[:separator])
+        if head.strip():
+            parts.append(esc(head))
+        count = len(lines) - separator
+        parts.append(
+            f'<details class="quote"><summary>引用 {count} 行'
+            f'(クリックで展開)</summary>'
+            f'{esc(chr(10).join(lines[separator:]))}</details>')
+        return '<div class="body">' + "\n".join(parts) + "</div>"
 
     def is_quote(line: str) -> bool:
         return line.lstrip().startswith(">")
@@ -2980,6 +3002,29 @@ def render_body_html(body: str, fold_quotes: bool = True) -> str:
     if signature.strip():
         parts.append(esc(signature))
     return '<div class="body">' + "\n".join(parts) + "</div>"
+
+
+_ORIGINAL_SEPARATOR = re.compile(
+    r"^\s*[-_=*]{2,}\s*"
+    r"(original message|forwarded message|begin forwarded message|"
+    r"元のメッセージ|転送メッセージ|転送メール)"
+    r"\s*[-_=*]*\s*$", re.IGNORECASE)
+_WROTE_LINE = re.compile(
+    r"^\s*(on\b.+\bwrote:\s*$|.+さんは書きました:\s*$|"
+    r".+さんは書きました：\s*$)", re.IGNORECASE)
+
+
+def _original_message_start(lines: list[str]) -> int | None:
+    for i, line in enumerate(lines):
+        if _ORIGINAL_SEPARATOR.match(line) or _WROTE_LINE.match(line):
+            return i
+        # Outlook style: a long underscore rule, then From:/差出人: headers.
+        if re.fullmatch(r"\s*_{10,}\s*", line):
+            following = [ln for ln in lines[i + 1:i + 4] if ln.strip()]
+            if following and re.match(r"\s*(from|差出人)\s*[:：]",
+                                      following[0], re.IGNORECASE):
+                return i
+    return None
 
 
 _SIGNATURE_MARKER = re.compile(
@@ -3433,10 +3478,15 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
                     select = (
                         f"<select name='row_status_{case['id']}' "
                         f"class='row-status status-{status_index}' "
-                        f"onchange=\"this.form.action='/cases/{case['id']}/status';"
-                        f"this.form.submit()\">{options}</select>")
+                        f"onfocus=\"this.dataset.prev=this.value\" "
+                        f"onchange=\"updateRowStatus(this, {case['id']})\""
+                        f">{options}</select>")
                     if case["new_flag"]:
-                        select += " <span class='badge new'>新着</span>"
+                        select += (
+                            f" <button type='button' class='badge new' "
+                            f"title='クリックで新着表示を消す' "
+                            f"onclick=\"clearNewBadge(this, {case['id']})\""
+                            f">新着</button>")
                     return select
                 if key == "priority":
                     return esc(case["priority"])
@@ -3630,7 +3680,7 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
 </form>
 <span class="small">メールソフト側でサブフォルダへ移動したメールは、再スキャンで自動追従します。</span>
 <p class="small">新着表示の条件: すでに案件があるスレッドに新しいメールを取り込むと「新着」が付きます。
-初回取り込みの案件には付きません。案件画面で保存するか、一括ステータス変更をすると消えます。
+初回取り込みの案件には付きません。一覧の「新着」をクリックするか、案件画面で保存するか、ステータス変更をすると消えます。
 案件を開いただけや、タグ付けだけでは消えません。</p>
 <p>{pager}</p>
 <form method="post" action="/cases/bulk-status">
@@ -3669,6 +3719,43 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
  <p class="small">日付は「以降」「以前」のどちらか一方だけでも指定できます。</p>
 </form></div>
 <script>
+async function updateRowStatus(select, caseId){{
+  const previous = select.dataset.prev || select.value;
+  const body = new URLSearchParams();
+  body.set('csrf', select.form.querySelector('input[name=csrf]').value);
+  body.set('row_status_' + caseId, select.value);
+  select.disabled = true;
+  try {{
+    const response = await fetch('/cases/' + caseId + '/status',
+      {{method: 'POST', body: body}});
+    if (!response.ok) throw new Error(response.status);
+    select.className = 'row-status status-' + select.selectedIndex;
+    select.dataset.prev = select.value;
+    const row = select.closest('tr');
+    if (row) row.classList.toggle('done', select.value === '完了');
+    const badge = select.parentElement.querySelector('.badge.new');
+    if (badge) badge.remove();
+  }} catch (e) {{
+    select.value = previous;
+    alert('ステータスの変更に失敗しました');
+  }} finally {{
+    select.disabled = false;
+  }}
+}}
+async function clearNewBadge(button, caseId){{
+  const body = new URLSearchParams();
+  body.set('csrf', button.form.querySelector('input[name=csrf]').value);
+  button.disabled = true;
+  try {{
+    const response = await fetch('/cases/' + caseId + '/clear-new',
+      {{method: 'POST', body: body}});
+    if (!response.ok) throw new Error(response.status);
+    button.remove();
+  }} catch (e) {{
+    button.disabled = false;
+    alert('新着表示を消せませんでした');
+  }}
+}}
 async function pollScan(){{
   try {{
     const r = await fetch('/api/scan-status'); const s = await r.json();
@@ -4286,6 +4373,9 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
                 else:
                     self.redirect("/?msg=" + urllib.parse.quote(
                         "原本があるため削除しませんでした"))
+            elif re.fullmatch(r"/cases/\d+/clear-new", path):
+                store.clear_new_flag(int(path.split("/")[2]))
+                self.send_html("ok")
             elif re.fullmatch(r"/cases/\d+/status", path):
                 case_id = int(path.split("/")[2])
                 store.bulk_update_status(
