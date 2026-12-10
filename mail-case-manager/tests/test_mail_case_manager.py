@@ -959,5 +959,39 @@ class OriginalMessageFoldTest(unittest.TestCase):
         self.assertNotIn("<details", mcm.render_body_html(body))
 
 
+class SplitCaseTest(unittest.TestCase):
+    def test_unreachable_mail_splits_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = mcm.Store(Path(tmp) / "data")
+            with store.lock, store.conn:
+                cur = store.conn.execute(
+                    "INSERT INTO cases(thread_key, title, tags, "
+                    "created_at, updated_at) VALUES "
+                    "('mid:a@x', '案件', 'tag1', '2026-12-01', '2026-12-01')")
+                cid = cur.lastrowid
+                rows = [
+                    ("m1", "a@x", "件名A", "2026-12-01T00:00:00+09:00", "[]"),
+                    ("m2", "b@x", "Re: 件名A", "2026-12-02T00:00:00+09:00",
+                     '[["In-Reply-To", "<a@x>"]]'),
+                    ("m3", "c@x", "件名C", "2026-12-03T00:00:00+09:00", "[]"),
+                ]
+                for key, mid, subject, date, headers in rows:
+                    store.conn.execute(
+                        "INSERT INTO messages(identity_key, message_id, "
+                        "case_id, subject, date_iso, headers_json, "
+                        "first_seen_at, last_seen_at) VALUES "
+                        "(?, ?, ?, ?, ?, ?, '2026-12-01', '2026-12-01')",
+                        (key, mid, cid, subject, date, headers))
+            self.assertEqual(store.split_case(cid), 1)
+            counts = sorted(r[0] for r in store.conn.execute(
+                "SELECT COUNT(*) FROM messages GROUP BY case_id"))
+            self.assertEqual(counts, [1, 2])
+            titles = sorted(r[0] for r in store.conn.execute(
+                "SELECT title FROM cases"))
+            self.assertEqual(titles, ["件名C", "案件"])
+            # Nothing left to split.
+            self.assertEqual(store.split_case(cid), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
