@@ -53,7 +53,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.7.2"
+VERSION = "0.7.3"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -2892,6 +2892,106 @@ class Store:
             self._search_cache.clear()
             return int(target["id"])
 
+    def split_case(self, case_id: int) -> int:
+        """Split off mail not reachable from the rest via In-Reply-To /
+        References. Returns how many new cases were created.
+
+        Messages are grouped by their Message-ID links (a shared
+        References root also links them). The group with the earliest
+        mail stays; each other group becomes its own case copying
+        status, priority, due date, and tags."""
+        with self.lock:
+            case = self.conn.execute(
+                "SELECT * FROM cases WHERE id = ?", (case_id,)).fetchone()
+            if case is None:
+                return 0
+            messages = self.conn.execute(
+                "SELECT id, message_id, subject, date_iso, headers_json "
+                "FROM messages WHERE case_id = ? ORDER BY date_iso, id",
+                (case_id,)).fetchall()
+            if len(messages) < 2:
+                return 0
+            parent = list(range(len(messages)))
+
+            def find(i):
+                while parent[i] != i:
+                    parent[i] = parent[parent[i]]
+                    i = parent[i]
+                return i
+
+            def union(a, b):
+                ra, rb = find(a), find(b)
+                if ra != rb:
+                    parent[rb] = ra
+
+            by_message_id = {}
+            for i, m in enumerate(messages):
+                if m["message_id"]:
+                    by_message_id.setdefault(m["message_id"], i)
+            root_owner = {}
+            for i, m in enumerate(messages):
+                try:
+                    pairs = json.loads(m["headers_json"] or "[]")
+                except ValueError:
+                    pairs = []
+                refs = []
+                for name, value in pairs:
+                    if name.lower() in ("references", "in-reply-to"):
+                        refs.extend(re.findall(r"<([^>]+)>", value))
+                for ref in refs:
+                    if ref in by_message_id:
+                        union(i, by_message_id[ref])
+                if refs:
+                    if refs[0] in root_owner:
+                        union(i, root_owner[refs[0]])
+                    else:
+                        root_owner[refs[0]] = i
+            groups: dict[int, list] = {}
+            for i, m in enumerate(messages):
+                groups.setdefault(find(i), []).append(m)
+            if len(groups) < 2:
+                return 0
+            ordered = sorted(groups.values(),
+                             key=lambda g: (g[0]["date_iso"] or "9999",
+                                            g[0]["id"]))
+            created = 0
+            for group in ordered[1:]:
+                first = group[0]
+                thread = (f"mid:{first['message_id']}"
+                          if first["message_id"]
+                          else f"split:{case_id}:{first['id']}")
+                self.conn.execute(
+                    "DELETE FROM case_aliases WHERE thread_key = ?",
+                    (thread,))
+                if self.conn.execute(
+                        "SELECT 1 FROM cases WHERE thread_key = ?",
+                        (thread,)).fetchone():
+                    thread = f"{thread}:split{first['id']}"
+                cursor = self.conn.execute(
+                    "INSERT INTO cases(thread_key, title, status, priority, "
+                    "due_date, tags, created_at, updated_at, "
+                    "last_message_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (thread, first["subject"] or case["title"],
+                     case["status"], case["priority"], case["due_date"],
+                     case["tags"], now_iso(), now_iso(),
+                     max((m["date_iso"] for m in group), default=None)))
+                new_id = int(cursor.lastrowid)
+                marks = ",".join("?" * len(group))
+                self.conn.execute(
+                    f"UPDATE messages SET case_id = ? WHERE id IN ({marks})",
+                    [new_id, *[m["id"] for m in group]])
+                created += 1
+            remaining = self.conn.execute(
+                "SELECT MAX(date_iso) FROM messages WHERE case_id = ?",
+                (case_id,)).fetchone()[0]
+            self.conn.execute(
+                "UPDATE cases SET last_message_at = ?, updated_at = ? "
+                "WHERE id = ?", (remaining, now_iso(), case_id))
+            self.conn.commit()
+            self._search_cache.clear()
+            return created
+
+
 
 # --------------------------------------------------------------------------
 # Web UI (loopback by default; allow-listed IPs only otherwise)
@@ -2910,7 +3010,7 @@ table{width:100%;border-collapse:collapse;background:#fff;table-layout:auto}
 th,td{border-bottom:1px solid #e5e9f0;padding:8px;text-align:left;vertical-align:top;font-size:14px;overflow-wrap:anywhere;word-break:break-word}
 th{background:#eef2f8}
 .badge{display:inline-block;padding:1px 8px;border-radius:10px;background:#e8edf5;font-size:12px}
-.new{background:#ffe1a8}button.badge.new{cursor:pointer;border:0;font:inherit}.overdue{background:#ffc9c9}.missing{background:#e0e0e0;color:#666}
+.new{background:#ffe1a8;color:#7a4a00;font-weight:700}button.badge.new{cursor:pointer;border:0;font:inherit;font-weight:700}.overdue{background:#ffc9c9}.missing{background:#e0e0e0;color:#666}
 .status-0{background:#ffd9d9;color:#7a1f1f}.status-1{background:#d3e5ff;color:#1d4470}
 .status-2{background:#ffe9b8;color:#6b5310}.status-3{background:#e0e0e0;color:#666}
 tr.done td{background:#f0f0f0;color:#777}
@@ -3690,7 +3790,7 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
   <button type="submit" class="sub"
    onclick="return confirm('チェックした案件のステータスを変更しますか?')">一括変更</button>
   <button type="submit" class="sub" formaction="/cases/merge"
-   onclick="return confirm('チェックした案件を1つにまとめます。いちばん古いメールのある案件が残り、タグは合算、メモは連結されます。元には戻せません。よろしいですか?')">チェックした案件をまとめる</button>
+   onclick="return confirm('チェックした案件を1つにまとめます。いちばん古いメールのある案件が残り、タグは合算、メモは連結されます。分けたくなったら案件画面で分けられます。よろしいですか?')">チェックした案件をまとめる</button>
  </div>
  <div class="filters">
   <label>チェックした案件にタグ <select name="bulk_tag">{bulk_tag_options}</select></label>
@@ -3970,6 +4070,11 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
    <option value="desc"{' selected' if date_order == 'desc' else ''}>降順 (新しい順)</option>
   </select></label>
   <button type="submit" class="sub">表示を保存</button>
+ </form>
+ <form method="post" action="/case/{case_id}/split" style="margin-top:8px"
+  onsubmit="return confirm('In-Reply-ToやReferencesで辿れないメールを別の案件に分けます。よろしいですか?')">
+  <input type="hidden" name="csrf" value="{app.csrf}">
+  <button type="submit" class="sub">辿れないメールを分ける</button>
  </form>
 </div>
 {range_note}
@@ -4408,6 +4513,14 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
                 self.redirect("/?msg=" + urllib.parse.quote(
                     f"{fmt_num(changed)} 件の案件でタグ"
                     f"「{format_tags(tags_value)}」を{verb}"))
+            elif re.fullmatch(r"/case/\d+/split", path):
+                case_id = int(path.split("/")[2])
+                created = store.split_case(case_id)
+                if created:
+                    self.redirect("/?msg=" + urllib.parse.quote(
+                        f"{fmt_num(created)} 件の案件に分けました"))
+                else:
+                    self.redirect(f"/case/{case_id}")
             elif path == "/cases/merge":
                 case_ids = [int(v) for v in multi.get("case_id", [])
                             if v.isdigit()]
