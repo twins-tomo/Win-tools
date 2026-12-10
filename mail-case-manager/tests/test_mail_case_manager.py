@@ -822,6 +822,33 @@ class MailCaseManagerTest(unittest.TestCase):
             self.store.update_source(source.id, "x", "  ")
 
 
+    def test_search_falls_back_when_fts_index_misses(self):
+        mailbox, inbox = self._mailbox_with([
+            make_mail("s1@example.jp", "依頼", "本文")])
+        # Sender with a colon inside the address, as reported.
+        raw = (inbox / "1").read_bytes().replace(
+            b"Sender <sender@example.jp>", b"xab:cd@example.jp")
+        (inbox / "1").write_bytes(raw)
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        self.assertEqual(
+            len(self.store.list_cases(query="xab", query_field="sender")), 1)
+        self.assertEqual(
+            len(self.store.list_cases(query="ab", query_field="sender")), 1)
+        # Simulate the index missing this mail entirely: search must
+        # fall back to the exact scan instead of reporting no hits.
+        with self.store.lock:
+            self.store.conn.execute("DELETE FROM messages_fts")
+            self.store.conn.commit()
+            self.store._search_cache.clear()
+        self.assertEqual(
+            len(self.store.list_cases(query="xab", query_field="sender")), 1)
+        self.assertEqual(
+            len(self.store.list_cases(query="xab")), 1)
+        self.assertEqual(
+            len(self.store.search_cases({"sender": "xab"})), 1)
+
+
 
 if __name__ == "__main__":
     unittest.main()
