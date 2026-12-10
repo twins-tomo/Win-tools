@@ -939,5 +939,36 @@ class StatusAndDateTest(unittest.TestCase):
             self.assertEqual(case["status"], "完了")
 
 
+class TailscaleTest(unittest.TestCase):
+    def test_parse_status_and_bind_hosts(self):
+        status = mcm.parse_tailscale_status({
+            "BackendState": "Running",
+            "Self": {"TailscaleIPs": ["100.101.102.103", "fd7a::1"],
+                     "DNSName": "mypc.tail1234.ts.net."},
+            "Peer": {"nodekey:x": {
+                "HostName": "aquos-r10", "OS": "android",
+                "TailscaleIPs": ["100.90.80.70", "fd7a::2"],
+                "Online": True,
+                "DNSName": "aquos-r10.tail1234.ts.net."}},
+        })
+        self.assertTrue(status["running"])
+        self.assertEqual(status["self_ips"], ["100.101.102.103"])
+        self.assertEqual(status["dns_name"], "mypc.tail1234.ts.net")
+        self.assertEqual(status["peers"][0]["name"], "aquos-r10")
+        self.assertEqual(status["peers"][0]["ips"], ["100.90.80.70"])
+        with tempfile.TemporaryDirectory() as tmp:
+            store = mcm.Store(Path(tmp) / "data")
+            self.assertEqual(mcm.bind_hosts(store, []), ["127.0.0.1"])
+            store.add_allowed_ip("100.90.80.70", "Tailscale: aquos-r10")
+            self.assertEqual(
+                mcm.bind_hosts(store, ["100.101.102.103"]),
+                ["127.0.0.1", "100.101.102.103"])
+            # No Tailscale address on this PC: loopback only.
+            self.assertEqual(mcm.bind_hosts(store, []), ["127.0.0.1"])
+            store.add_allowed_ip("192.168.1.10", "LAN")
+            self.assertEqual(
+                mcm.bind_hosts(store, ["100.101.102.103"]), ["0.0.0.0"])
+
+
 if __name__ == "__main__":
     unittest.main()
