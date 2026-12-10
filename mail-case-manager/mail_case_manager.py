@@ -53,7 +53,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -2014,19 +2014,29 @@ class Store:
                     candidate_params = [
                         self._fts_match_expr([value], columns)]
                     break
-        sql = """
-            SELECT c.*, COUNT(m.id) AS match_count,
-                   (SELECT COUNT(*) FROM messages mm
-                    WHERE mm.case_id = c.id) AS message_count
-            FROM cases c JOIN messages m ON m.case_id = c.id
-        """ + candidate_join
-        params = candidate_params + params
-        if where:
-            sql += " WHERE " + " AND ".join(where)
-        sql += (" GROUP BY c.id ORDER BY c.last_message_at DESC LIMIT ?")
-        params.append(limit)
+        def run(join: str, join_params: list):
+            sql = """
+                SELECT c.*, COUNT(m.id) AS match_count,
+                       (SELECT COUNT(*) FROM messages mm
+                        WHERE mm.case_id = c.id) AS message_count
+                FROM cases c JOIN messages m ON m.case_id = c.id
+            """ + join
+            run_params = join_params + params
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            sql += (" GROUP BY c.id ORDER BY c.last_message_at DESC LIMIT ?")
+            run_params.append(limit)
+            return self.conn.execute(sql, run_params).fetchall()
+
         with self.lock:
-            return self.conn.execute(sql, params).fetchall()
+            rows = run(candidate_join, candidate_params)
+            if candidate_join and not rows:
+                # The trigram index is only a narrowing aid; if it
+                # yields nothing (tokenization edge case or a stale
+                # index row), verify with the exact clauses alone
+                # instead of reporting no hits.
+                rows = run("", [])
+            return rows
 
     def count_cases(self, query: str = "", status: str = "", source_id: int = 0,
                     folder: str = "", only_new: bool = False,
@@ -2128,7 +2138,8 @@ class Store:
                 clause = "(" + " OR ".join(
                     f"REGEXPI(?, {c})" for c in columns) + ")"
                 rows = self.conn.execute(
-                    f"SELECT id FROM messages WHERE {clause} LIMIT 1000",
+                    f"SELECT id FROM messages WHERE {clause} "
+                    "ORDER BY date_iso DESC, id DESC LIMIT 5000",
                     [query] * len(columns)).fetchall()
                 result = [int(r[0]) for r in rows]
             else:
@@ -2167,11 +2178,11 @@ class Store:
             match_expr = self._fts_match_expr(long_terms, columns)
             result: list[int] = []
             offset = 0
-            while len(result) < 1000:
+            while len(result) < 5000:
                 candidates = [int(r[0]) for r in self.conn.execute(
                     "SELECT rowid FROM messages_fts "
                     "WHERE messages_fts MATCH ? "
-                    "ORDER BY rowid LIMIT 1000 OFFSET ?",
+                    "ORDER BY rowid LIMIT 5000 OFFSET ?",
                     (match_expr, offset)).fetchall()]
                 if not candidates:
                     break
@@ -2183,11 +2194,17 @@ class Store:
                     "ORDER BY id",
                     candidates + params).fetchall()
                 result.extend(int(r[0]) for r in rows)
-                if len(candidates) < 1000:
+                if len(candidates) < 5000:
                     break
-            return result[:1000]
+            if result:
+                return result[:5000]
+            # No index candidate verified: fall through to the exact
+            # scan below rather than reporting no hits, in case the
+            # index missed this term (tokenization edge case or a
+            # stale index row).
         rows = self.conn.execute(
-            f"SELECT id FROM messages WHERE {exact} LIMIT 1000",
+            f"SELECT id FROM messages WHERE {exact} "
+            "ORDER BY date_iso DESC, id DESC LIMIT 5000",
             params).fetchall()
         return [int(r[0]) for r in rows]
 
