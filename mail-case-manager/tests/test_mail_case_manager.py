@@ -1050,6 +1050,27 @@ class EncodedWordTest(unittest.TestCase):
         text = "前半 =?ISO-2022-JP?B?!!!?= 後半"
         self.assertIn("=?ISO-2022-JP?B?", mcm.decode_encoded_words(text))
 
+class CharsetDetectionTest(unittest.TestCase):
+    def test_wrong_declared_charset(self):
+        text = "これはテストです。日本語の本文です。"
+        for declared, actual in [("iso-2022-jp", "cp932"),
+                                 ("utf-8", "cp932"),
+                                 ("cp932", "utf-8"),
+                                 ("euc-jp", "cp932")]:
+            self.assertEqual(
+                mcm.decode_bytes(text.encode(actual), declared), text)
+
+    def test_broken_jis_subject_not_mojibake(self):
+        subject = ("Re: =?ISO-2022-JP?B?"
+                   "GyRCIVolRiU5JUgkRyQ5JEghWyVGJTklSCRHJDkkSCVGJTklSBsoQg==?=\n"
+                   " =?ISO-2022-JP?B?"
+                   "GyRCJEckOSRIJUYlOSVIJEckOSRIJTslXyVKIT0tNUpzOXAycRsoQg==?=\n"
+                   " =?ISO-2022-JP?B?GyRCJE4kNDBGRmIbKEI=?=")
+        decoded = mcm.decode_encoded_words(subject)
+        self.assertIn("セミナ―Ⅰ報告会のご案内", decoded)
+        self.assertNotIn("GyRC", decoded)
+        self.assertNotIn("$B", decoded)
+
 
 if __name__ == "__main__":
     unittest.main()
