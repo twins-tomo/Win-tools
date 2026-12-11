@@ -993,5 +993,12 @@ class SplitCaseTest(unittest.TestCase):
             self.assertEqual(store.split_case(cid), 0)
 
 
+class FmtBytesTest(unittest.TestCase):
+    def test_units(self):
+        self.assertEqual(mcm.fmt_bytes(512), "512 bytes")
+        self.assertEqual(mcm.fmt_bytes(2048), "2.0 KB")
+        self.assertEqual(mcm.fmt_bytes(5 * 1024 * 1024), "5.0 MB")
+
+
 if __name__ == "__main__":
     unittest.main()
