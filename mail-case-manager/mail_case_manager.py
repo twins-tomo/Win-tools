@@ -32,6 +32,7 @@ import ipaddress
 import json
 import mimetypes
 import os
+import quopri
 import re
 import secrets
 import sqlite3
@@ -53,7 +54,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.7.5"
+VERSION = "0.7.6"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -216,6 +217,38 @@ def decode_bytes(data: bytes, charset: str | None = None) -> str:
     return data.decode("utf-8", "replace")
 
 
+_ENCODED_WORD_RE = re.compile(
+    r"=\?([^?\s]+)\?([bBqQ])\?([^?]*)\?=")
+
+
+def decode_encoded_words(text: str) -> str:
+    """Decode any MIME encoded-words left in text.
+
+    The header parser normally decodes these, but some mail (and some
+    Outlook/PST subject values) leaves an encoded-word in the middle
+    of an otherwise decoded subject, e.g. raw =?ISO-2022-JP?B?...?=
+    showing in the list.  Decode those remnants wherever they appear;
+    leave anything undecodable untouched."""
+    if not text or "=?" not in text:
+        return text
+
+    def repl(match):
+        charset, encoding, payload = match.groups()
+        try:
+            if encoding.lower() == "b":
+                compact = re.sub(r"\s+", "", payload)
+                compact += "=" * (-len(compact) % 4)
+                raw = base64.b64decode(compact, validate=True)
+            else:
+                raw = quopri.decodestring(
+                    payload.replace("_", " ").encode("ascii", "replace"))
+        except Exception:
+            return match.group(0)
+        return decode_bytes(raw, charset)
+
+    return _ENCODED_WORD_RE.sub(repl, text)
+
+
 def format_address_header(msg, name: str) -> str:
     """Address header as plain text without quoting escapes.
 
@@ -229,7 +262,7 @@ def format_address_header(msg, name: str) -> str:
     groups = getattr(value, "groups", None) or ()
     if getattr(value, "defects", None) or any(
             getattr(g, "display_name", None) for g in groups):
-        return safe_header_text(msg, name).replace('\\"', '"')
+        return decode_encoded_words(safe_header_text(msg, name)).replace('\\"', '"')
     addresses = getattr(value, "addresses", None)
     if addresses:
         parts = []
@@ -242,7 +275,7 @@ def format_address_header(msg, name: str) -> str:
                 parts.append(spec or display)
         if parts:
             return ", ".join(parts)
-    return safe_header_text(msg, name).replace('\\"', '"')
+    return decode_encoded_words(safe_header_text(msg, name)).replace('\\"', '"')
 
 
 def safe_header_text(msg, name: str) -> str:
@@ -252,7 +285,7 @@ def safe_header_text(msg, name: str) -> str:
     if value is None:
         return ""
     try:
-        return clean_text(str(value))
+        return decode_encoded_words(clean_text(str(value)))
     except Exception:
         pass
     for key, raw_value in msg.raw_items():
@@ -265,7 +298,7 @@ def safe_header_text(msg, name: str) -> str:
                     parts.append(decode_bytes(chunk, charset))
                 else:
                     parts.append(chunk)
-            return clean_text("".join(parts))
+            return decode_encoded_words(clean_text("".join(parts)))
         except Exception:
             raw = raw_value.encode("ascii", "surrogateescape")
             return clean_text(decode_bytes(raw))
@@ -306,7 +339,7 @@ def html_to_text(markup: str) -> str:
 
 
 def normalize_subject(subject: str) -> str:
-    text = clean_text(subject)
+    text = decode_encoded_words(clean_text(subject))
     while True:
         stripped = re.sub(r"^\s*(re|fw|fwd|返信|転送)\s*(\[\d+\])?\s*[:：]\s*",
                           "", text, flags=re.IGNORECASE)
@@ -355,10 +388,10 @@ def previous_fiscal_year_start(today) -> str:
 def case_title(case, mode: str) -> tuple[str, str]:
     """(shown title, tooltip) for latest/first subject display."""
     try:
-        latest = case["latest_subject"] or case["title"]
-        first = case["first_subject"] or case["title"]
+        latest = decode_encoded_words(case["latest_subject"] or case["title"])
+        first = decode_encoded_words(case["first_subject"] or case["title"])
     except (KeyError, IndexError):
-        return case["title"], ""
+        return decode_encoded_words(case["title"]), ""
     if mode == "first":
         return first, (f"最新の件名: {latest}" if latest != first else "")
     return latest, (f"最初の件名: {first}" if first != latest else "")
@@ -880,7 +913,7 @@ def _pst_message_to_parsed(message) -> ParsedMail:
         parsed.headers = header_mail.headers
         parsed.date_iso = header_mail.date_iso
     if not parsed.subject or parsed.subject == "(件名なし)":
-        parsed.subject = clean_text(getattr(message, "subject", "")) or "(件名なし)"
+        parsed.subject = decode_encoded_words(clean_text(getattr(message, "subject", ""))) or "(件名なし)"
     if not parsed.sender:
         name = clean_text(getattr(message, "sender_name", ""))
         addr = clean_text(getattr(message, "sender_email_address", ""))
@@ -1015,7 +1048,7 @@ def _parse_msg_file(path: Path, errors: list[str]) -> ParsedMail:
     parsed = ParsedMail()
     try:
         with extract_msg.Message(str(path)) as msg:
-            parsed.subject = clean_text(getattr(msg, "subject", "")) or "(件名なし)"
+            parsed.subject = decode_encoded_words(clean_text(getattr(msg, "subject", ""))) or "(件名なし)"
             parsed.sender = clean_text(getattr(msg, "sender", ""))
             parsed.to = clean_text(getattr(msg, "to", ""))
             parsed.cc = clean_text(getattr(msg, "cc", ""))
@@ -4081,7 +4114,7 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
                         "<p class='small'>ヘッダ情報が保存されていません。"
                         "通常スキャンを一度行うと取得されます。</p></details>")
                 subject_line = (
-                    f"<strong>{esc(message['subject'])}</strong>{raw_link}<br>"
+                    f"<strong>{esc(decode_encoded_words(message['subject']))}</strong>{raw_link}<br>"
                     if "subject" in headers else raw_link)
                 delete_form = ""
                 if not present:
@@ -5112,6 +5145,29 @@ def main(argv: list[str] | None = None) -> int:
                   use_tray=not getattr(args, "no_tray", False),
                   tray_started=tray_started,
                   on_ready=lambda srv: server_holder.update(server=srv))
+        except OSError as exc:
+            if exc.errno in (98, 10048) or getattr(exc, "winerror", None) == 10048:
+                ours = False
+                try:
+                    import urllib.request
+                    with urllib.request.urlopen(
+                            f"http://127.0.0.1:{port}/", timeout=2) as resp:
+                        ours = APP_NAME.encode() in resp.read(65536)
+                except Exception:
+                    pass
+                if ours:
+                    message = (f"すでに起動しています: http://127.0.0.1:{port}/ "
+                               "二重起動のため終了します。")
+                else:
+                    message = (f"ポート {port} は他のプログラムが使用中のため"
+                               "起動できませんでした。")
+                print(message, flush=True)
+                tray_balloon(APP_NAME, message)
+                # Give the balloon a moment to show before exiting.
+                time.sleep(1.5)
+                return 0
+            traceback.print_exc()
+            return 1
         except Exception:
             traceback.print_exc()
             return 1
