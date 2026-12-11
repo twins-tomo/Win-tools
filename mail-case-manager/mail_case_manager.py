@@ -53,7 +53,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.7.3"
+VERSION = "0.7.4"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -344,6 +344,32 @@ def format_date(iso: str) -> str:
     weekday = "月火水木金土日"[local.weekday()]
     return (f"{local.year}年{local.month}月{local.day}日({weekday}) "
             f"{local.hour}時{local.minute:02d}分")
+
+
+def case_title(case, mode: str) -> tuple[str, str]:
+    """(shown title, tooltip) for latest/first subject display."""
+    try:
+        latest = case["latest_subject"] or case["title"]
+        first = case["first_subject"] or case["title"]
+    except (KeyError, IndexError):
+        return case["title"], ""
+    if mode == "first":
+        return first, (f"最新の件名: {latest}" if latest != first else "")
+    return latest, (f"最初の件名: {first}" if first != latest else "")
+
+
+def fmt_bytes(value) -> str:
+    try:
+        size = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            if unit == "bytes":
+                return f"{int(size):,} bytes"
+            return f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} GB"
 
 
 def fmt_num(value) -> str:
@@ -2144,7 +2170,15 @@ class Store:
             sql = """
                 SELECT c.*, COUNT(m.id) AS match_count,
                        (SELECT COUNT(*) FROM messages mm
-                        WHERE mm.case_id = c.id) AS message_count
+                        WHERE mm.case_id = c.id) AS message_count,
+                       (SELECT mm.subject FROM messages mm
+                        WHERE mm.case_id = c.id
+                        ORDER BY mm.date_iso DESC, mm.id DESC LIMIT 1)
+                           AS latest_subject,
+                       (SELECT mm.subject FROM messages mm
+                        WHERE mm.case_id = c.id
+                        ORDER BY mm.date_iso ASC, mm.id ASC LIMIT 1)
+                           AS first_subject
                 FROM cases c JOIN messages m ON m.case_id = c.id
             """ + join
             run_params = join_params + params
@@ -2208,7 +2242,13 @@ class Store:
                    (SELECT m.sender FROM messages m WHERE m.case_id = c.id
                     ORDER BY m.date_iso DESC LIMIT 1) AS last_sender,
                    (SELECT m.snippet FROM messages m WHERE m.case_id = c.id
-                    ORDER BY m.date_iso DESC LIMIT 1) AS last_snippet
+                    ORDER BY m.date_iso DESC LIMIT 1) AS last_snippet,
+                   (SELECT m.subject FROM messages m WHERE m.case_id = c.id
+                    ORDER BY m.date_iso DESC, m.id DESC LIMIT 1)
+                       AS latest_subject,
+                   (SELECT m.subject FROM messages m WHERE m.case_id = c.id
+                    ORDER BY m.date_iso ASC, m.id ASC LIMIT 1)
+                       AS first_subject
             FROM cases c {where}
             ORDER BY {order_by}
             LIMIT ? OFFSET ?
@@ -3442,8 +3482,11 @@ def make_handler(app: App):
                         date_q = "?" + urllib.parse.urlencode(
                             {k: cond[k] for k in ("date_from", "date_to")
                              if cond[k]})
+                    title_mode = store.get_setting("title_mode", "latest")
                     trs = "".join(
-                        f"<tr><td><a href='/case/{r['id']}{date_q}'>{esc(r['title'])}</a></td>"
+                        f"<tr><td><a href='/case/{r['id']}{date_q}' "
+                        f"title='{esc(case_title(r, title_mode)[1])}'>"
+                        f"{esc(case_title(r, title_mode)[0])}</a></td>"
                         f"<td>{esc(r['status'])}</td>"
                         f"<td>{fmt_num(r['match_count'])} 通一致 / "
                         f"全 {fmt_num(r['message_count'])} 通</td>"
@@ -3559,6 +3602,8 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
             sort = params.get("sort", "")
             if sort not in ("last_asc", "last_desc"):
                 sort = ""
+            title_mode = store.get_setting("title_mode", "latest")
+            search_always = store.get_setting("search_always", "0") == "1"
             cases = ([] if search_error else store.list_cases(
                 query, status, source_id, folder, only_new, only_missing,
                 limit=page_size, offset=(page_no - 1) * page_size,
@@ -3627,11 +3672,18 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
                     else f"<td>{cell(case, key)}</td>"
                     for key in columns)
                 row_class = " class='done'" if case["status"] == "完了" else ""
+                shown_title, title_tip = case_title(case, title_mode)
+                tag_badges = " ".join(
+                    f"<a class='badge' href='/?tag={urllib.parse.quote(t)}'>"
+                    f"{esc(t)}</a>" for t in parse_tags(case["tags"]))
                 rows.append(
                     f"<tr{row_class}><td><input type='checkbox' name='case_id' "
                     f"value='{case['id']}'></td>"
-                    f"<td><a href='/case/{case['id']}{date_q}'><strong>"
-                    f"{esc(case['title'])}</strong></a></td>{tds}</tr>")
+                    f"<td><a href='/case/{case['id']}{date_q}' "
+                    f"title='{esc(title_tip)}'><strong>"
+                    f"{esc(shown_title)}</strong></a>"
+                    + (f"<br>{tag_badges}" if tag_badges else "")
+                    + f"</td>{tds}</tr>")
             def header_cell(key):
                 if key == "due":
                     return f"<th class='date'>{LIST_COLUMNS[key]}</th>"
@@ -3739,6 +3791,7 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
                 f"<p>{top_tag_chips}</p>" if top_tag_chips else "")
             content = f"""
 {msg_note}{scan_note}{top_tags_html}
+<details class="card"{' open' if search_always or query or status or tag_filter or source_id or folder or only_new or only_missing else ''}><summary>検索</summary>
 <form class="filters" method="get" action="/">
  <select name="qfield">{field_options}</select>
  <input name="q" value="{esc(query)}" placeholder="検索語" size="32">
@@ -3754,12 +3807,22 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
  <input type="hidden" name="sort" value="{esc(sort)}">
  <button type="submit">検索</button> <a href="/search">詳細検索</a>
  <label style="margin-left:auto">表示件数 <select name="page_size">{size_options}</select></label>
-</form>
-<details class="card"><summary>表示する列とアクセントカラーを選ぶ</summary>
+</form></details>
+<details class="card"><summary>表示設定</summary>
 <form method="post" action="/settings/columns">
  <input type="hidden" name="csrf" value="{app.csrf}">
  {column_checks}
  <button type="submit" class="sub">列を保存</button>
+</form>
+<form method="post" action="/settings/display" style="margin-top:10px">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ <label>案件名 <select name="title_mode">
+  <option value="latest"{' selected' if title_mode != 'first' else ''}>最新の件名</option>
+  <option value="first"{' selected' if title_mode == 'first' else ''}>最初の件名</option>
+ </select></label>
+ <label><input type="checkbox" name="search_always" value="1"{' checked' if search_always else ''}> 検索を常時表示</label>
+ <button type="submit" class="sub">表示を保存</button>
+ <span class="small">案件名にマウスを乗せると、もう一方の件名が吹き出しで出ます。</span>
 </form>
 <form method="post" action="/settings/accent" style="margin-top:10px">
  <input type="hidden" name="csrf" value="{app.csrf}">
@@ -3785,22 +3848,28 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
 <p>{pager}</p>
 <form method="post" action="/cases/bulk-status">
  <input type="hidden" name="csrf" value="{app.csrf}">
- <div class="filters">
-  <label>チェックした案件を <select name="status">{bulk_status_options}</select> に</label>
-  <button type="submit" class="sub"
-   onclick="return confirm('チェックした案件のステータスを変更しますか?')">一括変更</button>
-  <button type="submit" class="sub" formaction="/cases/merge"
-   onclick="return confirm('チェックした案件を1つにまとめます。いちばん古いメールのある案件が残り、タグは合算、メモは連結されます。分けたくなったら案件画面で分けられます。よろしいですか?')">チェックした案件をまとめる</button>
- </div>
- <div class="filters">
-  <label>チェックした案件にタグ <select name="bulk_tag">{bulk_tag_options}</select></label>
-  <input name="bulk_tags_new" placeholder="新しいタグ (カンマ区切りで複数可)" size="30">
-  <button type="submit" class="sub" formaction="/cases/bulk-tags"
-   name="tag_action" value="add">一括タグ付け</button>
-  <button type="submit" class="sub" formaction="/cases/bulk-tags"
-   name="tag_action" value="remove"
-   onclick="return confirm('チェックした案件から指定したタグを外しますか?')">タグを外す</button>
-  <span class="small">自動タグ付けの条件は<a href="/tags">タグ画面</a>で設定できます。</span>
+ <div class="card" style="margin-bottom:8px">
+  <strong>チェックした案件への操作</strong>
+  <div class="filters" style="margin-top:8px">
+   <span>ステータス:</span>
+   <select name="status">{bulk_status_options}</select>
+   <button type="submit" class="sub"
+    onclick="return confirm('チェックした案件のステータスを変更しますか?')">変更する</button>
+   <span style="margin-left:16px">統合:</span>
+   <button type="submit" class="sub" formaction="/cases/merge"
+    onclick="return confirm('チェックした案件を1つにまとめます。いちばん古いメールのある案件が残り、タグは合算、メモは連結されます。分けたくなったら案件画面で分けられます。よろしいですか?')">1つにまとめる</button>
+  </div>
+  <div class="filters">
+   <span>タグ:</span>
+   <select name="bulk_tag">{bulk_tag_options}</select>
+   <input name="bulk_tags_new" placeholder="新しいタグ (カンマ区切りで複数可)" size="30">
+   <button type="submit" class="sub" formaction="/cases/bulk-tags"
+    name="tag_action" value="add">付ける</button>
+   <button type="submit" class="sub" formaction="/cases/bulk-tags"
+    name="tag_action" value="remove"
+    onclick="return confirm('チェックした案件から指定したタグを外しますか?')">外す</button>
+   <span class="small">自動タグ付けの条件は<a href="/tags">タグ画面</a>で設定できます。</span>
+  </div>
  </div>
 <table><tr><th><input type="checkbox" onclick="document.querySelectorAll('input[name=case_id]').forEach(c=>c.checked=this.checked)"></th><th>案件</th>{header_cells}</tr>
 {''.join(rows) if rows else f'<tr><td colspan="{colspan}">案件がありません。メールソースを追加してスキャンしてください。</td></tr>'}
@@ -3954,7 +4023,7 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
                     items = []
                     for i, att in enumerate(attachments):
                         label = (f"{esc(att.get('name', ''))} "
-                                 f"({fmt_num(att.get('size', 0))} bytes)")
+                                 f"({fmt_bytes(att.get('size', 0))})")
                         if present:
                             items.append(
                                 f"<a href='/message/{message['id']}/attachment/{i}'>{label}</a>")
@@ -4607,6 +4676,15 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
             elif path == "/settings/columns":
                 chosen = [c for c in multi.get("column", []) if c in LIST_COLUMNS]
                 store.set_setting("columns", ",".join(chosen))
+                self.redirect("/")
+            elif path == "/settings/display":
+                mode = form.get("title_mode", "latest")
+                store.set_setting("title_mode",
+                                  mode if mode in ("latest", "first")
+                                  else "latest")
+                store.set_setting(
+                    "search_always",
+                    "1" if form.get("search_always") else "0")
                 self.redirect("/")
             elif path == "/settings/accent":
                 custom = form.get("custom", "").strip()
