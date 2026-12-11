@@ -54,7 +54,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.7.6"
+VERSION = "0.7.7"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -221,6 +221,49 @@ _ENCODED_WORD_RE = re.compile(
     r"=\?([^?\s]+)\?([bBqQ])\?([^?]*)\?=")
 
 
+def _repair_jis_escapes(text: str) -> str:
+    """Repair ISO-2022-JP text whose ESC bytes were stripped.
+
+    Some subjects arrive with the escape character lost, leaving the
+    JIS shift sequence visible, e.g. $B3X(B for one kanji.  Rebuild
+    ESC $ B ... ESC ( B around each run of JIS byte pairs and decode
+    it; leave runs that do not decode cleanly untouched."""
+    if "$B" not in text and "$@" not in text:
+        return text
+    out = []
+    i = 0
+    while i < len(text):
+        if text[i:i + 2] in ("$B", "$@"):
+            j = i + 2
+            pairs = []
+            while j + 1 < len(text) + 1 and j + 2 <= len(text):
+                pair = text[j:j + 2]
+                if len(pair) < 2 or pair in ("(B", "(J"):
+                    break
+                if not all(0x21 <= ord(c) <= 0x7e for c in pair):
+                    break
+                pairs.append(pair)
+                j += 2
+            closed = text[j:j + 2] in ("(B", "(J")
+            terminated = closed or j >= len(text) or ord(text[j]) > 0x7e
+            if pairs and terminated:
+                raw = (b"\x1b" + text[i:i + 2].encode("ascii")
+                       + "".join(pairs).encode("ascii") + b"\x1b(B")
+                try:
+                    decoded = raw.decode("iso2022_jp")
+                except UnicodeDecodeError:
+                    decoded = ""
+                if decoded and "\ufffd" not in decoded:
+                    out.append(decoded)
+                    if closed:
+                        j += 2
+                    i = j
+                    continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
 def decode_encoded_words(text: str) -> str:
     """Decode any MIME encoded-words left in text.
 
@@ -229,7 +272,11 @@ def decode_encoded_words(text: str) -> str:
     of an otherwise decoded subject, e.g. raw =?ISO-2022-JP?B?...?=
     showing in the list.  Decode those remnants wherever they appear;
     leave anything undecodable untouched."""
-    if not text or "=?" not in text:
+    if not text or ("=?" not in text and "$B" not in text
+                    and "$@" not in text):
+        return text
+    text = _repair_jis_escapes(text)
+    if "=?" not in text:
         return text
 
     def repl(match):
