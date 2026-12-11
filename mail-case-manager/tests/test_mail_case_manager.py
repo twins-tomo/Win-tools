@@ -1021,6 +1021,15 @@ class EncodedWordTest(unittest.TestCase):
         self.assertEqual(mcm.normalize_subject("Re: " + text),
                          "前半 テスト 後半")
 
+
+    def test_jis_escape_stripped_subject_repaired(self):
+        self.assertEqual(
+            mcm.decode_encoded_words("件名 $B3X(B です"), "件名 学 です")
+        self.assertEqual(
+            mcm.decode_encoded_words("前$B%F%9%H(B後"), "前テスト後")
+        self.assertEqual(
+            mcm.decode_encoded_words("価格 $B100"), "価格 $B100")
+
     def test_undecodable_left_alone(self):
         text = "前半 =?ISO-2022-JP?B?!!!?= 後半"
         self.assertIn("=?ISO-2022-JP?B?", mcm.decode_encoded_words(text))
