@@ -54,7 +54,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.7.7"
+VERSION = "0.7.8"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -276,6 +276,11 @@ def decode_encoded_words(text: str) -> str:
                     and "$@" not in text):
         return text
     text = _repair_jis_escapes(text)
+    # A stray "=" soft-break between encoded-words (the ==?== then
+    # newline then space =?ISO... shape) is a folding artifact.
+    text = re.sub(r"(?<!\?)=\s*\n\s*(?==\?)", "", text)
+    # Whitespace between adjacent encoded-words is folding, not text.
+    text = re.sub(r"(?<=\?=)\s+(?==\?)", "", text)
     if "=?" not in text:
         return text
 
@@ -283,7 +288,7 @@ def decode_encoded_words(text: str) -> str:
         charset, encoding, payload = match.groups()
         try:
             if encoding.lower() == "b":
-                compact = re.sub(r"\s+", "", payload)
+                compact = re.sub(r"\s+", "", payload).rstrip("=")
                 compact += "=" * (-len(compact) % 4)
                 raw = base64.b64decode(compact, validate=True)
             else:
@@ -4202,7 +4207,7 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
                 for key, label in CASE_HEADERS.items())
             content = f"""
 <div class="card">
- <h2 style="margin-top:0">{esc(case['title'])}</h2>
+ <h2 style="margin-top:0">{esc(decode_encoded_words(case['title']))}</h2>
  <form method="post" action="/case/{case_id}/update">
   <input type="hidden" name="csrf" value="{app.csrf}">
   <label>ステータス <select name="status">{status_options}</select></label>
