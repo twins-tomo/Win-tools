@@ -53,7 +53,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.7.4"
+VERSION = "0.7.5"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -344,6 +344,12 @@ def format_date(iso: str) -> str:
     weekday = "月火水木金土日"[local.weekday()]
     return (f"{local.year}年{local.month}月{local.day}日({weekday}) "
             f"{local.hour}時{local.minute:02d}分")
+
+
+def previous_fiscal_year_start(today) -> str:
+    """April 1 of the previous fiscal year (fiscal year starts April)."""
+    fiscal_year = today.year if today.month >= 4 else today.year - 1
+    return f"{fiscal_year - 1}-04-01"
 
 
 def case_title(case, mode: str) -> tuple[str, str]:
@@ -3050,6 +3056,7 @@ table{width:100%;border-collapse:collapse;background:#fff;table-layout:auto}
 th,td{border-bottom:1px solid #e5e9f0;padding:8px;text-align:left;vertical-align:top;font-size:14px;overflow-wrap:anywhere;word-break:break-word}
 th{background:#eef2f8}
 .badge{display:inline-block;padding:1px 8px;border-radius:10px;background:#e8edf5;font-size:12px}
+.top-tag{font-size:15px;font-weight:700;padding:4px 14px;border:2px solid var(--accent);background:#fff;color:var(--accent);text-decoration:none}
 .new{background:#ffe1a8;color:#7a4a00;font-weight:700}button.badge.new{cursor:pointer;border:0;font:inherit;font-weight:700}.overdue{background:#ffc9c9}.missing{background:#e0e0e0;color:#666}
 .status-0{background:#ffd9d9;color:#7a1f1f}.status-1{background:#d3e5ff;color:#1d4470}
 .status-2{background:#ffe9b8;color:#6b5310}.status-3{background:#e0e0e0;color:#666}
@@ -3559,11 +3566,10 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
                 query_field = "all"
             query_regex = params.get("qregex") == "1"
             today_date = datetime.now().date()
-            try:
-                year_ago = today_date.replace(year=today_date.year - 1)
-            except ValueError:  # Feb 29
-                year_ago = today_date.replace(year=today_date.year - 1, day=28)
-            date_from = params.get("date_from", year_ago.isoformat())
+            custom_default = store.get_setting("default_date_from", "")
+            default_from = (custom_default
+                            or previous_fiscal_year_start(today_date))
+            date_from = params.get("date_from", default_from)
             date_to = params.get("date_to", today_date.isoformat())
             search_error = ""
             if query_regex and query:
@@ -3659,7 +3665,7 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
                 return ""
 
             date_q = ""
-            if (date_from, date_to) != (year_ago.isoformat(),
+            if (date_from, date_to) != (default_from,
                                          today_date.isoformat()):
                 date_q = "?" + urllib.parse.urlencode(
                     {k: v for k, v in (("date_from", date_from),
@@ -3783,15 +3789,18 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
             top_tags = parse_tags(store.get_setting("top_tags", ""))
             top_tag_counts = store.tag_status_counts(top_tags)
             top_tag_chips = "".join(
-                f"<a class='badge' href='/?tag={urllib.parse.quote(tag)}'>"
+                f"<a class='badge top-tag' "
+                f"href='/?tag={urllib.parse.quote(tag)}'>"
                 f"{esc(tag)}: 未対応 {fmt_num(top_tag_counts[tag][0])} 件"
                 f" (全 {fmt_num(top_tag_counts[tag][1])} 件)</a> "
                 for tag in top_tags)
             top_tags_html = (
-                f"<p>{top_tag_chips}</p>" if top_tag_chips else "")
+                f"<p style='margin:8px 0'>{top_tag_chips}</p>"
+                if top_tag_chips else "")
             content = f"""
-{msg_note}{scan_note}{top_tags_html}
-<details class="card"{' open' if search_always or query or status or tag_filter or source_id or folder or only_new or only_missing else ''}><summary>検索</summary>
+{msg_note}{scan_note}
+<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
+<details class="card" style="flex:1 1 420px;margin-bottom:8px;padding:8px 12px"{' open' if search_always or query or status or tag_filter or source_id or folder or only_new or only_missing else ''}><summary>検索</summary>
 <form class="filters" method="get" action="/">
  <select name="qfield">{field_options}</select>
  <input name="q" value="{esc(query)}" placeholder="検索語" size="32">
@@ -3808,7 +3817,7 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
  <button type="submit">検索</button> <a href="/search">詳細検索</a>
  <label style="margin-left:auto">表示件数 <select name="page_size">{size_options}</select></label>
 </form></details>
-<details class="card"><summary>表示設定</summary>
+<details class="card" style="flex:1 1 320px;margin-bottom:8px;padding:8px 12px"><summary>表示設定</summary>
 <form method="post" action="/settings/columns">
  <input type="hidden" name="csrf" value="{app.csrf}">
  {column_checks}
@@ -3821,6 +3830,8 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
   <option value="first"{' selected' if title_mode == 'first' else ''}>最初の件名</option>
  </select></label>
  <label><input type="checkbox" name="search_always" value="1"{' checked' if search_always else ''}> 検索を常時表示</label>
+ <label>検索開始日の既定 <input type="date" name="default_date_from" value="{esc(custom_default)}"></label>
+ <label><input type="checkbox" name="clear_default_date" value="1"> 前年度初日に戻す</label>
  <button type="submit" class="sub">表示を保存</button>
  <span class="small">案件名にマウスを乗せると、もう一方の件名が吹き出しで出ます。</span>
 </form>
@@ -3832,6 +3843,7 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
  <button type="submit" class="sub">色を保存</button>
  <span class="small">直接指定が空なら、色ピッカーか一覧の選択を使います。色名は red、teal などの英語名です。</span>
 </form></details>
+</div>
 <form method="post" action="/scan" class="inline">
  <input type="hidden" name="csrf" value="{app.csrf}">
  <button type="submit" class="sub">全ソースを再スキャン</button>
@@ -3841,11 +3853,8 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
  <input type="hidden" name="quick" value="1">
  <button type="submit" class="sub">クイックスキャン</button>
 </form>
-<span class="small">メールソフト側でサブフォルダへ移動したメールは、再スキャンで自動追従します。</span>
-<p class="small">新着表示の条件: すでに案件があるスレッドに新しいメールを取り込むと「新着」が付きます。
-初回取り込みの案件には付きません。一覧の「新着」をクリックするか、案件画面で保存するか、ステータス変更をすると消えます。
-案件を開いただけや、タグ付けだけでは消えません。</p>
-<p>{pager}</p>
+<span class="small">移動したメールは再スキャンで自動追従します。新着は一覧の「新着」クリック・保存・ステータス変更で消えます。</span>
+<p style="margin:6px 0">{pager}</p>
 <form method="post" action="/cases/bulk-status">
  <input type="hidden" name="csrf" value="{app.csrf}">
  <div class="card" style="margin-bottom:8px">
@@ -3871,6 +3880,7 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
    <span class="small">自動タグ付けの条件は<a href="/tags">タグ画面</a>で設定できます。</span>
   </div>
  </div>
+{top_tags_html}
 <table><tr><th><input type="checkbox" onclick="document.querySelectorAll('input[name=case_id]').forEach(c=>c.checked=this.checked)"></th><th>案件</th>{header_cells}</tr>
 {''.join(rows) if rows else f'<tr><td colspan="{colspan}">案件がありません。メールソースを追加してスキャンしてください。</td></tr>'}
 </table>
@@ -4685,6 +4695,11 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
                 store.set_setting(
                     "search_always",
                     "1" if form.get("search_always") else "0")
+                custom = form.get("default_date_from", "").strip()
+                if form.get("clear_default_date") or not re.fullmatch(
+                        r"\d{4}-\d{2}-\d{2}", custom):
+                    custom = ""
+                store.set_setting("default_date_from", custom)
                 self.redirect("/")
             elif path == "/settings/accent":
                 custom = form.get("custom", "").strip()
