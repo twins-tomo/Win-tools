@@ -54,7 +54,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.7.9"
+VERSION = "0.8.0"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -198,17 +198,105 @@ def clean_text(value) -> str:
     return text.replace("\x00", "").strip()
 
 
+def _decode_score(text: str) -> int:
+    score = 0
+    for ch in text:
+        code = ord(ch)
+        if 0x3040 <= code <= 0x30ff or 0x4e00 <= code <= 0x9fff:
+            score += 3
+        elif 0xff01 <= code <= 0xff60:
+            score += 1
+        elif code == 0xfffd or code < 0x20 and ch not in "\n\r\t":
+            score -= 10
+        elif 0xff61 <= code <= 0xff9f or 0xe000 <= code <= 0xf8ff:
+            score -= 3
+    return score
+
+def _decode_iso2022_lenient(data: bytes) -> str:
+    """ISO-2022-JP decoding that also accepts NEC special characters.
+
+    Some senders put characters such as Roman numerals into an
+    ISO-2022-JP stream even though they are not in JIS X 0208; the
+    pair for such a character is unassigned there but assigned in
+    JIS X 0213 / JIS X 0212.  Decode pair by pair and fall back to
+    those tables for pairs JIS X 0208 does not have."""
+    out = []
+    i = 0
+    jis = False
+    while i < len(data):
+        if data[i:i + 1] == b"\x1b":
+            seq = data[i:i + 4]
+            if seq[:3] in (b"\x1b$B", b"\x1b$@"):
+                jis = True
+                i += 3
+                continue
+            if seq[:3] in (b"\x1b(B", b"\x1b(J"):
+                jis = False
+                i += 3
+                continue
+            if seq[:4] in (b"\x1b$(C", b"\x1b$(Q", b"\x1b$(O"):
+                # Already-designated supplementary plane: let the
+                # matching codec handle the rest of this segment.
+                end = data.find(b"\x1b", i + 4)
+                if end < 0:
+                    end = len(data)
+                codec = {b"C": "iso2022_jp_2", b"Q": "iso2022_jp_2004",
+                         b"O": "iso2022_jp_3"}[seq[3:4]]
+                out.append(data[i:end].decode(codec, "replace"))
+                i = end
+                continue
+            i += 1
+            continue
+        if jis and i + 1 < len(data) and data[i + 1:i + 2] != b"\x1b":
+            pair = data[i:i + 2]
+            for prefix, codec in ((b"\x1b$B", "iso2022_jp"),
+                                  (b"\x1b$(Q", "iso2022_jp_2004"),
+                                  (b"\x1b$(C", "iso2022_jp_2")):
+                try:
+                    out.append((prefix + pair + b"\x1b(B").decode(codec))
+                    break
+                except UnicodeDecodeError:
+                    continue
+            else:
+                out.append("\ufffd")
+            i += 2
+            continue
+        out.append(data[i:i + 1].decode("ascii", "replace"))
+        i += 1
+    return "".join(out)
+
+
 def decode_bytes(data: bytes, charset: str | None = None) -> str:
-    candidates = []
-    if charset:
-        candidates.append(charset)
-    candidates += ["utf-8", "iso-2022-jp", "cp932", "euc-jp"]
-    for enc in candidates:
+    """Decode mail bytes, tolerating a wrong declared charset.
+
+    The declared charset is only a hint: some mail declares one
+    encoding while the body is written in another, and a wrong
+    decoding often succeeds as mojibake.  Try the plausible Japanese
+    encodings and keep the most plausible result."""
+    if b"\x1b$" in data or b"\x1b(" in data:
         try:
-            return data.decode(enc)
+            return data.decode("iso2022_jp")
+        except UnicodeDecodeError:
+            return _decode_iso2022_lenient(data)
+    candidates = []
+    for enc in [charset, "utf-8", "iso-2022-jp", "cp932", "euc-jp"]:
+        if enc and enc.lower() not in [c.lower() for c in candidates]:
+            candidates.append(enc)
+    best = None
+    for index, enc in enumerate(candidates):
+        try:
+            text = data.decode(enc)
         except (UnicodeDecodeError, LookupError):
             continue
-    # Broken sequences (e.g. truncated ISO-2022-JP) must never abort a scan.
+        # Small bonus for the declared charset and earlier candidates
+        # so ties keep the declared interpretation.
+        score = _decode_score(text) + (6 if index == 0 and charset else 0) \
+            - index
+        if best is None or score > best[0]:
+            best = (score, text)
+    if best is not None:
+        return best[1]
+    # Broken sequences must never abort a scan.
     for enc in candidates:
         try:
             return data.decode(enc, "replace")
@@ -487,6 +575,12 @@ def format_elapsed(seconds: int) -> str:
 
 def _part_text(part) -> str:
     try:
+        payload = part.get_payload(decode=True)
+    except Exception:
+        payload = None
+    if payload:
+        return decode_bytes(payload, part.get_content_charset())
+    try:
         content = part.get_content()
         if isinstance(content, str):
             return content
@@ -494,12 +588,6 @@ def _part_text(part) -> str:
             return decode_bytes(content, part.get_content_charset())
     except Exception:
         pass
-    try:
-        payload = part.get_payload(decode=True)
-    except Exception:
-        payload = None
-    if payload:
-        return decode_bytes(payload, part.get_content_charset())
     raw_payload = part.get_payload()
     return raw_payload if isinstance(raw_payload, str) else ""
 
@@ -2334,6 +2422,9 @@ class Store:
                     ORDER BY m.date_iso DESC LIMIT 1) AS last_sender,
                    (SELECT m.snippet FROM messages m WHERE m.case_id = c.id
                     ORDER BY m.date_iso DESC LIMIT 1) AS last_snippet,
+                   (SELECT substr(m.body_text, 1, 2000) FROM messages m
+                    WHERE m.case_id = c.id
+                    ORDER BY m.date_iso DESC, m.id DESC LIMIT 1) AS last_body,
                    (SELECT m.subject FROM messages m WHERE m.case_id = c.id
                     ORDER BY m.date_iso DESC, m.id DESC LIMIT 1)
                        AS latest_subject,
@@ -2523,6 +2614,29 @@ class Store:
         with self.lock, self.conn:
             self.conn.execute(
                 "UPDATE cases SET new_flag = 0 WHERE id = ?", (case_id,))
+
+    def update_case_priority(self, case_id: int, priority: str) -> bool:
+        if priority and priority not in PRIORITIES:
+            return False
+        with self.lock:
+            cur = self.conn.execute(
+                "UPDATE cases SET priority = ?, updated_at = ? WHERE id = ?",
+                (priority, now_iso(), case_id))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def update_case_due(self, case_id: int, due_date: str) -> bool:
+        if due_date:
+            try:
+                datetime.strptime(due_date, "%Y-%m-%d")
+            except ValueError:
+                return False
+        with self.lock:
+            cur = self.conn.execute(
+                "UPDATE cases SET due_date = ?, updated_at = ? WHERE id = ?",
+                (due_date or None, now_iso(), case_id))
+            self.conn.commit()
+            return cur.rowcount > 0
 
     def bulk_update_status(self, case_ids: list[int], status: str) -> int:
         if status not in STATUSES or not case_ids:
@@ -2889,12 +3003,15 @@ class Store:
     def apply_tag_rules_to_existing(self, date_from: str = "",
                                     date_to: str = "",
                                     status: str = "",
-                                    folder: str = "") -> int:
+                                    folder: str = "",
+                                    tags=None) -> int:
         """Apply every enabled rule to mail already imported, optionally
         limited to a mail date range, case status, and folder.
         Returns how many cases gained a tag."""
         changed_cases: set[int] = set()
         for rule in self._enabled_tag_rules():
+            if tags is not None and rule["tag"] not in tags:
+                continue
             cond = dict(self.rule_cond(rule))
             cond.update({"date_from": date_from, "date_to": date_to,
                          "status": status,
@@ -3153,7 +3270,13 @@ button{padding:6px 14px;border:0;border-radius:6px;background:var(--accent);colo
 button.sub{background:#e8edf5;color:var(--accent)}
 .body{white-space:pre-wrap;word-break:break-word;background:#fbfcfe;border:1px solid #e5e9f0;
  border-radius:6px;padding:12px;font-size:14px;line-height:1.6}
-.small{font-size:12px;color:#5a6577}.snippet{color:#5a6577;font-size:13px}
+.small{font-size:12px;color:#5a6577}.snippet{color:#5a6577;font-size:13px;position:relative}
+.snippet[data-tip]:hover::after{content:attr(data-tip);position:absolute;left:0;top:100%;z-index:20;
+ width:480px;max-width:80vw;max-height:320px;overflow:auto;white-space:pre-wrap;word-break:break-word;
+ background:#fff;color:#222;border:1px solid #b9c4d6;border-radius:6px;padding:10px 12px;
+ box-shadow:0 4px 16px rgba(0,0,0,.18);font-size:13px;line-height:1.6}
+select.row-priority{padding:2px 4px;font-size:13px}
+input.row-due{padding:2px 4px;font-size:13px}
 form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
 label{font-size:13px;color:#3c4657}
 td.date,th.date{white-space:nowrap;min-width:115px}
@@ -3726,17 +3849,27 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
                             f">新着</button>")
                     return select
                 if key == "priority":
-                    return esc(case["priority"])
+                    options = "".join(
+                        f"<option value='{esc(pr)}'"
+                        f"{' selected' if pr == case['priority'] else ''}>"
+                        f"{esc(pr)}</option>" for pr in [""] + PRIORITIES)
+                    return (
+                        f"<select name='row_priority_{case['id']}' "
+                        f"autocomplete='off' data-value='{esc(case['priority'])}' "
+                        f"class='row-priority row-field' "
+                        f"onfocus=\"this.dataset.prev=this.value\" "
+                        f"onchange=\"updateRowField(this, {case['id']}, 'priority')\""
+                        f">{options}</select>")
                 if key == "due":
                     due = case["due_date"] or ""
-                    if not due:
-                        return ""
-                    text = break_date(format_date(due + "T12:00:00+09:00"))
-                    # Drop the time part (期限は日付のみ).
-                    text = text.rsplit("<br>", 1)[0]
-                    if due < today and case["status"] != "完了":
-                        return f"<span class='badge overdue'>{text}</span>"
-                    return text
+                    overdue = (" overdue" if due and due < today
+                               and case["status"] != "完了" else "")
+                    return (
+                        f"<input type='date' name='row_due_{case['id']}' "
+                        f"autocomplete='off' data-value='{esc(due)}' "
+                        f"class='row-due row-field{overdue}' value='{esc(due)}' "
+                        f"onfocus=\"this.dataset.prev=this.value\" "
+                        f"onchange=\"updateRowField(this, {case['id']}, 'due')\">")
                 if key == "tags":
                     return esc(case["tags"])
                 if key == "sender":
@@ -3747,7 +3880,15 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
                     return break_date(format_date(
                         case["last_message_at"] or ""))
                 if key == "snippet":
-                    return f"<span class='snippet'>{esc(case['last_snippet'] or '')}</span>"
+                    body = ""
+                    try:
+                        body = case["last_body"] or ""
+                    except (KeyError, IndexError):
+                        body = ""
+                    tip = (f" data-tip='{html.escape(body, quote=True)}'"
+                           if body else "")
+                    return (f"<span class='snippet'{tip}>"
+                            f"{esc(case['last_snippet'] or '')}</span>")
                 return ""
 
             date_q = ""
@@ -3993,6 +4134,28 @@ document.querySelectorAll('select.row-status').forEach(function(select){{
     select.className = 'row-status status-' + select.selectedIndex;
   }}
 }});
+document.querySelectorAll('.row-field').forEach(function(field){{
+  if (field.dataset.value !== undefined) field.value = field.dataset.value;
+}});
+async function updateRowField(field, caseId, kind){{
+  const previous = field.dataset.prev || '';
+  const body = new URLSearchParams();
+  body.set('csrf', field.form.querySelector('input[name=csrf]').value);
+  body.set('value', field.value);
+  field.disabled = true;
+  try {{
+    const response = await fetch('/cases/' + caseId + '/' + kind,
+      {{method: 'POST', body: body}});
+    if (!response.ok) throw new Error(response.status);
+    field.dataset.prev = field.value;
+    field.dataset.value = field.value;
+  }} catch (e) {{
+    field.value = previous;
+    alert('変更に失敗しました');
+  }} finally {{
+    field.disabled = false;
+  }}
+}}
 async function updateRowStatus(select, caseId){{
   const previous = select.dataset.prev || select.value;
   const body = new URLSearchParams();
@@ -4276,6 +4439,11 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
                 for r in rules)
             tag_options = "".join(
                 f"<option value='{esc(t)}'>" for t in store.all_tags())
+            apply_tag_checks = " ".join(
+                f"<label><input type='checkbox' name='apply_tag' "
+                f"value='{esc(t)}' checked> {esc(t)}</label>"
+                for t in dict.fromkeys(r["tag"] for r in rules)) or \
+                "<span class='small'>条件がまだありません</span>"
             top_tags = parse_tags(store.get_setting("top_tags", ""))
             top_tag_checks = " ".join(
                 f"<label><input type='checkbox' name='top_tag' "
@@ -4321,6 +4489,7 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
 <form method="post" action="/tags/rules/apply" style="margin-top:12px"
  onsubmit="return confirm('登録した条件を既存メールへ適用しますか?')">
  <input type="hidden" name="csrf" value="{app.csrf}">
+ <p>適用するタグ {apply_tag_checks}</p>
  <label>メール日付 <input type="date" name="date_from"> 〜
  <input type="date" name="date_to"></label>
  <label>ステータス <select name="status">{status_options}</select></label>
@@ -4652,6 +4821,18 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
                 else:
                     self.redirect("/?msg=" + urllib.parse.quote(
                         "原本があるため削除しませんでした"))
+            elif re.fullmatch(r"/cases/\d+/(priority|due)", path):
+                case_id = int(path.split("/")[2])
+                if path.endswith("/priority"):
+                    ok = store.update_case_priority(
+                        case_id, form.get("value", ""))
+                else:
+                    ok = store.update_case_due(
+                        case_id, form.get("value", ""))
+                if ok:
+                    self.send_html("ok")
+                else:
+                    self.send_html("invalid", status=400)
             elif re.fullmatch(r"/cases/\d+/clear-new", path):
                 store.clear_new_flag(int(path.split("/")[2]))
                 self.send_html("ok")
@@ -4730,7 +4911,8 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
                     date_from=form.get("date_from", ""),
                     date_to=form.get("date_to", ""),
                     status=form.get("status", ""),
-                    folder=form.get("folder", ""))
+                    folder=form.get("folder", ""),
+                    tags=multi.get("apply_tag", []))
                 self.redirect("/tags?msg=" + urllib.parse.quote(
                     f"既存メールへ適用し、{fmt_num(changed)} 件の案件に"
                     "タグを付けました"))
