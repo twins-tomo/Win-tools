@@ -1030,6 +1030,22 @@ class EncodedWordTest(unittest.TestCase):
         self.assertEqual(
             mcm.decode_encoded_words("価格 $B100"), "価格 $B100")
 
+
+    def test_soft_break_between_encoded_words(self):
+        # ==?== then newline then space =?ISO... shape: excess
+        # padding plus a stray soft-break "=" between encoded-words.
+        text = ("=?ISO-2022-JP?B?GyRCN29MPiRHJDkbKEI==?==\n"
+                " =?ISO-2022-JP?B?GyRCN29MPiRHJDkbKEI=?=")
+        self.assertEqual(mcm.decode_encoded_words(text),
+                         "件名です件名です")
+
+
+    def test_normal_fold_between_encoded_words(self):
+        text = ("=?ISO-2022-JP?B?GyRCJCIkJCQmJCgkKhsoQg==?=\n"
+                " =?ISO-2022-JP?B?GyRCJCIkJCQmJCgkKhsoQg==?=")
+        self.assertEqual(mcm.decode_encoded_words(text),
+                         "あいうえおあいうえお")
+
     def test_undecodable_left_alone(self):
         text = "前半 =?ISO-2022-JP?B?!!!?= 後半"
         self.assertIn("=?ISO-2022-JP?B?", mcm.decode_encoded_words(text))
