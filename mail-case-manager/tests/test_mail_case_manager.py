@@ -1000,5 +1000,19 @@ class FmtBytesTest(unittest.TestCase):
         self.assertEqual(mcm.fmt_bytes(5 * 1024 * 1024), "5.0 MB")
 
 
+class FiscalDefaultTest(unittest.TestCase):
+    def test_previous_fiscal_year_start(self):
+        from datetime import date
+        self.assertEqual(
+            mcm.previous_fiscal_year_start(date(2026, 12, 11)),
+            "2025-04-01")
+        self.assertEqual(
+            mcm.previous_fiscal_year_start(date(2027, 2, 1)),
+            "2025-04-01")
+        self.assertEqual(
+            mcm.previous_fiscal_year_start(date(2027, 4, 1)),
+            "2026-04-01")
+
+
 if __name__ == "__main__":
     unittest.main()
