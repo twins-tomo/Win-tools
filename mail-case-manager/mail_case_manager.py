@@ -54,7 +54,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.7.8"
+VERSION = "0.7.9"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -3713,6 +3713,7 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
                         f"{st}</option>" for st in STATUSES)
                     select = (
                         f"<select name='row_status_{case['id']}' "
+                        f"autocomplete='off' data-status='{esc(case['status'])}' "
                         f"class='row-status status-{status_index}' "
                         f"onfocus=\"this.dataset.prev=this.value\" "
                         f"onchange=\"updateRowStatus(this, {case['id']})\""
@@ -3983,6 +3984,15 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
  <p class="small">日付は「以降」「以前」のどちらか一方だけでも指定できます。</p>
 </form></div>
 <script>
+// Browsers may restore form values on reload/back, which can make a
+// row select show a status the case does not have.  Force each select
+// back to the server-rendered status.
+document.querySelectorAll('select.row-status').forEach(function(select){{
+  if (select.dataset.status) {{
+    select.value = select.dataset.status;
+    select.className = 'row-status status-' + select.selectedIndex;
+  }}
+}});
 async function updateRowStatus(select, caseId){{
   const previous = select.dataset.prev || select.value;
   const body = new URLSearchParams();
