@@ -1014,5 +1014,17 @@ class FiscalDefaultTest(unittest.TestCase):
             "2026-04-01")
 
 
+class EncodedWordTest(unittest.TestCase):
+    def test_mid_subject_encoded_word_decoded(self):
+        text = "前半 =?ISO-2022-JP?B?GyRCJUYlOSVIGyhC?= 後半"
+        self.assertEqual(mcm.decode_encoded_words(text), "前半 テスト 後半")
+        self.assertEqual(mcm.normalize_subject("Re: " + text),
+                         "前半 テスト 後半")
+
+    def test_undecodable_left_alone(self):
+        text = "前半 =?ISO-2022-JP?B?!!!?= 後半"
+        self.assertIn("=?ISO-2022-JP?B?", mcm.decode_encoded_words(text))
+
+
 if __name__ == "__main__":
     unittest.main()
