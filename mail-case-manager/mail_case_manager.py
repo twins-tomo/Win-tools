@@ -54,7 +54,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -3277,6 +3277,9 @@ button.sub{background:#e8edf5;color:var(--accent)}
  box-shadow:0 4px 16px rgba(0,0,0,.18);font-size:13px;line-height:1.6}
 select.row-priority{padding:2px 4px;font-size:13px}
 input.row-due{padding:2px 4px;font-size:13px}
+.due-view{display:inline-block;min-width:92px;min-height:1.2em;cursor:pointer}
+.due-view:hover{background:#eef2f8}
+button.due-clear{padding:2px 8px;font-size:12px;margin-left:4px}
 form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
 label{font-size:13px;color:#3c4657}
 td.date,th.date{white-space:nowrap;min-width:115px}
@@ -3862,14 +3865,27 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
                         f">{options}</select>")
                 if key == "due":
                     due = case["due_date"] or ""
-                    overdue = (" overdue" if due and due < today
+                    overdue = (" badge overdue" if due and due < today
                                and case["status"] != "完了" else "")
+                    text = ""
+                    if due:
+                        text = break_date(
+                            format_date(due + "T12:00:00+09:00"))
+                        text = text.rsplit("<br>", 1)[0]
                     return (
+                        f"<span class='due-view{overdue}' "
+                        f"title='クリックで期限を変更' "
+                        f"onclick=\"editDue(this)\">{text or '&nbsp;'}</span>"
+                        f"<span class='due-edit' hidden>"
                         f"<input type='date' name='row_due_{case['id']}' "
                         f"autocomplete='off' data-value='{esc(due)}' "
-                        f"class='row-due row-field{overdue}' value='{esc(due)}' "
+                        f"data-done='{'1' if case['status'] == '完了' else ''}' "
+                        f"class='row-due row-field' value='{esc(due)}' "
                         f"onfocus=\"this.dataset.prev=this.value\" "
-                        f"onchange=\"updateRowField(this, {case['id']}, 'due')\">")
+                        f"onchange=\"updateRowField(this, {case['id']}, 'due')\">"
+                        f"<button type='button' class='sub due-clear' "
+                        f"onclick=\"clearDue(this, {case['id']})\">消す</button>"
+                        f"</span>")
                 if key == "tags":
                     return esc(case["tags"])
                 if key == "sender":
@@ -4041,7 +4057,9 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
  <label><input type="checkbox" name="new" value="1"{' checked' if only_new else ''}> 新着あり</label>
  <label><input type="checkbox" name="missing" value="1"{' checked' if only_missing else ''}> 原本なし</label>
  <input type="hidden" name="sort" value="{esc(sort)}">
- <button type="submit">検索</button> <a href="/search">詳細検索</a>
+ <button type="submit">検索</button>
+ <button type="button" class="sub" onclick="location.href='/'">条件をクリア</button>
+ <a href="/search">詳細検索</a>
  <label style="margin-left:auto">表示件数 <select name="page_size">{size_options}</select></label>
 </form></details>
 <details class="card" style="flex:1 1 320px;margin-bottom:8px;padding:8px 12px"><summary>表示設定</summary>
@@ -4137,6 +4155,47 @@ document.querySelectorAll('select.row-status').forEach(function(select){{
 document.querySelectorAll('.row-field').forEach(function(field){{
   if (field.dataset.value !== undefined) field.value = field.dataset.value;
 }});
+function editDue(view){{
+  const edit = view.nextElementSibling;
+  view.hidden = true;
+  edit.hidden = false;
+  const input = edit.querySelector('input');
+  input.focus();
+  if (input.showPicker) {{ try {{ input.showPicker(); }} catch (e) {{}} }}
+}}
+function renderDue(input){{
+  const edit = input.closest('.due-edit');
+  const view = edit.previousElementSibling;
+  if (input.value) {{
+    const d = new Date(input.value + 'T12:00:00');
+    const days = ['日','月','火','水','木','金','土'];
+    view.textContent = d.getFullYear() + '/' +
+      String(d.getMonth() + 1).padStart(2, '0') + '/' +
+      String(d.getDate()).padStart(2, '0') +
+      '(' + days[d.getDay()] + ')';
+    const today = new Date(); today.setHours(0,0,0,0);
+    view.className = 'due-view' +
+      (d < today && !input.dataset.done ? ' badge overdue' : '');
+  }} else {{
+    view.innerHTML = '&nbsp;';
+    view.className = 'due-view';
+  }}
+  edit.hidden = true;
+  view.hidden = false;
+}}
+async function clearDue(button, caseId){{
+  const input = button.previousElementSibling;
+  input.dataset.prev = input.value;
+  input.value = '';
+  await updateRowField(input, caseId, 'due');
+}}
+document.querySelectorAll('.due-edit').forEach(function(edit){{
+  edit.addEventListener('focusout', function(event){{
+    if (!edit.contains(event.relatedTarget)) {{
+      renderDue(edit.querySelector('input'));
+    }}
+  }});
+}});
 async function updateRowField(field, caseId, kind){{
   const previous = field.dataset.prev || '';
   const body = new URLSearchParams();
@@ -4154,6 +4213,7 @@ async function updateRowField(field, caseId, kind){{
     alert('変更に失敗しました');
   }} finally {{
     field.disabled = false;
+    if (kind === 'due') renderDue(field);
   }}
 }}
 async function updateRowStatus(select, caseId){{
