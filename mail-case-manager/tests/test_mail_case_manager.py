@@ -1071,6 +1071,17 @@ class CharsetDetectionTest(unittest.TestCase):
         self.assertNotIn("GyRC", decoded)
         self.assertNotIn("$B", decoded)
 
+    def test_raw_8bit_headers(self):
+        for enc in ("cp932", "euc_jp", "utf-8", "iso2022_jp"):
+            raw = ("From: 山田 <y@example.jp>\n"
+                   "Subject: 会議のお知らせ\n"
+                   f"Content-Type: text/plain; charset={enc}\n\n"
+                   "本文です。\n").encode(enc)
+            parsed = mcm.parse_raw_mail(raw)
+            self.assertEqual(parsed.subject, "会議のお知らせ", enc)
+            self.assertEqual(parsed.sender, "山田 <y@example.jp>", enc)
+            self.assertEqual(parsed.body_text, "本文です。", enc)
+
 
 if __name__ == "__main__":
     unittest.main()
