@@ -54,7 +54,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.8.1"
+VERSION = "0.8.2"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -2413,6 +2413,8 @@ class Store:
             order_by = ("c.new_flag DESC, "
                         "CASE c.status WHEN '未対応' THEN 0 WHEN '対応中' THEN 1 "
                         "WHEN '保留' THEN 2 ELSE 3 END, "
+                        "CASE c.priority WHEN '高' THEN 0 WHEN '中' THEN 1 "
+                        "WHEN '低' THEN 2 ELSE 3 END, "
                         "COALESCE(c.due_date, '9999-12-31'), "
                         "c.last_message_at DESC")
         sql = f"""
