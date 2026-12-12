@@ -54,7 +54,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.8.2"
+VERSION = "0.8.3"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
@@ -193,7 +193,12 @@ def clean_text(value) -> str:
     if value is None:
         return ""
     text = str(value)
-    # Remove surrogates produced by 8-bit headers so SQLite/HTML stay happy.
+    if any(0xdc80 <= ord(ch) <= 0xdcff for ch in text):
+        # Raw 8-bit header bytes (e.g. Shift_JIS written directly in
+        # the header) arrive as surrogates; recover the original
+        # bytes and decode them instead of losing them.
+        text = decode_bytes(text.encode("ascii", "surrogateescape"))
+    # Remove any remaining surrogates so SQLite/HTML stay happy.
     text = text.encode("utf-8", "replace").decode("utf-8", "replace")
     return text.replace("\x00", "").strip()
 
@@ -389,6 +394,31 @@ def decode_encoded_words(text: str) -> str:
     return _ENCODED_WORD_RE.sub(repl, text)
 
 
+def _decode_raw_header(raw_value: str) -> str:
+    """Decode a raw header value, including 8-bit bytes written
+    directly (Shift_JIS, EUC-JP, raw ISO-2022-JP) without an
+    encoded-word wrapper."""
+    if any(0xdc80 <= ord(ch) <= 0xdcff for ch in raw_value) \
+            or "\x1b" in raw_value:
+        text = decode_bytes(raw_value.encode("ascii", "surrogateescape"))
+        return decode_encoded_words(clean_text(text))
+    return decode_encoded_words(clean_text(raw_value))
+
+
+def _raw_header_text(msg, name: str):
+    """Decoded raw header when it contains 8-bit bytes, else None.
+    The parsed header object mangles such bytes before we see them,
+    so the raw form is the only place they survive."""
+    for key, raw_value in msg.raw_items():
+        if key.lower() != name.lower():
+            continue
+        if any(0xdc80 <= ord(ch) <= 0xdcff for ch in raw_value) \
+                or "\x1b" in raw_value:
+            return _decode_raw_header(raw_value)
+        return None
+    return None
+
+
 def format_address_header(msg, name: str) -> str:
     """Address header as plain text without quoting escapes.
 
@@ -396,6 +426,9 @@ def format_address_header(msg, name: str) -> str:
     contain special characters and escapes inner double quotes as
     backslash-quote, which showed up literally in the Cc line.
     Format from the parsed addresses instead."""
+    raw_text = _raw_header_text(msg, name)
+    if raw_text is not None:
+        return raw_text.replace('\\"', '"')
     value = msg.get(name)
     # A colon in the address can be parsed as group syntax and parts
     # dropped; keep the raw text in that case.
@@ -421,6 +454,9 @@ def format_address_header(msg, name: str) -> str:
 def safe_header_text(msg, name: str) -> str:
     """Header value as text; broken encoded-words decode with replacement
     instead of raising (e.g. truncated ISO-2022-JP in Subject/From)."""
+    raw_text = _raw_header_text(msg, name)
+    if raw_text is not None:
+        return raw_text
     value = msg.get(name)
     if value is None:
         return ""
@@ -611,8 +647,8 @@ def parse_raw_mail(raw: bytes) -> ParsedMail:
     parsed.to = format_address_header(msg, "To")
     parsed.cc = format_address_header(msg, "Cc")
     parsed.recipients = ", ".join(v for v in (parsed.to, parsed.cc) if v)
-    parsed.headers = [[clean_text(name), clean_text(str(value))]
-                      for name, value in msg.items()]
+    parsed.headers = [[clean_text(name), _decode_raw_header(raw_value)]
+                      for name, raw_value in msg.raw_items()]
     parsed.date_iso = parse_date(safe_header_text(msg, "Date"))
 
     plain_parts: list[str] = []
