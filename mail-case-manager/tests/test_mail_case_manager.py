@@ -1555,5 +1555,27 @@ class StorageReductionTest(unittest.TestCase):
             store.conn.close()
 
 
+class TrayStateTest(unittest.TestCase):
+    def tearDown(self):
+        mcm._tray_state["set_ready"] = None
+        mcm._tray_state["ready"] = False
+
+    def test_tray_set_ready_without_tray_is_noop(self):
+        mcm.tray_set_ready()  # no tray registered: must not raise
+        self.assertTrue(mcm._tray_state["ready"])
+
+    def test_tray_set_ready_calls_registered_switch(self):
+        calls = []
+        mcm._tray_state["set_ready"] = lambda: calls.append(True)
+        mcm.tray_set_ready()
+        self.assertEqual(calls, [True])
+
+    def test_tray_set_ready_swallows_switch_errors(self):
+        def boom():
+            raise RuntimeError("tray gone")
+        mcm._tray_state["set_ready"] = boom
+        mcm.tray_set_ready()  # must not raise
+
+
 if __name__ == "__main__":
     unittest.main()
