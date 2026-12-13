@@ -55,7 +55,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.8.7"
+VERSION = "0.8.8"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -5816,6 +5816,10 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
 # --------------------------------------------------------------------------
 
 _tray_balloon = {"show": None}
+# "set_ready" is registered by run_tray_icon; "ready" remembers a
+# completion signal that arrived before the tray thread registered,
+# so the icon never stays in the starting state by accident.
+_tray_state = {"set_ready": None, "ready": False}
 
 
 def tray_balloon(title: str, text: str) -> None:
@@ -5823,6 +5827,18 @@ def tray_balloon(title: str, text: str) -> None:
     if show is not None:
         try:
             show(title, text)
+        except Exception:
+            pass
+
+
+def tray_set_ready() -> None:
+    """Switch the tray icon/tooltip from starting to ready. No-op
+    when there is no tray icon."""
+    _tray_state["ready"] = True
+    set_ready = _tray_state.get("set_ready")
+    if set_ready is not None:
+        try:
+            set_ready()
         except Exception:
             pass
 
@@ -5921,6 +5937,23 @@ def run_tray_icon(url: str, on_exit,
         wintypes.WPARAM, wintypes.LPARAM)
     state = {"hwnd": None, "nid": None}
 
+    # System icons: IDI_APPLICATION when ready, IDI_EXCLAMATION while
+    # starting, so the state is visible at a glance in the tray.
+    IDI_APPLICATION, IDI_EXCLAMATION = 32512, 32515
+
+    def load_icon(icon_id):
+        return user32.LoadIconW(None, ctypes.cast(icon_id, wintypes.LPCWSTR))
+
+    def set_ready():
+        nid = state.get("nid")
+        if nid is None or state.get("ready"):
+            return
+        state["ready"] = True
+        nid.hIcon = load_icon(IDI_APPLICATION)
+        nid.szTip = f"{APP_NAME} {VERSION} 起動済み"
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+
     def show_balloon(title: str, text: str):
         nid = state.get("nid")
         if nid is None:
@@ -5953,6 +5986,10 @@ def run_tray_icon(url: str, on_exit,
         if state["nid"] is not None:
             shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(state["nid"]))
             state["nid"] = None
+        if _tray_state.get("set_ready") is set_ready:
+            _tray_state["set_ready"] = None
+        if _tray_balloon.get("show") is show_balloon:
+            _tray_balloon["show"] = None
 
     def wnd_proc(hwnd, msg, wparam, lparam):
         if msg == WM_TRAY:
@@ -6006,19 +6043,27 @@ def run_tray_icon(url: str, on_exit,
     if not hwnd:
         return False
     state["hwnd"] = hwnd
-    icon = user32.LoadIconW(None, ctypes.cast(32512, wintypes.LPCWSTR))
+    # An initial_message means the server is not ready yet; without
+    # one the tray starts after startup, i.e. already ready. A ready
+    # signal that arrived before this thread registered also counts.
+    starting = initial_message is not None and not _tray_state["ready"]
+    state["ready"] = not starting
     nid = NOTIFYICONDATA()
     nid.cbSize = ctypes.sizeof(NOTIFYICONDATA)
     nid.hWnd = hwnd
     nid.uID = 1
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
     nid.uCallbackMessage = WM_TRAY
-    nid.hIcon = icon
-    nid.szTip = f"{APP_NAME} {VERSION}"
+    nid.hIcon = load_icon(IDI_EXCLAMATION if starting else IDI_APPLICATION)
+    nid.szTip = (f"{APP_NAME} {VERSION} 起動中…" if starting
+                 else f"{APP_NAME} {VERSION} 起動済み")
     state["nid"] = nid
     if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
         return False
     _tray_balloon["show"] = show_balloon
+    _tray_state["set_ready"] = set_ready
+    if _tray_state["ready"]:
+        set_ready()
     show_balloon(APP_NAME, initial_message
                  or f"起動しました。クリックで画面を開きます: {url}")
     msg = wintypes.MSG()
@@ -6061,6 +6106,7 @@ def serve(store: Store, port: int, open_browser: bool = False,
     if on_ready is not None:
         on_ready(server)
     if tray_started:
+        tray_set_ready()
         tray_balloon(APP_NAME,
                      f"起動しました。クリックで画面を開きます: {url}")
     elif use_tray and sys.platform == "win32":
