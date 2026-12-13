@@ -6,11 +6,16 @@ Run:  python -m unittest discover -s tests -v
 """
 
 import base64
+import http.client
 import json
+import re
 import sys
 import tempfile
+import threading
 import types
 import unittest
+import urllib.parse
+from http.server import ThreadingHTTPServer
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -914,6 +919,219 @@ class MailCaseManagerTest(unittest.TestCase):
 
 
 
+
+    def test_failed_scan_keeps_locations_present(self):
+        mailbox, _inbox = self._mailbox_with([
+            make_mail("a1@example.jp", "依頼A", "本文A"),
+        ])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        # Mailbox unreachable (drive not connected, path wrong, ...):
+        # the scan errors, and the mail must not turn "missing".
+        mailbox.rename(self.root / "gone")
+        result = self.store.scan_source(source)
+        self.assertTrue(result["errors"])
+        self.assertEqual(result["missing_locations"], 0)
+        self.assertEqual(self.store.count_cases(only_missing=True), 0)
+        self.assertEqual(self.store.count_missing_messages(), 0)
+
+    def test_merge_with_blank_priority(self):
+        mailbox, _inbox = self._mailbox_with([
+            make_mail("a1@example.jp", "依頼A", "本文A",
+                      date="Mon, 7 Dec 2026 10:00:00 +0900"),
+            make_mail("b1@example.jp", "依頼B", "本文B",
+                      date="Tue, 8 Dec 2026 10:00:00 +0900"),
+        ])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        cases = sorted(self.store.list_cases(), key=lambda c: c["id"])
+        # Blank priority is settable from the list page.
+        self.assertTrue(
+            self.store.update_case_priority(cases[0]["id"], ""))
+        self.assertTrue(
+            self.store.update_case_priority(cases[1]["id"], "低"))
+        merged_id = self.store.merge_cases([c["id"] for c in cases])
+        self.assertEqual(self.store.get_case(merged_id)["priority"], "低")
+        self.assertEqual(len(self.store.case_messages(merged_id)), 2)
+
+    def test_merge_failure_rolls_back(self):
+        mailbox, _inbox = self._mailbox_with([
+            make_mail("a1@example.jp", "依頼A", "本文A",
+                      date="Mon, 7 Dec 2026 10:00:00 +0900"),
+            make_mail("b1@example.jp", "依頼B", "本文B",
+                      date="Tue, 8 Dec 2026 10:00:00 +0900"),
+        ])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        cases = sorted(self.store.list_cases(), key=lambda c: c["id"])
+        # Force a failure part-way through the merge.
+        self.store.conn.execute(
+            "CREATE TRIGGER fail_merge BEFORE DELETE ON cases "
+            "BEGIN SELECT RAISE(ABORT, 'boom'); END")
+        self.store.conn.commit()
+        with self.assertRaises(Exception):
+            self.store.merge_cases([c["id"] for c in cases])
+        self.store.conn.execute("DROP TRIGGER fail_merge")
+        # An unrelated later commit must not finalize a partial merge.
+        self.store.set_setting("probe", "1")
+        self.assertEqual(len(self.store.list_cases()), 2)
+        for case in cases:
+            self.assertEqual(
+                len(self.store.case_messages(case["id"])), 1)
+
+    def test_same_message_id_different_body_keeps_both(self):
+        mailbox, inbox = self._mailbox_with([
+            make_mail("dup@example.jp", "同じ件名", "本文その1"),
+            make_mail("dup@example.jp", "同じ件名", "本文その2"),
+        ])
+        source = self.add("sylpheed", mailbox)
+        result = self.store.scan_source(source)
+        self.assertEqual(result["found"], 2)
+        self.assertEqual(self.store.stats()["messages"], 2)
+        bodies = sorted(
+            m["body_text"]
+            for case in self.store.list_cases()
+            for m in self.store.case_messages(case["id"]))
+        self.assertEqual(bodies, ["本文その1", "本文その2"])
+        # Rescan is stable: no further duplicates.
+        self.store.scan_source(source)
+        self.assertEqual(self.store.stats()["messages"], 2)
+        # Editing the same file in place updates that mail.
+        (inbox / "1").write_bytes(
+            make_mail("dup@example.jp", "同じ件名", "本文その1改"))
+        self.store.scan_source(source)
+        self.assertEqual(self.store.stats()["messages"], 2)
+        bodies = sorted(
+            m["body_text"]
+            for case in self.store.list_cases()
+            for m in self.store.case_messages(case["id"]))
+        self.assertEqual(bodies, ["本文その1改", "本文その2"])
+
+    def test_becky_include_cannot_escape_attach_dir(self):
+        folder = self.root / "becky" / "work.mb" / "!!!!Inbox"
+        (folder / "#Attach").mkdir(parents=True)
+        secret = self.root / "secret.txt"
+        secret.write_text("秘密の中身", encoding="utf-8")
+        segment = ("\r\n".join([
+            "From: Sender <sender@example.jp>",
+            "Subject: Becky依頼",
+            "Message-ID: <becky9@example.jp>",
+            "Content-Type: text/plain; charset=utf-8",
+            "",
+            "本文",
+            "X-Becky-Include: ../../../secret.txt",
+            ".",
+        ])).encode("utf-8")
+        raw = mcm.becky_segment_to_raw(segment, folder)
+        self.assertNotIn("秘密の中身".encode("utf-8"), raw)
+        absolute = ("\r\n".join([
+            "From: Sender <sender@example.jp>",
+            "Subject: Becky依頼",
+            "Message-ID: <becky9@example.jp>",
+            "Content-Type: text/plain; charset=utf-8",
+            "",
+            "本文",
+            f"X-Becky-Include: {secret}",
+            ".",
+        ])).encode("utf-8")
+        raw = mcm.becky_segment_to_raw(absolute, folder)
+        self.assertNotIn("秘密の中身".encode("utf-8"), raw)
+
+    def test_http_smoke(self):
+        pdf = base64.b64encode(b"%PDF-1.4 fake").decode()
+        mail = ("\r\n".join([
+            "From: Sender <sender@example.jp>",
+            "To: me@example.jp",
+            "Subject: HTTP依頼",
+            "Date: Mon, 7 Dec 2026 10:00:00 +0900",
+            "Message-ID: <http1@example.jp>",
+            'Content-Type: multipart/mixed; boundary="B"',
+            "",
+            "--B",
+            "Content-Type: text/plain; charset=utf-8",
+            "",
+            "本文です",
+            "--B",
+            'Content-Type: application/pdf; name="a.pdf"',
+            "Content-Transfer-Encoding: base64",
+            'Content-Disposition: attachment; filename="a.pdf"',
+            "",
+            pdf,
+            "--B--",
+            "",
+        ])).encode("utf-8")
+        mailbox, _inbox = self._mailbox_with([mail])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        case = self.store.list_cases()[0]
+        message = self.store.case_messages(case["id"])[0]
+
+        app = mcm.App(self.store)
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     mcm.make_handler(app))
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever,
+                                  daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        def request(method, path, body=None, headers=None):
+            conn = http.client.HTTPConnection("127.0.0.1", port,
+                                              timeout=10)
+            try:
+                conn.request(method, path, body=body, headers=headers or {})
+                response = conn.getresponse()
+                return response.status, dict(response.getheaders()), \
+                    response.read().decode("utf-8", "replace")
+            finally:
+                conn.close()
+
+        status, _headers, body = request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("HTTP依頼", body)
+        csrf = re.search(r'name="csrf" value="([0-9a-f]+)"', body).group(1)
+
+        # DNS rebinding: foreign Host, or right host on a wrong port.
+        status, _h, _b = request(
+            "GET", "/", headers={"Host": f"evil.example:{port}"})
+        self.assertEqual(status, 403)
+        status, _h, _b = request(
+            "GET", "/", headers={"Host": "127.0.0.1:1"})
+        self.assertEqual(status, 403)
+        status, _h, _b = request(
+            "GET", "/", headers={"Host": f"localhost:{port}"})
+        self.assertEqual(status, 200)
+
+        # POST without the CSRF token is refused; with it, the row
+        # status change applies.
+        form = urllib.parse.urlencode(
+            {f"row_status_{case['id']}": "対応中"})
+        status, _h, _b = request(
+            "POST", f"/cases/{case['id']}/status", body=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.store.get_case(case["id"])["status"],
+                         "未対応")
+        form = urllib.parse.urlencode(
+            {"csrf": csrf, f"row_status_{case['id']}": "対応中"})
+        status, _h, _b = request(
+            "POST", f"/cases/{case['id']}/status", body=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 303)
+        self.assertEqual(self.store.get_case(case["id"])["status"],
+                         "対応中")
+
+        # PDF attachment is served inline with nosniff.
+        status, headers, _b = request(
+            "GET", f"/message/{message['id']}/attachment/0")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "application/pdf")
+        self.assertTrue(
+            headers.get("Content-Disposition", "").startswith("inline"))
+        self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+
+
 class StatusAndDateTest(unittest.TestCase):
     def test_tag_rule_can_set_status(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1049,7 +1267,6 @@ class EncodedWordTest(unittest.TestCase):
     def test_undecodable_left_alone(self):
         text = "前半 =?ISO-2022-JP?B?!!!?= 後半"
         self.assertIn("=?ISO-2022-JP?B?", mcm.decode_encoded_words(text))
-
 class CharsetDetectionTest(unittest.TestCase):
     def test_wrong_declared_charset(self):
         text = "これはテストです。日本語の本文です。"
