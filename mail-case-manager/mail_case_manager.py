@@ -42,8 +42,9 @@ import time
 import traceback
 import urllib.parse
 import webbrowser
+import zlib
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email import policy
 from email.header import decode_header
 from email.parser import BytesParser
@@ -54,7 +55,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.8.6"
+VERSION = "0.8.7"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -599,6 +600,47 @@ def case_title(case, mode: str) -> tuple[str, str]:
     if mode == "first":
         return first, (f"最新の件名: {latest}" if latest != first else "")
     return latest, (f"最初の件名: {first}" if first != latest else "")
+
+
+def encode_headers(pairs) -> bytes:
+    """Stored form of the header list: zlib-compressed JSON.
+
+    Headers are bulky and highly repetitive (Received chains and the
+    like), so plain JSON was a large share of the database.  The Z1
+    prefix marks the compressed form; decode_headers also accepts
+    the plain JSON text older versions stored.
+    """
+    raw = json.dumps(pairs, ensure_ascii=False).encode("utf-8")
+    return b"Z1" + zlib.compress(raw, 6)
+
+
+def decode_headers(value) -> list:
+    """Header pairs from the stored form (compressed or legacy JSON)."""
+    try:
+        if isinstance(value, (bytes, bytearray)):
+            data = bytes(value)
+            if data[:2] == b"Z1":
+                data = zlib.decompress(data[2:])
+            pairs = json.loads(data.decode("utf-8"))
+        elif value:
+            pairs = json.loads(value)
+        else:
+            return []
+    except (ValueError, TypeError, zlib.error, UnicodeDecodeError):
+        return []
+    if not isinstance(pairs, list):
+        return []
+    return [[str(p[0]), str(p[1])] for p in pairs
+            if isinstance(p, (list, tuple)) and len(p) == 2]
+
+
+def snippet_from_body(body: str) -> str:
+    """List-page body preview, derived at display time.
+
+    This used to be stored per message; deriving it from the body
+    prefix the list query already fetches saves the duplicate copy.
+    """
+    return re.sub(r"\s+", " ", body or "")[:200]
 
 
 def fmt_bytes(value) -> str:
@@ -1557,6 +1599,10 @@ CREATE INDEX IF NOT EXISTS idx_cases_list_order ON cases(
     (COALESCE(due_date, '9999-12-31')),
     last_message_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_cases_tags ON cases(tags) WHERE tags <> '';
+CREATE INDEX IF NOT EXISTS idx_cases_tags_status
+    ON cases(tags, status) WHERE tags <> '';
+CREATE INDEX IF NOT EXISTS idx_cases_stats
+    ON cases(status, new_flag, due_date);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL DEFAULT ''
@@ -1699,6 +1745,10 @@ class Store:
         try:
             self.conn.execute("PRAGMA journal_mode = WAL")
             self.conn.execute("PRAGMA synchronous = NORMAL")
+            # Keep the -wal file from staying huge after a big scan;
+            # checkpoints also run explicitly at scan end and exit.
+            self.conn.execute("PRAGMA journal_size_limit = 8388608")
+            self.conn.execute("PRAGMA busy_timeout = 30000")
         except sqlite3.Error:
             pass
         # Compiled-pattern cache: REGEXP/REGEXPI run once per row, so
@@ -1723,10 +1773,7 @@ class Store:
         self.conn.create_function(
             "REGEXPI", 2, lambda pat, val: regexp(pat, val, re.I))
         def header_match(headers_json, name, value, regex, case_sensitive):
-            try:
-                pairs = json.loads(headers_json or "[]")
-            except (ValueError, TypeError):
-                return 0
+            pairs = decode_headers(headers_json)
             wanted = (name or "").lower()
             for pair in pairs:
                 if len(pair) != 2 or str(pair[0]).lower() != wanted:
@@ -1749,13 +1796,31 @@ class Store:
         # Top-page search runs the same message search twice (count and
         # list); cache the ids until a scan changes the messages.
         self._search_cache: dict = {}
+        # Read-through cache for list-page aggregates (case count,
+        # stats, tag tallies).  Keyed by the connection's total
+        # change count, so any write through this connection --
+        # scan, status change, tagging, deletion -- invalidates
+        # every entry without each write path having to remember.
+        # Returning from a case page to the list then reuses the
+        # aggregates instead of rescanning all cases.
+        self._agg_cache: dict = {}
+        self._agg_cache_changes = -1
+        self._settings_cache: dict | None = None
         self._tag_rules_cache = None
         self.fts_trigram = False
         self._fts_trigram_capable = False
+        self._fts_external = False
         self._fts_rebuild_needed = False
         self._fts_rebuilding = False
-        self._fts_dirty_ids: set[int] = set()
+        # Messages changed while the index refills in the background:
+        # id -> the indexed values before the change (None for a mail
+        # that was not indexed yet).  The old values are needed to
+        # remove stale terms from an external-content index, whose
+        # plain DELETE reads the already-updated content row.
+        self._fts_dirty: dict[int, tuple | None] = {}
         self._fts_rebuild_thread: threading.Thread | None = None
+        self._storage_migrating = False
+        self._storage_thread: threading.Thread | None = None
         self.lock = threading.RLock()
         with self.lock:
             self.conn.executescript(SCHEMA)
@@ -1795,39 +1860,225 @@ class Store:
             self._fts_rebuild_thread = threading.Thread(
                 target=self._rebuild_fts, daemon=True)
             self._fts_rebuild_thread.start()
+        # Compress legacy plain-JSON headers and clear the stored
+        # snippet column in the background, in small batches, so
+        # startup stays fast on a large mailbox.  Idempotent: rows
+        # already migrated no longer match the selection.
+        self._storage_migrating = True
+        self._storage_thread = threading.Thread(
+            target=self._migrate_storage, daemon=True)
+        self._storage_thread.start()
+
+    def _migrate_storage(self) -> None:
+        # Own connection: sharing one sqlite3 connection between
+        # threads is not safe even with a lock around most uses.
+        conn = sqlite3.connect(str(self.db_path), timeout=30)
+        conn.row_factory = sqlite3.Row
+        try:
+            while True:
+                with self.lock:
+                    rows = conn.execute(
+                        "SELECT id, headers_json FROM messages "
+                        "WHERE snippet <> '' "
+                        "OR typeof(headers_json) = 'text' "
+                        "ORDER BY id LIMIT 200").fetchall()
+                    if not rows:
+                        break
+                    for row in rows:
+                        conn.execute(
+                            "UPDATE messages SET snippet = '', "
+                            "headers_json = ? WHERE id = ?",
+                            (encode_headers(decode_headers(
+                                row["headers_json"])), row["id"]))
+                    conn.commit()
+        except Exception:
+            # A vanished data folder (shutdown racing the thread)
+            # is not worth a traceback; anything else is.
+            if self.db_path.exists():
+                traceback.print_exc()
+        finally:
+            conn.close()
+            with self.lock:
+                self._storage_migrating = False
+
+    def wait_storage_migration(self, timeout: float | None = None) -> bool:
+        thread = self._storage_thread
+        if thread is not None:
+            thread.join(timeout)
+        return not self._storage_migrating
+
+    def checkpoint_wal(self) -> None:
+        """Fold the -wal file back into the database and truncate it."""
+        with self.lock:
+            try:
+                self.conn.commit()
+                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+
+    def close(self) -> None:
+        self.checkpoint_wal()
+        with self.lock:
+            self.conn.close()
+
+    def db_info(self) -> dict:
+        """Database size figures for the sources page."""
+        def file_size(path: Path) -> int:
+            try:
+                return path.stat().st_size
+            except OSError:
+                return 0
+        with self.lock:
+            page_size = self.conn.execute(
+                "PRAGMA page_size").fetchone()[0]
+            page_count = self.conn.execute(
+                "PRAGMA page_count").fetchone()[0]
+            freelist = self.conn.execute(
+                "PRAGMA freelist_count").fetchone()[0]
+            breakdown = []
+            try:
+                # dbstat is not in every SQLite build; the page and
+                # freelist figures above are the fallback.
+                breakdown = [(r[0], int(r[1])) for r in self.conn.execute(
+                    "SELECT name, SUM(pgsize) FROM dbstat "
+                    "GROUP BY name ORDER BY 2 DESC LIMIT 8")]
+            except sqlite3.Error:
+                breakdown = []
+        return {
+            "db_bytes": file_size(self.db_path),
+            "wal_bytes": file_size(
+                self.db_path.with_name(self.db_path.name + "-wal")),
+            "page_size": page_size,
+            "page_count": page_count,
+            "freelist_pages": freelist,
+            "freelist_bytes": freelist * page_size,
+            "breakdown": breakdown,
+            "fts_external": self._fts_external,
+            "fts_rebuilding": self._fts_rebuilding,
+            "storage_migrating": self._storage_migrating,
+        }
+
+    def optimize_db(self) -> dict:
+        """Reclaim space: FTS optimize, VACUUM, WAL truncate.
+
+        VACUUM rewrites the whole database file, so on a multi-GB
+        mailbox this takes minutes and needs roughly the database
+        size again in free disk space.  Returns before/after sizes.
+        """
+        with self.lock:
+            if self._fts_rebuilding or self._storage_migrating:
+                raise ValueError(
+                    "インデックス再構築または移行の実行中です。"
+                    "終わってから実行してください。")
+            before = self.db_info()
+            self.conn.commit()
+            if self.fts:
+                self.conn.execute(
+                    "INSERT INTO messages_fts(messages_fts) "
+                    "VALUES ('optimize')")
+                self.conn.commit()
+            self.conn.execute("VACUUM")
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self._agg_cache.clear()
+            self._search_cache.clear()
+            after = self.db_info()
+        return {"before": before, "after": after}
+
+    @staticmethod
+    def _fts_ddl(name: str, trigram: bool, external: bool) -> str:
+        # External content: messages itself is the content table, so
+        # subject/sender/recipients/body are not stored a second time
+        # inside the index.  Only the trigram postings remain.
+        content = ", content='messages', content_rowid='id'" if external else ""
+        tokenize = ", tokenize='trigram'" if trigram else ""
+        return (f"CREATE VIRTUAL TABLE {name} USING fts5("
+                f"subject, sender, recipients, body_text{content}{tokenize})")
+
+    def _create_fts(self, name: str = "messages_fts") -> bool:
+        """Create the index table, preferring trigram external content."""
+        for trigram, external in ((True, True), (True, False),
+                                  (False, True), (False, False)):
+            try:
+                self.conn.execute(self._fts_ddl(name, trigram, external))
+            except sqlite3.Error:
+                continue
+            if name == "messages_fts":
+                self._fts_trigram_capable = trigram
+                self._fts_external = external
+            return True
+        return False
+
+    def _fts_indexed_count(self) -> int:
+        # COUNT(*) on an external-content table counts the content
+        # table, indexed or not; the docsize shadow counts documents
+        # actually in the index.
+        if self._fts_external:
+            try:
+                return self.conn.execute(
+                    "SELECT COUNT(*) FROM messages_fts_docsize"
+                ).fetchone()[0]
+            except sqlite3.Error:
+                pass
+        return self.conn.execute(
+            "SELECT COUNT(*) FROM messages_fts").fetchone()[0]
 
     def _init_fts(self) -> bool:
         # The trigram index is what makes substring search fast, but it
         # only helps if searches actually use it and if it covers every
         # searchable column (recipients was missing before v0.4.5, so an
-        # old table is rebuilt and refilled from messages).
+        # old table is rebuilt and refilled from messages).  Indexes
+        # created before v0.8.7 also stored a second copy of every
+        # indexed column; those are migrated to external content.
         row = self.conn.execute(
             "SELECT sql FROM sqlite_master "
             "WHERE type = 'table' AND name = 'messages_fts'").fetchone()
         existing = row[0] if row else ""
-        if existing and ("recipients" not in existing
-                         or "trigram" not in existing):
-            self.conn.execute("DROP TABLE messages_fts")
-            existing = ""
-        if not existing:
-            try:
-                self.conn.execute(
-                    "CREATE VIRTUAL TABLE messages_fts USING fts5("
-                    "subject, sender, recipients, body_text, "
-                    "tokenize='trigram')")
-                self._fts_trigram_capable = True
-            except sqlite3.Error:
+        usable = bool(existing) and "recipients" in existing
+        external = "content=" in existing.replace(" ", "").lower()
+        if usable and not external:
+            # Build the replacement first and swap inside one
+            # transaction: if anything fails, the old index stays
+            # exactly as it was and search keeps working.
+            self.conn.execute("DROP TABLE IF EXISTS messages_fts_new")
+            trigram = "trigram" in existing
+            created = False
+            for tri in ((True, False) if trigram else (False,)):
                 try:
                     self.conn.execute(
-                        "CREATE VIRTUAL TABLE messages_fts USING fts5("
-                        "subject, sender, recipients, body_text)")
+                        self._fts_ddl("messages_fts_new", tri, True))
+                    created = True
+                    break
                 except sqlite3.Error:
-                    return False
+                    continue
+            if created:
+                try:
+                    self.conn.commit()
+                    self.conn.execute("BEGIN IMMEDIATE")
+                    self.conn.execute("DROP TABLE messages_fts")
+                    self.conn.execute(
+                        "ALTER TABLE messages_fts_new "
+                        "RENAME TO messages_fts")
+                    self.conn.commit()
+                    existing = self._fts_ddl("messages_fts", tri, True)
+                    external = True
+                    print("全文検索インデックスを外部コンテンツ形式へ"
+                          "移行しました(再構築はバックグラウンド実行)",
+                          file=sys.stderr, flush=True)
+                except sqlite3.Error:
+                    self.conn.rollback()
+                    self.conn.execute(
+                        "DROP TABLE IF EXISTS messages_fts_new")
+                    self.conn.commit()
+        if not usable:
+            if existing:
+                self.conn.execute("DROP TABLE messages_fts")
+            if not self._create_fts():
+                return False
         else:
             self._fts_trigram_capable = "trigram" in existing
+            self._fts_external = external
         try:
-            fts_count = self.conn.execute(
-                "SELECT COUNT(*) FROM messages_fts").fetchone()[0]
+            fts_count = self._fts_indexed_count()
             msg_count = self.conn.execute(
                 "SELECT COUNT(*) FROM messages").fetchone()[0]
         except sqlite3.Error:
@@ -1837,15 +2088,8 @@ class Store:
                 # Start from an empty table; deleting every indexed
                 # row one by one can be as slow as refilling.
                 self.conn.execute("DROP TABLE messages_fts")
-                if self._fts_trigram_capable:
-                    self.conn.execute(
-                        "CREATE VIRTUAL TABLE messages_fts USING fts5("
-                        "subject, sender, recipients, body_text, "
-                        "tokenize='trigram')")
-                else:
-                    self.conn.execute(
-                        "CREATE VIRTUAL TABLE messages_fts USING fts5("
-                        "subject, sender, recipients, body_text)")
+                if not self._create_fts():
+                    return False
             self._fts_rebuild_needed = True
             print(f"全文検索インデックスを作り直しています"
                   f"({msg_count} 通、バックグラウンド実行)",
@@ -1855,21 +2099,31 @@ class Store:
         return True
 
     def _rebuild_fts(self) -> None:
-        conn = sqlite3.connect(str(self.db_path))
+        conn = sqlite3.connect(str(self.db_path), timeout=30)
+        # Rowids present in the index.  For external content the
+        # table itself reads through to messages, so the docsize
+        # shadow is the only place that knows what is indexed.
+        indexed = ("SELECT id FROM messages_fts_docsize"
+                   if self._fts_external
+                   else "SELECT rowid FROM messages_fts")
         try:
             last_id = 0
             while True:
-                cur = conn.execute(
+                ids = [r[0] for r in conn.execute(
+                    "SELECT id FROM messages WHERE id > ? "
+                    "ORDER BY id LIMIT 1000", (last_id,))]
+                if not ids:
+                    break
+                conn.execute(
                     "INSERT INTO messages_fts"
                     "(rowid, subject, sender, recipients, body_text) "
                     "SELECT id, subject, sender, recipients, body_text "
-                    "FROM messages WHERE id > ? ORDER BY id LIMIT 1000",
-                    (last_id,))
+                    "FROM messages WHERE id > ? AND id <= ?",
+                    (last_id, ids[-1]))
                 conn.commit()
-                if cur.rowcount < 1000:
+                last_id = ids[-1]
+                if len(ids) < 1000:
                     break
-                last_id = conn.execute(
-                    "SELECT MAX(rowid) FROM messages_fts").fetchone()[0]
             while True:
                 # Catch up mails scanned while refilling, plus any
                 # that arrived after their batch had passed.
@@ -1877,21 +2131,30 @@ class Store:
                     "INSERT INTO messages_fts"
                     "(rowid, subject, sender, recipients, body_text) "
                     "SELECT id, subject, sender, recipients, body_text "
-                    "FROM messages WHERE id NOT IN "
-                    "(SELECT rowid FROM messages_fts)")
+                    f"FROM messages WHERE id NOT IN ({indexed})")
                 conn.commit()
                 with self.lock:
-                    dirty = list(self._fts_dirty_ids)
-                    self._fts_dirty_ids.clear()
+                    dirty = dict(self._fts_dirty)
+                    self._fts_dirty.clear()
                     if not dirty:
                         self._fts_rebuilding = False
                         self.fts_trigram = self._fts_trigram_capable
                         self._search_cache.clear()
                         break
-                for message_id in dirty:
-                    conn.execute(
-                        "DELETE FROM messages_fts WHERE rowid = ?",
-                        (message_id,))
+                for message_id, old in dirty.items():
+                    if old is not None:
+                        # Remove the terms indexed from the old
+                        # values; a plain DELETE would read the
+                        # already-updated content row and miss them.
+                        conn.execute(
+                            "INSERT INTO messages_fts(messages_fts, rowid, "
+                            "subject, sender, recipients, body_text) "
+                            "VALUES ('delete', ?, ?, ?, ?, ?)",
+                            (message_id, *old))
+                    else:
+                        conn.execute(
+                            "DELETE FROM messages_fts WHERE rowid = ?",
+                            (message_id,))
                     conn.execute(
                         "INSERT INTO messages_fts"
                         "(rowid, subject, sender, recipients, body_text) "
@@ -2158,6 +2421,9 @@ class Store:
                 (started if not errors else source.last_scan_at,
                  result, source.id))
             self.conn.commit()
+        # A scan can grow the -wal file by a lot; fold it back now
+        # instead of leaving it until the next checkpoint.
+        self.checkpoint_wal()
         return {"source": source.name, "found": found, "new": new_messages,
                 "updated": updated, "missing_locations": missing, "errors": errors}
 
@@ -2198,9 +2464,8 @@ class Store:
                     row = self.conn.execute(
                         "SELECT * FROM messages WHERE identity_key = ?",
                         (identity,)).fetchone()
-        snippet = re.sub(r"\s+", " ", parsed.body_text)[:200]
         attachments_json = json.dumps(parsed.attachments, ensure_ascii=False)
-        headers_json = json.dumps(parsed.headers, ensure_ascii=False)
+        headers_json = encode_headers(parsed.headers)
         if row is None:
             # A thread manually merged into another case keeps an alias
             # so later mail in that thread joins the merged case
@@ -2235,7 +2500,7 @@ class Store:
                 (identity, parsed.message_id, content_hash, case_id, parsed.subject,
                  parsed.sender, parsed.recipients, parsed.to, parsed.cc,
                  headers_json, parsed.date_iso, parsed.body_text,
-                 snippet, attachments_json, now_iso(), now_iso()))
+                 '', attachments_json, now_iso(), now_iso()))
             message_id = int(cur.lastrowid)
             self._fts_upsert(message_id, parsed)
             set_status = self._apply_tag_rules_to_case(
@@ -2274,22 +2539,32 @@ class Store:
             """,
             (content_hash, parsed.subject, parsed.sender, parsed.recipients,
              parsed.to, parsed.cc, headers_json,
-             parsed.date_iso, parsed.body_text, snippet, attachments_json,
+             parsed.date_iso, parsed.body_text, '', attachments_json,
              now_iso(), message_id))
         if changed:
-            self._fts_upsert(message_id, parsed)
+            self._fts_upsert(
+                message_id, parsed,
+                old=(row["subject"], row["sender"], row["recipients"],
+                     row["body_text"]))
         self._sync_case_title(int(row["case_id"]))
         return message_id, False
 
-    def _fts_upsert(self, message_id: int, parsed: ParsedMail) -> None:
+    def _fts_upsert(self, message_id: int, parsed: ParsedMail,
+                    old: tuple | None = None) -> None:
         if not self.fts:
             return
         if self._fts_rebuilding:
             # The background refill owns the index right now; it
-            # re-indexes these ids when it catches up.
-            self._fts_dirty_ids.add(message_id)
+            # re-indexes these ids when it catches up.  Keep the
+            # first old values seen: those are what may be indexed.
+            if message_id not in self._fts_dirty:
+                self._fts_dirty[message_id] = old
             return
-        self.conn.execute("DELETE FROM messages_fts WHERE rowid = ?", (message_id,))
+        if old is not None:
+            self.conn.execute(
+                "INSERT INTO messages_fts(messages_fts, rowid, subject, "
+                "sender, recipients, body_text) "
+                "VALUES ('delete', ?, ?, ?, ?, ?)", (message_id, *old))
         self.conn.execute(
             "INSERT INTO messages_fts(rowid, subject, sender, recipients, body_text) "
             "VALUES (?, ?, ?, ?, ?)",
@@ -2297,7 +2572,33 @@ class Store:
              parsed.body_text))
 
     # -- queries ------------------------------------------------------------
+    def _cached(self, key, compute):
+        """Aggregate cache; caller holds the lock.  Any write since
+        the entries were stored (total_changes moved) drops them."""
+        if self.conn.in_transaction:
+            # Mid-scan batch or another uncommitted write: the state
+            # may still roll back without total_changes moving, so
+            # do not store it.
+            return compute()
+        changes = self.conn.total_changes
+        if changes != self._agg_cache_changes:
+            self._agg_cache.clear()
+            self._agg_cache_changes = changes
+        if key not in self._agg_cache:
+            if len(self._agg_cache) > 64:
+                self._agg_cache.clear()
+            self._agg_cache[key] = compute()
+        return self._agg_cache[key]
+
     def stats(self) -> dict:
+        with self.lock:
+            # Overdue depends on the calendar day, so the day is
+            # part of the key even when nothing was written.
+            return dict(self._cached(
+                ("stats", datetime.now().date().isoformat()),
+                self._stats_uncached))
+
+    def _stats_uncached(self) -> dict:
         with self.lock:
             row = self.conn.execute(
                 "SELECT COUNT(*) AS cases, "
@@ -2341,22 +2642,40 @@ class Store:
         if date_from or date_to:
             # Cases with at least one mail in the range. date_iso is UTC;
             # compare by calendar date with a day of slack on both ends.
-            conds, dparams = [], []
-            if date_from:
-                conds.append("date(m.date_iso) >= date(?, '-1 day')")
-                dparams.append(date_from)
-            if date_to:
-                conds.append("date(m.date_iso) <= date(?, '+1 day')")
-                dparams.append(date_to)
+            # The bounds are precomputed as ISO strings so the
+            # comparison is a plain range on date_iso and the
+            # (case_id, date_iso) index can seek instead of evaluating
+            # date() for every mail of every case.  date_iso is stored
+            # as a UTC ISO timestamp, so string order is time order;
+            # the empty string (unknown date) never matches, as with
+            # date('') being NULL.
+            conds, dparams = ["m.date_iso <> ''"], []
+            try:
+                if date_from:
+                    conds.append("m.date_iso >= ?")
+                    dparams.append((date.fromisoformat(date_from)
+                                    - timedelta(days=1)).isoformat())
+                if date_to:
+                    conds.append("m.date_iso < ?")
+                    dparams.append((date.fromisoformat(date_to)
+                                    + timedelta(days=2)).isoformat())
+            except ValueError:
+                # An unparseable bound matched nothing before
+                # (date(?) was NULL); keep that.
+                return None, []
             clauses.append(
                 "EXISTS (SELECT 1 FROM messages m WHERE m.case_id = c.id AND "
                 + " AND ".join(conds) + ")")
             params.extend(dparams)
         if tag:
             with self.lock:
-                tagged = [int(r[0]) for r in self.conn.execute(
-                    "SELECT id, tags FROM cases WHERE tags <> ''").fetchall()
-                    if tag in parse_tags(r[1])]
+                # Count and list both build the condition; share the
+                # tagged-id scan between them (and across requests
+                # until something is written).
+                tagged = self._cached(("tag_ids", tag), lambda: [
+                    int(r[0]) for r in self.conn.execute(
+                        "SELECT id, tags FROM cases WHERE tags <> ''"
+                    ).fetchall() if tag in parse_tags(r[1])])
             if not tagged:
                 return None, []
             clauses.append(
@@ -2529,6 +2848,21 @@ class Store:
                     only_missing: bool = False, query_field: str = "all",
                     query_regex: bool = False, date_from: str = "",
                     date_to: str = "", tag: str = "") -> int:
+        # The count scans every case against the conditions (the
+        # default date range alone makes it an EXISTS per case),
+        # while the list itself stops after one page.  Cache it
+        # until the next write; see _cached.
+        key = ("count", query, status, source_id, folder, only_new,
+               only_missing, query_field, query_regex, date_from,
+               date_to, tag)
+        with self.lock:
+            return self._cached(key, lambda: self._count_cases_uncached(
+                query, status, source_id, folder, only_new, only_missing,
+                query_field, query_regex, date_from, date_to, tag))
+
+    def _count_cases_uncached(self, query, status, source_id, folder,
+                              only_new, only_missing, query_field,
+                              query_regex, date_from, date_to, tag) -> int:
         where, params = self._case_where(query, status, source_id, folder,
                                          only_new, only_missing,
                                          query_field, query_regex,
@@ -2574,8 +2908,6 @@ class Store:
                    (SELECT COUNT(*) FROM messages m WHERE m.case_id = c.id) AS message_count,
                    (SELECT m.sender FROM messages m WHERE m.case_id = c.id
                     ORDER BY m.date_iso DESC LIMIT 1) AS last_sender,
-                   (SELECT m.snippet FROM messages m WHERE m.case_id = c.id
-                    ORDER BY m.date_iso DESC LIMIT 1) AS last_snippet,
                    (SELECT substr(m.body_text, 1, 2000) FROM messages m
                     WHERE m.case_id = c.id
                     ORDER BY m.date_iso DESC, m.id DESC LIMIT 1) AS last_body,
@@ -2793,10 +3125,15 @@ class Store:
 
     # -- settings ---------------------------------------------------------
     def get_setting(self, key: str, default: str = "") -> str:
+        # Every page reads several settings; load them once and
+        # keep the copy current in set_setting.  This process is
+        # the only writer.
         with self.lock:
-            row = self.conn.execute(
-                "SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
-            return row[0] if row else default
+            if self._settings_cache is None:
+                self._settings_cache = {
+                    r[0]: r[1] for r in self.conn.execute(
+                        "SELECT key, value FROM settings")}
+            return self._settings_cache.get(key, default)
 
     def set_setting(self, key: str, value: str) -> None:
         with self.lock:
@@ -2805,6 +3142,8 @@ class Store:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (key, value))
             self.conn.commit()
+            if self._settings_cache is not None:
+                self._settings_cache[key] = value
 
     # -- bulk status updates ----------------------------------------------
     def clear_new_flag(self, case_id: int) -> None:
@@ -2890,7 +3229,21 @@ class Store:
         self.conn.execute(
             f"DELETE FROM locations WHERE message_id IN ({placeholders})",
             ids)
-        if self.fts:
+        if self.fts and self._fts_rebuilding:
+            # The refill thread owns the index; hand it the old
+            # values so it can remove these documents when it
+            # catches up (the content rows are about to disappear,
+            # and an external-content index cannot reconstruct the
+            # indexed terms without them).
+            for r in self.conn.execute(
+                    f"SELECT id, subject, sender, recipients, body_text "
+                    f"FROM messages WHERE id IN ({placeholders})", ids):
+                if int(r[0]) not in self._fts_dirty:
+                    self._fts_dirty[int(r[0])] = (
+                        r[1], r[2], r[3], r[4])
+        elif self.fts:
+            # Before the content rows go: a plain DELETE on an
+            # external-content index reads the old values from them.
             try:
                 self.conn.execute(
                     f"DELETE FROM messages_fts WHERE rowid IN ({placeholders})",
@@ -2976,6 +3329,11 @@ class Store:
     def all_tags(self) -> list[str]:
         """Every tag in use on a case or named by an auto-tag rule."""
         with self.lock:
+            return list(self._cached(("all_tags",),
+                                     self._all_tags_uncached))
+
+    def _all_tags_uncached(self) -> list[str]:
+        with self.lock:
             tags: list[str] = []
             # Untagged cases are usually the majority; let SQL skip
             # them and collapse identical tag strings before parsing.
@@ -2988,6 +3346,11 @@ class Store:
             return sorted(set(tags))
 
     def tag_counts(self) -> list[tuple[str, int]]:
+        with self.lock:
+            return list(self._cached(("tag_counts",),
+                                     self._tag_counts_uncached))
+
+    def _tag_counts_uncached(self) -> list[tuple[str, int]]:
         counts: dict[str, int] = {}
         with self.lock:
             for value, count in self.conn.execute(
@@ -2999,6 +3362,13 @@ class Store:
 
     def tag_status_counts(self, tags: list[str]) -> dict:
         """Per tag: (cases with status 未対応, all cases)."""
+        with self.lock:
+            cached = self._cached(
+                ("tag_status_counts", tuple(tags)),
+                lambda: self._tag_status_counts_uncached(tags))
+            return {tag: list(pair) for tag, pair in cached.items()}
+
+    def _tag_status_counts_uncached(self, tags: list[str]) -> dict:
         result = {tag: [0, 0] for tag in tags}
         if not tags:
             return result
@@ -3385,10 +3755,7 @@ class Store:
                     by_message_id.setdefault(m["message_id"], i)
             root_owner = {}
             for i, m in enumerate(messages):
-                try:
-                    pairs = json.loads(m["headers_json"] or "[]")
-                except ValueError:
-                    pairs = []
+                pairs = decode_headers(m["headers_json"])
                 refs = []
                 for name, value in pairs:
                     if name.lower() in ("references", "in-reply-to"):
@@ -3465,7 +3832,7 @@ body{font-family:"Segoe UI","Hiragino Sans","Noto Sans JP",sans-serif;margin:0;
 header{background:var(--accent);color:#fff;padding:10px 18px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
 header a{color:#fff;text-decoration:none;font-weight:600}
 header nav a{font-weight:400;opacity:.9}
-main{max-width:1160px;margin:18px auto;padding:0 14px 40px}
+main{width:min(96vw,1800px);margin:18px auto;padding:0 14px 40px}
 .card{background:#fff;border:1px solid #dde2ea;border-radius:8px;padding:14px 16px;margin-bottom:14px}
 table{width:100%;border-collapse:collapse;background:#fff;table-layout:auto}
 th,td{border-bottom:1px solid #e5e9f0;padding:8px;text-align:left;vertical-align:top;font-size:14px;overflow-wrap:anywhere;word-break:break-word}
@@ -3496,10 +3863,21 @@ button.due-clear{padding:2px 8px;font-size:12px;margin-left:4px}
 form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
 label{font-size:13px;color:#3c4657}
 td.date,th.date{white-space:nowrap;min-width:115px}
+table.cases th.col-title,table.cases td.col-title{width:30%;min-width:min(260px,30vw)}
+table.cases th.col-sender,table.cases td.col-sender{width:20%;min-width:min(240px,28vw)}
+table.cases th.col-snippet,table.cases td.col-snippet{width:16%}
+table.cases th.col-status,table.cases td.col-status,
+table.cases th.col-priority,table.cases td.col-priority,
+table.cases th.col-count,table.cases td.col-count{width:1%;white-space:nowrap}
 table.sources{table-layout:fixed}
 table.sources td input,table.sources td textarea{max-width:100%}
 table.sources td button{margin:2px 2px 2px 0;white-space:nowrap}
 details.quote{margin:6px 0}details.quote summary{cursor:pointer;color:#5a6577;font-size:13px;background:#eef2f8;border:1px solid #dde2ea;border-radius:6px;padding:6px 10px}
+details.maint-help{display:inline-block;vertical-align:middle;margin-left:6px}
+details.maint-help summary{cursor:pointer;list-style:none;color:var(--accent);font-size:18px;line-height:1;padding:4px}
+details.maint-help summary::-webkit-details-marker{display:none}
+details.maint-help>div{margin-top:8px;max-width:560px;line-height:1.6}
+details.maint-help ul{margin:4px 0;padding-left:20px}
 """
 
 
@@ -3666,6 +4044,8 @@ class App:
                            "found": 0, "total": None, "percent": None, "elapsed": 0,
                            "elapsed_text": "0秒"}
         self.scan_lock = threading.Lock()
+        self.maint_state = {"running": False, "message": "",
+                            "elapsed": 0, "elapsed_text": "0秒"}
         self._auto_scan_last = time.monotonic()
         self._auto_scan_thread = None
 
@@ -3709,7 +4089,7 @@ class App:
 
     def start_scan(self, source_id: int = 0, quick: bool = False) -> bool:
         with self.scan_lock:
-            if self.scan_state["running"]:
+            if self.scan_state["running"] or self.maint_state["running"]:
                 return False
             self.scan_state = {"running": True, "message": "スキャン中...",
                                "source": "", "found": 0, "total": None, "percent": None,
@@ -3754,6 +4134,37 @@ class App:
                                    "elapsed": int(time.time() - started),
                                    "elapsed_text": format_elapsed(
                                        int(time.time() - started))}
+
+        threading.Thread(target=run, daemon=True).start()
+        return True
+
+    def start_maintenance(self) -> bool:
+        """Run DB optimization in the background (it can take minutes
+        on a large mailbox, and holds the store lock throughout, so
+        scans and edits wait until it finishes)."""
+        with self.scan_lock:
+            if self.maint_state["running"] or self.scan_state["running"]:
+                return False
+            self.maint_state = {"running": True,
+                                "message": "データベースを最適化中...",
+                                "elapsed": 0, "elapsed_text": "0秒"}
+        started = time.time()
+
+        def run():
+            try:
+                result = self.store.optimize_db()
+                before = result["before"]["db_bytes"]
+                after = result["after"]["db_bytes"]
+                message = (f"最適化が終わりました: {fmt_bytes(before)} "
+                           f"から {fmt_bytes(after)} になりました")
+            except Exception as exc:  # surfaced in the UI
+                message = f"最適化に失敗しました: {exc}"
+            with self.scan_lock:
+                self.maint_state = {
+                    "running": False, "message": message,
+                    "elapsed": int(time.time() - started),
+                    "elapsed_text": format_elapsed(
+                        int(time.time() - started))}
 
         threading.Thread(target=run, daemon=True).start()
         return True
@@ -3894,8 +4305,10 @@ def make_handler(app: App):
                 self.view_sources(params)
             elif path == "/access":
                 self.view_access(params)
-            elif path == "/api/scan-status":
-                data = json.dumps(app.scan_state, ensure_ascii=False).encode("utf-8")
+            elif path in ("/api/scan-status", "/api/maintenance-status"):
+                state = (app.scan_state if path == "/api/scan-status"
+                         else app.maint_state)
+                data = json.dumps(state, ensure_ascii=False).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(data)))
@@ -4155,7 +4568,7 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
                     tip = (f" data-tip='{html.escape(body, quote=True)}'"
                            if body else "")
                     return (f"<span class='snippet'{tip}>"
-                            f"{esc(case['last_snippet'] or '')}</span>")
+                            f"{esc(snippet_from_body(body))}</span>")
                 return ""
 
             date_q = ""
@@ -4167,9 +4580,9 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
             rows = []
             for case in cases:
                 tds = "".join(
-                    f"<td class='date'>{cell(case, key)}</td>"
+                    f"<td class='date col-{key}'>{cell(case, key)}</td>"
                     if key in ("last_date", "due")
-                    else f"<td>{cell(case, key)}</td>"
+                    else f"<td class='col-{key}'>{cell(case, key)}</td>"
                     for key in columns)
                 row_class = " class='done'" if case["status"] == "完了" else ""
                 shown_title, title_tip = case_title(case, title_mode)
@@ -4179,23 +4592,23 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
                 rows.append(
                     f"<tr{row_class}><td><input type='checkbox' name='case_id' "
                     f"value='{case['id']}'></td>"
-                    f"<td><a href='/case/{case['id']}{date_q}' "
+                    f"<td class='col-title'><a href='/case/{case['id']}{date_q}' "
                     f"title='{esc(title_tip)}'><strong>"
                     f"{esc(shown_title)}</strong></a>"
                     + (f"<br>{tag_badges}" if tag_badges else "")
                     + f"</td>{tds}</tr>")
             def header_cell(key):
                 if key == "due":
-                    return f"<th class='date'>{LIST_COLUMNS[key]}</th>"
+                    return f"<th class='date col-due'>{LIST_COLUMNS[key]}</th>"
                 if key != "last_date":
-                    return f"<th>{LIST_COLUMNS[key]}</th>"
+                    return f"<th class='col-{key}'>{LIST_COLUMNS[key]}</th>"
                 next_sort = "last_asc" if sort == "last_desc" else "last_desc"
                 arrow = {"last_desc": " ▼", "last_asc": " ▲"}.get(sort, "")
                 q = dict(params)
                 q["sort"] = next_sort
                 q.pop("page", None)
                 href = "/?" + urllib.parse.urlencode(q)
-                return (f"<th class='date'><a href='{href}' "
+                return (f"<th class='date col-last_date'><a href='{href}' "
                         f"title='クリックで並び替え'>"
                         f"{LIST_COLUMNS[key]}{arrow}</a></th>")
 
@@ -4377,7 +4790,7 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
   </div>
  </div>
 {top_tags_html}
-<table><tr><th><input type="checkbox" onclick="document.querySelectorAll('input[name=case_id]').forEach(c=>c.checked=this.checked)"></th><th>案件</th>{header_cells}</tr>
+<table class="cases"><tr><th><input type="checkbox" onclick="document.querySelectorAll('input[name=case_id]').forEach(c=>c.checked=this.checked)"></th><th class="col-title">案件</th>{header_cells}</tr>
 {''.join(rows) if rows else f'<tr><td colspan="{colspan}">案件がありません。メールソースを追加してスキャンしてください。</td></tr>'}
 </table>
 </form>
@@ -4637,10 +5050,7 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
                         f"日時: {esc(format_date(message['date_iso']))}")
                 if "locations" in headers:
                     header_lines.append(f"保存場所: {location_text}")
-                try:
-                    header_pairs = json.loads(message["headers_json"] or "[]")
-                except ValueError:
-                    header_pairs = []
+                header_pairs = decode_headers(message["headers_json"])
                 if not header_pairs and parsed_raw is not None:
                     header_pairs = parsed_raw.headers
                 if header_pairs:
@@ -4894,8 +5304,53 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
                 "<table style='margin-top:10px'><tr><th>ソース</th>"
                 "<th>ディレクトリ</th><th>原本なし</th><th></th></tr>"
                 + missing_rows + "</table>") if missing_rows else ""
+            info = store.db_info()
+            breakdown_html = ""
+            if info["breakdown"]:
+                breakdown_html = (
+                    "<br>内訳の大きい順: " + " / ".join(
+                        f"{esc(name)} {fmt_bytes(size)}"
+                        for name, size in info["breakdown"]))
+            maint_note = ""
+            if app.maint_state["message"]:
+                maint_note = (f"<div class='card' id='maint-note'>"
+                              f"{esc(app.maint_state['message'])}</div>")
+            maint_form = ""
+            if self.is_loopback_client():
+                maint_form = f"""
+<form method="post" action="/maintenance/optimize" style="margin-top:8px"
+ onsubmit="return confirm('データベースを最適化します。容量が大きい場合は数分かかり、その間スキャンや編集は待たされます。実行前に data フォルダのバックアップをおすすめします。よろしいですか?')">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ <button type="submit" class="sub">データベースを最適化</button>
+ <details class="maint-help"><summary title="押す目安" aria-label="最適化ボタンを押す目安">ⓘ</summary>
+ <div class="small">押す目安: 日常的に押すものではありません。
+ 次のようなときに押してください。
+ <ul>
+ <li>バージョン更新の移行や大きな再スキャンの後</li>
+ <li>原本なしメールの大量削除やソース削除の後</li>
+ <li>削除済みデータの残り領域がデータベースの1割を超えたとき</li>
+ <li>ファイルが膨らんだ、重くなったと感じたとき</li>
+ </ul>
+ 通常のスキャンのたびに押す必要はありません。</div>
+ </details>
+</form>"""
+            maint_card = f"""
+<div class="card"><h3 style="margin-top:0">データベース容量</h3>
+<p class="small">データベース {fmt_bytes(info['db_bytes'])} /
+WALファイル {fmt_bytes(info['wal_bytes'])} /
+削除済みデータの残り領域 {fmt_bytes(info['freelist_bytes'])}
+({fmt_num(info['freelist_pages'])} ページ × {fmt_num(info['page_size'])} bytes)
+{breakdown_html}</p>
+<p class="small">最適化は全文検索インデックスの断片化を解消し、
+削除済みデータの残り領域を回収してファイル自体を小さくします。実行中はスキャンや編集が
+待たされ、容量が大きい場合は数分かかることがあります。
+一時的にデータベースと同程度のディスクの空き容量が必要です。
+実行前と、バージョン更新直後の初回起動前には、
+data フォルダごとのバックアップをおすすめします。</p>
+{maint_form}
+</div>"""
             content = f"""
-{msg_note}{scan_note}
+{msg_note}{scan_note}{maint_note}{maint_card}
 <div class="card"><h3 style="margin-top:0">定期クイックスキャン</h3>
 <form method="post" action="/settings/auto-quick-scan">
  <input type="hidden" name="csrf" value="{app.csrf}">
@@ -4949,6 +5404,16 @@ async function poll(){{
   else if (s.message) {{ location.reload(); }}
 }}
 if ({'true' if app.scan_state['running'] else 'false'}) poll();
+async function pollMaint(){{
+  const r = await fetch('/api/maintenance-status'); const s = await r.json();
+  const note = document.getElementById('maint-note');
+  if (s.running) {{
+    if (note) note.textContent = s.message;
+    setTimeout(pollMaint, 2000);
+  }}
+  else if (s.message) {{ location.reload(); }}
+}}
+if ({'true' if app.maint_state['running'] else 'false'}) pollMaint();
 </script>"""
             self.send_html(self.page("メールソース", content))
 
@@ -5062,6 +5527,15 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
                 app.start_scan(int(form.get("source_id") or 0),
                                quick=form.get("quick") == "1")
                 self.redirect("/sources")
+            elif path == "/maintenance/optimize":
+                if not self.is_loopback_client():
+                    self.send_html(self.page("エラー", "<div class='card'>この操作はこのPCからだけできます。</div>"), 403)
+                    return
+                if not app.start_maintenance():
+                    self.redirect("/sources?msg=" + urllib.parse.quote(
+                        "スキャンまたは最適化の実行中です。終わってから実行してください"))
+                else:
+                    self.redirect("/sources")
             elif path == "/sources/add":
                 try:
                     store.add_source(form.get("name", ""), form.get("type", ""),
@@ -5600,6 +6074,7 @@ def serve(store: Store, port: int, open_browser: bool = False,
         print("\n終了しました。")
     finally:
         server.server_close()
+        store.checkpoint_wal()
 
 
 # --------------------------------------------------------------------------
