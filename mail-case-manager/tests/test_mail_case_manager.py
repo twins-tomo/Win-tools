@@ -713,7 +713,7 @@ class MailCaseManagerTest(unittest.TestCase):
                                      "header_value": "x"})
         message = self.store.case_messages(
             self.store.list_cases()[0]["id"])[0]
-        pairs = dict(json.loads(message["headers_json"]))
+        pairs = dict(mcm.decode_headers(message["headers_json"]))
         self.assertIn("X-Mailer", pairs)
 
 
@@ -904,6 +904,62 @@ class MailCaseManagerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.add_tag_rule_cond("x", mcm.cond_from_form({}))
 
+    def test_list_aggregates_refresh_after_writes(self):
+        # count/stats/tag tallies are cached between writes for a
+        # fast return to the list; every write must refresh them.
+        mailbox, _inbox = self._mailbox_with([
+            make_mail("a1@example.jp", "依頼A", "本文A",
+                      date="Mon, 7 Dec 2026 10:00:00 +0900"),
+            make_mail("b1@example.jp", "依頼B", "本文B",
+                      date="Tue, 8 Dec 2026 10:00:00 +0900"),
+        ])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        self.assertEqual(self.store.count_cases(status="未対応"), 2)
+        self.assertEqual(self.store.stats()["open_cases"], 2)
+        self.assertEqual(self.store.all_tags(), [])
+        self.assertEqual(
+            self.store.tag_status_counts(["重要"])["重要"], [0, 0])
+        ids = [c["id"] for c in self.store.list_cases()]
+        self.store.bulk_update_tags(ids, ["重要"])
+        self.store.bulk_update_status([ids[0]], "完了")
+        self.assertEqual(self.store.count_cases(status="未対応"), 1)
+        self.assertEqual(self.store.stats()["open_cases"], 1)
+        self.assertEqual(self.store.all_tags(), ["重要"])
+        self.assertEqual(
+            self.store.tag_status_counts(["重要"])["重要"], [1, 2])
+        self.assertEqual(self.store.count_cases(tag="重要"), 2)
+        self.store.bulk_update_tags(ids, ["重要"], remove=True)
+        self.assertEqual(self.store.count_cases(tag="重要"), 0)
+        self.assertEqual(self.store.all_tags(), [])
+
+    def test_date_range_boundaries_and_settings_cache(self):
+        mailbox, _inbox = self._mailbox_with([
+            # 2026-12-07 01:00 UTC.
+            make_mail("a1@example.jp", "依頼A", "本文A",
+                      date="Mon, 7 Dec 2026 10:00:00 +0900"),
+        ])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        # A day of slack on both ends, as before.
+        self.assertEqual(self.store.count_cases(
+            date_from="2026-12-08", date_to="2026-12-08"), 1)
+        self.assertEqual(self.store.count_cases(
+            date_from="2026-12-09"), 0)
+        self.assertEqual(self.store.count_cases(
+            date_to="2026-12-05"), 0)
+        self.assertEqual(self.store.count_cases(
+            date_to="2026-12-06"), 1)
+        self.assertEqual(len(self.store.list_cases(
+            date_from="2026-12-08", date_to="2026-12-08")), 1)
+        # Unparseable bounds match nothing, as before.
+        self.assertEqual(self.store.count_cases(date_from="x"), 0)
+        self.assertEqual(self.store.list_cases(date_from="x"), [])
+        self.store.set_setting("page_size", "50")
+        self.assertEqual(self.store.get_setting("page_size"), "50")
+        self.store.set_setting("page_size", "20")
+        self.assertEqual(self.store.get_setting("page_size"), "20")
+
     def test_tag_status_counts(self):
         mailbox, inbox = self._mailbox_with([
             make_mail("t1@example.jp", "依頼1", "本文"),
@@ -1090,6 +1146,12 @@ class MailCaseManagerTest(unittest.TestCase):
         status, _headers, body = request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn("HTTP依頼", body)
+        # Layout stretches with the window; sender column gets a
+        # generous share of the extra width.
+        self.assertIn("width:min(96vw,1800px)", body)
+        self.assertIn("table.cases th.col-sender", body)
+        self.assertIn("class='col-sender'", body)
+        self.assertIn('class="cases"', body)
         csrf = re.search(r'name="csrf" value="([0-9a-f]+)"', body).group(1)
 
         # DNS rebinding: foreign Host, or right host on a wrong port.
@@ -1130,6 +1192,15 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertTrue(
             headers.get("Content-Disposition", "").startswith("inline"))
         self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+
+        # Sources page: optimize help icon and clearer capacity labels.
+        status, _headers, body = request("GET", "/sources")
+        self.assertEqual(status, 200)
+        self.assertIn("ⓘ", body)
+        self.assertIn("押す目安", body)
+        self.assertIn("削除済みデータの残り領域", body)
+        self.assertIn("ディスクの空き容量", body)
+        self.assertNotIn("空き領域", body)
 
     def test_case_title_follows_repaired_subject(self):
         # First import under a garbled subject, as happened with raw
@@ -1355,6 +1426,133 @@ class CharsetDetectionTest(unittest.TestCase):
             self.assertEqual(parsed.subject, "会議のお知らせ", enc)
             self.assertEqual(parsed.sender, "山田 <y@example.jp>", enc)
             self.assertEqual(parsed.body_text, "本文です。", enc)
+
+
+class StorageReductionTest(unittest.TestCase):
+    def _mailbox(self, root):
+        mailbox = root / "sylpheed"
+        inbox = mailbox / "inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "1").write_bytes(make_mail(
+            "s1@example.jp", "請求書の件", "請求金額は一万円です。\n二行目です。",
+            extra_headers=["X-Mailer: TestMailer 1.0"]))
+        (inbox / "2").write_bytes(make_mail(
+            "s2@example.jp", "別の件", "関係ない本文です。"))
+        return mailbox, inbox
+
+    def test_external_fts_migration_update_and_delete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mailbox, inbox = self._mailbox(root)
+            store = mcm.Store(root / "data")
+            source = store.get_source(
+                store.add_source("sylpheed", "sylpheed", str(mailbox)))
+            store.scan_source(source)
+            self.assertTrue(store._fts_external)
+            # Simulate a pre-v0.8.7 index that stores its own copy
+            # of every indexed column.
+            with store.lock:
+                store.conn.execute("DROP TABLE messages_fts")
+                store.conn.execute(
+                    "CREATE VIRTUAL TABLE messages_fts USING fts5("
+                    "subject, sender, recipients, body_text, "
+                    "tokenize='trigram')")
+                store.conn.execute(
+                    "INSERT INTO messages_fts(rowid, subject, sender, "
+                    "recipients, body_text) SELECT id, subject, sender, "
+                    "recipients, body_text FROM messages")
+                store.conn.commit()
+            store.conn.close()
+            store = mcm.Store(root / "data")
+            self.assertTrue(store.wait_fts_rebuild(timeout=10))
+            self.assertTrue(store._fts_external)
+            self.assertTrue(store.fts_trigram)
+            names = {r[0] for r in store.conn.execute(
+                "SELECT name FROM sqlite_master")}
+            self.assertNotIn("messages_fts_content", names)
+            self.assertEqual(len(store.list_cases(
+                "請求金額", query_field="body")), 1)
+            self.assertEqual(len(store.list_cases(
+                "me@example", query_field="recipients")), 2)
+            # Body change on rescan: new terms hit, old terms miss.
+            (inbox / "1").write_bytes(make_mail(
+                "s1@example.jp", "請求書の件", "領収書を送ります。",
+                extra_headers=["X-Mailer: TestMailer 1.0"]))
+            store.scan_source(store.get_source(source.id))
+            self.assertEqual(len(store.list_cases(
+                "領収書", query_field="body")), 1)
+            self.assertEqual(len(store.list_cases(
+                "請求金額", query_field="body")), 0)
+            # Deletion removes the document from the index too.
+            (inbox / "1").unlink()
+            store.scan_source(store.get_source(source.id))
+            self.assertEqual(store.delete_missing_messages(), (1, 1))
+            self.assertEqual(len(store.list_cases(
+                "領収書", query_field="body")), 0)
+            store.conn.close()
+
+    def test_headers_compressed_and_snippet_not_stored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mailbox, inbox = self._mailbox(root)
+            store = mcm.Store(root / "data")
+            source = store.get_source(
+                store.add_source("sylpheed", "sylpheed", str(mailbox)))
+            store.scan_source(source)
+            row = store.conn.execute(
+                "SELECT headers_json, snippet FROM messages "
+                "WHERE message_id = 's1@example.jp'").fetchone()
+            self.assertEqual(row["snippet"], "")
+            self.assertIsInstance(row["headers_json"], bytes)
+            pairs = dict(mcm.decode_headers(row["headers_json"]))
+            self.assertEqual(pairs["X-Mailer"], "TestMailer 1.0")
+            self.assertEqual(len(store.search_cases(
+                {"header_name": "X-Mailer",
+                 "header_value": "TestMailer"})), 1)
+            # Legacy plain-JSON headers and a stored snippet are
+            # migrated in the background on the next startup.
+            with store.lock:
+                store.conn.execute(
+                    "UPDATE messages SET headers_json = ?, "
+                    "snippet = '古い冒頭' WHERE message_id = 's1@example.jp'",
+                    (json.dumps([["X-Mailer", "TestMailer 1.0"]],
+                                ensure_ascii=False),))
+                store.conn.commit()
+            store.conn.close()
+            store = mcm.Store(root / "data")
+            self.assertTrue(store.wait_storage_migration(timeout=10))
+            row = store.conn.execute(
+                "SELECT headers_json, snippet FROM messages "
+                "WHERE message_id = 's1@example.jp'").fetchone()
+            self.assertEqual(row["snippet"], "")
+            self.assertIsInstance(row["headers_json"], bytes)
+            self.assertEqual(len(store.search_cases(
+                {"header_name": "X-Mailer",
+                 "header_value": "TestMailer"})), 1)
+            # The list preview is derived from the body instead.
+            case = store.list_cases("請求書")[0]
+            self.assertEqual(
+                mcm.snippet_from_body(case["last_body"]),
+                "請求金額は一万円です。 二行目です。")
+            store.conn.close()
+
+    def test_optimize_db_reclaims_and_keeps_search(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mailbox, inbox = self._mailbox(root)
+            store = mcm.Store(root / "data")
+            source = store.get_source(
+                store.add_source("sylpheed", "sylpheed", str(mailbox)))
+            store.scan_source(source)
+            self.assertTrue(store.wait_storage_migration(timeout=10))
+            info = store.db_info()
+            self.assertGreater(info["db_bytes"], 0)
+            self.assertIn("freelist_bytes", info)
+            result = store.optimize_db()
+            self.assertEqual(result["after"]["freelist_pages"], 0)
+            self.assertEqual(len(store.list_cases(
+                "請求金額", query_field="body")), 1)
+            store.conn.close()
 
 
 if __name__ == "__main__":
