@@ -54,7 +54,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.8.5"
+VERSION = "0.8.6"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -2246,6 +2246,7 @@ class Store:
                 "new_flag = CASE WHEN ? THEN 1 ELSE new_flag END WHERE id = ?",
                 (now_iso(), parsed.date_iso or "",
                  1 if case_had_messages and not set_status else 0, case_id))
+            self._sync_case_title(case_id)
             return message_id, True
         message_id = int(row["id"])
         changed = (row["content_hash"] != content_hash or
@@ -2259,7 +2260,9 @@ class Store:
                 and row["date_iso"] == parsed.date_iso \
                 and row["attachments_json"] == attachments_json:
             # Unchanged mail: rewriting the row (body included) on
-            # every rescan is wasted work.
+            # every rescan is wasted work. The case title can still
+            # be stale from before a subject repair, so sync it.
+            self._sync_case_title(int(row["case_id"]))
             return message_id, False
         self.conn.execute(
             """
@@ -2275,6 +2278,7 @@ class Store:
              now_iso(), message_id))
         if changed:
             self._fts_upsert(message_id, parsed)
+        self._sync_case_title(int(row["case_id"]))
         return message_id, False
 
     def _fts_upsert(self, message_id: int, parsed: ParsedMail) -> None:
@@ -2709,9 +2713,50 @@ class Store:
         return [int(r[0]) for r in rows]
 
     def get_case(self, case_id: int) -> sqlite3.Row | None:
+        # Include the first/latest message subjects so the detail page
+        # derives its heading from the messages like the list does.
+        # cases.title is fixed at creation time and can keep a garbled
+        # subject from an old import even after a rescan repaired the
+        # message subjects.
         with self.lock:
             return self.conn.execute(
-                "SELECT * FROM cases WHERE id = ?", (case_id,)).fetchone()
+                """
+                SELECT c.*,
+                       (SELECT mm.subject FROM messages mm
+                        WHERE mm.case_id = c.id
+                        ORDER BY mm.date_iso DESC, mm.id DESC LIMIT 1)
+                           AS latest_subject,
+                       (SELECT mm.subject FROM messages mm
+                        WHERE mm.case_id = c.id
+                        ORDER BY mm.date_iso ASC, mm.id ASC LIMIT 1)
+                           AS first_subject
+                FROM cases c WHERE c.id = ?
+                """, (case_id,)).fetchone()
+
+    def _sync_case_title(self, case_id: int) -> None:
+        """Keep cases.title following the oldest message subject.
+
+        The title is set when the case is created; without this, a
+        rescan that repairs a garbled subject (or an older mail
+        joining the thread) leaves the stored title stale.
+        """
+        row = self.conn.execute(
+            """
+            SELECT c.title,
+                   (SELECT mm.subject FROM messages mm
+                    WHERE mm.case_id = c.id
+                    ORDER BY mm.date_iso ASC, mm.id ASC LIMIT 1)
+                       AS first_subject
+            FROM cases c WHERE c.id = ?
+            """, (case_id,)).fetchone()
+        if row is None or not row["first_subject"]:
+            return
+        title = normalize_subject(row["first_subject"]) \
+            or row["first_subject"]
+        if title != row["title"]:
+            self.conn.execute(
+                "UPDATE cases SET title = ? WHERE id = ?",
+                (title, case_id))
 
     def case_messages(self, case_id: int) -> list[sqlite3.Row]:
         with self.lock:
@@ -3297,6 +3342,7 @@ class Store:
                 (status, priority, min(due_dates) if due_dates else None,
                  "\n\n".join(memos), format_tags(tags), new_flag,
                  last_message_at or None, now_iso(), target["id"]))
+            self._sync_case_title(int(target["id"]))
             self.conn.commit()
             self._search_cache.clear()
             return int(target["id"])
@@ -3380,7 +3426,9 @@ class Store:
                     "INSERT INTO cases(thread_key, title, status, priority, "
                     "due_date, tags, created_at, updated_at, "
                     "last_message_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (thread, first["subject"] or case["title"],
+                    (thread,
+                     normalize_subject(first["subject"] or "")
+                     or first["subject"] or case["title"],
                      case["status"] if case["status"] in STATUSES
                      else STATUSES[0],
                      case["priority"] if case["priority"] in PRIORITIES
@@ -3399,6 +3447,7 @@ class Store:
             self.conn.execute(
                 "UPDATE cases SET last_message_at = ?, updated_at = ? "
                 "WHERE id = ?", (remaining, now_iso(), case_id))
+            self._sync_case_title(case_id)
             self.conn.commit()
             self._search_cache.clear()
             return created
@@ -4484,6 +4533,11 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
             if case is None:
                 self.send_html(self.page("404", "<div class='card'>案件が見つかりません。</div>"), 404)
                 return
+            # Heading from the message subjects, like the list, so a
+            # stale cases.title (garbled at first import) does not
+            # linger here after a rescan repaired the subjects.
+            title_mode = store.get_setting("title_mode", "latest")
+            shown_title, title_tip = case_title(case, title_mode)
             fold_quotes = store.get_setting("fold_quotes", "1") == "1"
             saved_headers = store.get_setting(
                 "case_headers", ",".join(DEFAULT_CASE_HEADERS))
@@ -4642,7 +4696,7 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
                 for key, label in CASE_HEADERS.items())
             content = f"""
 <div class="card">
- <h2 style="margin-top:0">{esc(decode_encoded_words(case['title']))}</h2>
+ <h2 style="margin-top:0" title="{esc(title_tip)}">{esc(shown_title)}</h2>
  <form method="post" action="/case/{case_id}/update">
   <input type="hidden" name="csrf" value="{app.csrf}">
   <label>ステータス <select name="status">{status_options}</select></label>
@@ -4678,7 +4732,7 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
 </div>
 {range_note}
 {''.join(blocks)}"""
-            self.send_html(self.page(case["title"], content))
+            self.send_html(self.page(shown_title, content))
 
         def view_tags(self, params: dict):
             msg = params.get("msg", "")
