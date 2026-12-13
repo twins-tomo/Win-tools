@@ -1131,6 +1131,62 @@ class MailCaseManagerTest(unittest.TestCase):
             headers.get("Content-Disposition", "").startswith("inline"))
         self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
 
+    def test_case_title_follows_repaired_subject(self):
+        # First import under a garbled subject, as happened with raw
+        # Shift_JIS headers before the parser fix.
+        mailbox, inbox = self._mailbox_with([
+            make_mail("t1@example.jp", "garbled-title", "本文です"),
+        ])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        case = self.store.list_cases()[0]
+        self.assertEqual(case["title"], "garbled-title")
+
+        # Rescan after the subject parses correctly: the stored
+        # title follows the repaired oldest subject.
+        (inbox / "1").write_bytes(
+            make_mail("t1@example.jp", "会議のお知らせ", "本文です"))
+        self.store.scan_source(source)
+        self.assertEqual(
+            self.store.get_case(case["id"])["title"], "会議のお知らせ")
+
+        # Even when the message itself is unchanged (the subject was
+        # already repaired by an earlier rescan), a stale stored
+        # title is corrected on the next scan.
+        self.store.conn.execute(
+            "UPDATE cases SET title = 'garbled-title' WHERE id = ?",
+            (case["id"],))
+        self.store.conn.commit()
+        self.store.scan_source(source)
+        self.assertEqual(
+            self.store.get_case(case["id"])["title"], "会議のお知らせ")
+
+        # The detail page heading and page title come from the
+        # message subject, not from a stale stored title.
+        self.store.conn.execute(
+            "UPDATE cases SET title = 'garbled-title' WHERE id = ?",
+            (case["id"],))
+        self.store.conn.commit()
+        app = mcm.App(self.store)
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     mcm.make_handler(app))
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever,
+                                  daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request("GET", f"/case/{case['id']}")
+            response = conn.getresponse()
+            body = response.read().decode("utf-8", "replace")
+            self.assertEqual(response.status, 200)
+        finally:
+            conn.close()
+        self.assertIn("会議のお知らせ", body)
+        self.assertNotIn("garbled-title", body)
+
 
 class StatusAndDateTest(unittest.TestCase):
     def test_tag_rule_can_set_status(self):
@@ -1206,7 +1262,8 @@ class SplitCaseTest(unittest.TestCase):
             self.assertEqual(counts, [1, 2])
             titles = sorted(r[0] for r in store.conn.execute(
                 "SELECT title FROM cases"))
-            self.assertEqual(titles, ["件名C", "案件"])
+            # Stored titles follow each case's oldest subject.
+            self.assertEqual(titles, ["件名A", "件名C"])
             # Nothing left to split.
             self.assertEqual(store.split_case(cid), 0)
 
