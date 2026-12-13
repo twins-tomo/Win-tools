@@ -54,9 +54,19 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.8.3"
+VERSION = "0.8.5"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
+
+
+def status_rank(value) -> int:
+    """Sort rank of a status; unknown values sort last."""
+    return STATUSES.index(value) if value in STATUSES else len(STATUSES)
+
+
+def priority_rank(value) -> int:
+    """Sort rank of a priority; blank/unknown sort after 低."""
+    return PRIORITIES.index(value) if value in PRIORITIES else len(PRIORITIES)
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
 ACCENT_PRESETS = {
     "#23406b": "紺 (既定)",
@@ -427,7 +437,25 @@ def format_address_header(msg, name: str) -> str:
     backslash-quote, which showed up literally in the Cc line.
     Format from the parsed addresses instead."""
     raw_text = _raw_header_text(msg, name)
+    if raw_text is None:
+        for key, raw_value in msg.raw_items():
+            if key.lower() == name.lower():
+                raw_text = _decode_raw_header(raw_value)
+                break
     if raw_text is not None:
+        if ":" in raw_text.split("<")[0] and "@" not in raw_text.split(":")[0]:
+            # Group syntax: keep the raw text rather than dropping parts.
+            return raw_text.replace('\\"', '"')
+        parts = []
+        for display, spec in getaddresses([raw_text]):
+            display = clean_text(display).strip('"')
+            spec = clean_text(spec)
+            if display and spec:
+                parts.append(f"{display} <{spec}>")
+            elif spec or display:
+                parts.append(spec or display)
+        if parts:
+            return ", ".join(parts)
         return raw_text.replace('\\"', '"')
     value = msg.get(name)
     # A colon in the address can be parsed as group syntax and parts
@@ -630,13 +658,16 @@ def _part_text(part) -> str:
 
 def safe_filename(part) -> str:
     try:
-        return clean_text(part.get_filename())
+        return decode_encoded_words(clean_text(part.get_filename()))
     except Exception:
         return ""
 
 
 def parse_raw_mail(raw: bytes) -> ParsedMail:
-    msg = BytesParser(policy=policy.default).parsebytes(raw)
+    # compat32: policy.default re-parses every header through
+    # the header registry on each access, which dominates scan
+    # time.  Headers are decoded from their raw form instead.
+    msg = BytesParser(policy=policy.compat32).parsebytes(raw)
     parsed = ParsedMail()
     parsed.message_id = (extract_message_ids(safe_header_text(msg, "Message-ID")) or [""])[0]
     parsed.references = extract_message_ids(safe_header_text(msg, "References"))
@@ -683,7 +714,10 @@ def parse_raw_mail(raw: bytes) -> ParsedMail:
 
 
 def attachment_bytes_from_raw(raw: bytes, index: int) -> tuple[str, str, bytes] | None:
-    msg = BytesParser(policy=policy.default).parsebytes(raw)
+    # compat32: policy.default re-parses every header through
+    # the header registry on each access, which dominates scan
+    # time.  Headers are decoded from their raw form instead.
+    msg = BytesParser(policy=policy.compat32).parsebytes(raw)
     parts = list(msg.walk()) if msg.is_multipart() else [msg]
     attachments = []
     for part in parts:
@@ -995,11 +1029,16 @@ def becky_segment_to_raw(segment: bytes, folder_dir: Path) -> bytes:
             break
         if line.lower().startswith(b"x-becky-include:"):
             rel = line.split(b":", 1)[1].strip().decode("utf-8", "replace")
-            attach = folder_dir / "#Attach" / Path(rel.replace("\\", "/"))
-            try:
-                out.append(attach.read_bytes().rstrip(b"\r\n"))
-            except OSError:
-                pass  # attachment file missing; keep the rest of the mail
+            # The reference comes from mail content, so it must not be
+            # able to point outside #Attach (../ or an absolute path
+            # would import arbitrary local files as an attachment).
+            attach_root = (folder_dir / "#Attach").resolve()
+            attach = (attach_root / Path(rel.replace("\\", "/"))).resolve()
+            if attach != attach_root and attach_root in attach.parents:
+                try:
+                    out.append(attach.read_bytes().rstrip(b"\r\n"))
+                except OSError:
+                    pass  # attachment file missing; keep the rest
             continue
         if line.startswith(b".."):
             line = line[1:]
@@ -1509,6 +1548,15 @@ CREATE INDEX IF NOT EXISTS idx_messages_date ON messages(date_iso);
 CREATE INDEX IF NOT EXISTS idx_messages_case_date ON messages(case_id, date_iso);
 CREATE INDEX IF NOT EXISTS idx_cases_order ON cases(new_flag DESC, last_message_at DESC);
 CREATE INDEX IF NOT EXISTS idx_cases_status ON cases(status, last_message_at DESC);
+CREATE INDEX IF NOT EXISTS idx_cases_list_order ON cases(
+    new_flag DESC,
+    (CASE status WHEN '未対応' THEN 0 WHEN '対応中' THEN 1
+         WHEN '保留' THEN 2 ELSE 3 END),
+    (CASE priority WHEN '高' THEN 0 WHEN '中' THEN 1
+         WHEN '低' THEN 2 ELSE 3 END),
+    (COALESCE(due_date, '9999-12-31')),
+    last_message_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_cases_tags ON cases(tags) WHERE tags <> '';
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL DEFAULT ''
@@ -1645,6 +1693,14 @@ class Store:
         self.db_path = self.data_dir / "mail_cases.sqlite3"
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        # WAL + NORMAL synchronous: scans commit in batches, and a
+        # power loss can at worst lose the last batch, which the next
+        # scan re-imports.  Much faster than fsync per message.
+        try:
+            self.conn.execute("PRAGMA journal_mode = WAL")
+            self.conn.execute("PRAGMA synchronous = NORMAL")
+        except sqlite3.Error:
+            pass
         # Compiled-pattern cache: REGEXP/REGEXPI run once per row, so
         # recompiling (or even re-looking-up) the pattern each time is
         # measurable on a full scan.
@@ -1881,7 +1937,7 @@ class Store:
         new_path = (new_path or "").strip()
         if not new_path:
             raise ValueError("パスを指定してください")
-        with self.lock:
+        with self.lock, self.conn:
             row = self.conn.execute(
                 "SELECT name, path FROM sources WHERE id = ?",
                 (source_id,)).fetchone()
@@ -1930,7 +1986,7 @@ class Store:
             self.conn.commit()
 
     def delete_source(self, source_id: int) -> None:
-        with self.lock:
+        with self.lock, self.conn:
             self.conn.execute("DELETE FROM locations WHERE source_id = ?", (source_id,))
             self.conn.execute("DELETE FROM sources WHERE id = ?", (source_id,))
             self.conn.commit()
@@ -2021,10 +2077,14 @@ class Store:
                     parsed = item.parsed if item.parsed is not None else parse_raw_mail(item.raw or b"")
                     identity, thread, content_hash = identity_and_thread(parsed)
                     with self.lock:
+                        self.conn.execute("SAVEPOINT scan_item")
+                        container = str(item.locator.get("path", ""))
+                        locator_json = json.dumps(
+                            item.locator, ensure_ascii=False)
                         message_id, is_new = self._upsert_message(
                             identity, thread, content_hash, parsed,
-                            item.folder_path)
-                        container = str(item.locator.get("path", ""))
+                            item.folder_path, source_id=source.id,
+                            locator_json=locator_json)
                         self.conn.execute(
                             """
                             INSERT INTO locations(message_id, source_id, folder_path,
@@ -2036,10 +2096,20 @@ class Store:
                                           last_seen_at = excluded.last_seen_at
                             """,
                             (message_id, source.id, item.folder_path, container,
-                             json.dumps(item.locator, ensure_ascii=False), started))
-                        self.conn.commit()
+                             locator_json, started))
+                        self.conn.execute("RELEASE scan_item")
+                        # Commit in batches: committing (and fsyncing)
+                        # per message dominates scan time.
+                        if found % 200 == 199:
+                            self.conn.commit()
                 except Exception as exc:
                     # One broken message must not abort the whole scan.
+                    with self.lock:
+                        try:
+                            self.conn.execute("ROLLBACK TO scan_item")
+                            self.conn.execute("RELEASE scan_item")
+                        except sqlite3.Error:
+                            self.conn.rollback()
                     errors.append(f"{item.locator.get('path', item.folder_path)}: {exc}")
                     continue
                 seen_locations.add((message_id, item.folder_path, container))
@@ -2052,9 +2122,16 @@ class Store:
                     updated += 1
         except SourceError as exc:
             errors.append(str(exc))
+        with self.lock:
+            self.conn.commit()
         missing = 0
         with self.lock:
-            rows = [] if since is not None else self.conn.execute(
+            # When anything failed to read (source gone, drive not
+            # connected, one broken file), locations that were not
+            # seen this time may simply be unread, not deleted.
+            # Marking them missing could lead to deleting their
+            # records, so skip the missing judgement entirely.
+            rows = [] if since is not None or errors else self.conn.execute(
                 "SELECT id, message_id, folder_path, container FROM locations "
                 "WHERE source_id = ? AND present = 1", (source.id,)).fetchall()
             for row in rows:
@@ -2070,6 +2147,8 @@ class Store:
                 result = "クイックスキャン: " + result
             if errors:
                 result += f" / エラー {len(errors)} 件: " + "; ".join(errors[:5])
+                if since is None:
+                    result += " / エラーのため欠落判定は行っていません"
             # Only advance the quick-scan basis when the scan completed
             # without errors; otherwise files that could not be read this
             # time would fall behind the basis and quick scans would skip
@@ -2088,17 +2167,37 @@ class Store:
 
     def _upsert_message(self, identity: str, thread: str, content_hash: str,
                         parsed: ParsedMail,
-                        folder_path: str = "") -> tuple[int, bool]:
+                        folder_path: str = "", source_id: int = 0,
+                        locator_json: str = "") -> tuple[int, bool]:
         self._search_cache.clear()
         row = self.conn.execute(
             "SELECT * FROM messages WHERE identity_key = ?", (identity,)).fetchone()
         if row is not None and parsed.message_id and \
                 row["content_hash"] != content_hash and \
-                row["subject"] != parsed.subject and row["date_iso"] != parsed.date_iso:
-            # Same Message-ID but clearly different mail: keep both.
-            identity = f"{identity}#{content_hash[:8]}"
-            row = self.conn.execute(
-                "SELECT * FROM messages WHERE identity_key = ?", (identity,)).fetchone()
+                row["body_text"] != parsed.body_text:
+            # Same Message-ID but a different body. When this very
+            # location already holds the existing row it is the same
+            # mail edited in place, so update it; from any other
+            # location it is a different mail reusing the Message-ID
+            # (or a copy that diverged), and overwriting would lose
+            # one of the two bodies. Keep both under a derived key.
+            # Compare the full locator, not just the container file:
+            # two different mails can share one mbox/.bmf container.
+            same_location = self.conn.execute(
+                "SELECT 1 FROM locations WHERE message_id = ? "
+                "AND source_id = ? AND locator_json = ?",
+                (row["id"], source_id, locator_json)).fetchone()
+            if not same_location:
+                identity = f"{identity}#{content_hash[:8]}"
+                row = self.conn.execute(
+                    "SELECT * FROM messages WHERE identity_key = ?",
+                    (identity,)).fetchone()
+                if row is not None and row["body_text"] != parsed.body_text:
+                    # Derived key taken by yet another body: lengthen.
+                    identity = f"{identity}#{content_hash[8:16]}"
+                    row = self.conn.execute(
+                        "SELECT * FROM messages WHERE identity_key = ?",
+                        (identity,)).fetchone()
         snippet = re.sub(r"\s+", " ", parsed.body_text)[:200]
         attachments_json = json.dumps(parsed.attachments, ensure_ascii=False)
         headers_json = json.dumps(parsed.headers, ensure_ascii=False)
@@ -2154,6 +2253,14 @@ class Store:
                    row["sender"] != parsed.sender or
                    row["recipients"] != parsed.recipients or
                    row["body_text"] != parsed.body_text)
+        if not changed and row["to_text"] == parsed.to \
+                and row["cc_text"] == parsed.cc \
+                and row["headers_json"] == headers_json \
+                and row["date_iso"] == parsed.date_iso \
+                and row["attachments_json"] == attachments_json:
+            # Unchanged mail: rewriting the row (body included) on
+            # every rescan is wasted work.
+            return message_id, False
         self.conn.execute(
             """
             UPDATE messages SET content_hash = ?, subject = ?, sender = ?,
@@ -2244,7 +2351,7 @@ class Store:
         if tag:
             with self.lock:
                 tagged = [int(r[0]) for r in self.conn.execute(
-                    "SELECT id, tags FROM cases").fetchall()
+                    "SELECT id, tags FROM cases WHERE tags <> ''").fetchall()
                     if tag in parse_tags(r[1])]
             if not tagged:
                 return None, []
@@ -2453,6 +2560,11 @@ class Store:
                         "WHEN '低' THEN 2 ELSE 3 END, "
                         "COALESCE(c.due_date, '9999-12-31'), "
                         "c.last_message_at DESC")
+        # Pick the page of case ids first, then evaluate the detail
+        # subqueries only for those rows. Evaluating them for every
+        # matching case makes deep pages (and large mailboxes) slow.
+        # The inner order is repeated outside so ties keep their
+        # page order; id breaks remaining ties deterministically.
         sql = f"""
             SELECT c.*,
                    (SELECT COUNT(*) FROM messages m WHERE m.case_id = c.id) AS message_count,
@@ -2469,9 +2581,11 @@ class Store:
                    (SELECT m.subject FROM messages m WHERE m.case_id = c.id
                     ORDER BY m.date_iso ASC, m.id ASC LIMIT 1)
                        AS first_subject
-            FROM cases c {where}
-            ORDER BY {order_by}
-            LIMIT ? OFFSET ?
+            FROM cases c
+            WHERE c.id IN (SELECT c.id FROM cases c {where}
+                           ORDER BY {order_by}, c.id DESC
+                           LIMIT ? OFFSET ?)
+            ORDER BY {order_by}, c.id DESC
         """
         params.extend([limit, offset])
         with self.lock:
@@ -2764,7 +2878,7 @@ class Store:
 
     def delete_missing_messages(self) -> tuple[int, int]:
         """Delete DB records of mail whose original is gone everywhere."""
-        with self.lock:
+        with self.lock, self.conn:
             ids = [int(r[0]) for r in self.conn.execute(
                 "SELECT m.id FROM messages m WHERE NOT EXISTS "
                 "(SELECT 1 FROM locations l WHERE l.message_id = m.id "
@@ -2775,7 +2889,7 @@ class Store:
         """Delete one missing-original message record.
         Returns (deleted, case_id); case_id is None when the case
         itself was deleted with it."""
-        with self.lock:
+        with self.lock, self.conn:
             row = self.conn.execute(
                 "SELECT case_id FROM messages m WHERE m.id = ? AND NOT EXISTS "
                 "(SELECT 1 FROM locations l WHERE l.message_id = m.id "
@@ -2803,7 +2917,7 @@ class Store:
     def delete_missing_in_folder(self, source_id: int,
                                  folder_path: str) -> tuple[int, int]:
         """Delete missing-original mail recorded under one folder."""
-        with self.lock:
+        with self.lock, self.conn:
             ids = [int(r[0]) for r in self.conn.execute(
                 "SELECT DISTINCT m.id FROM messages m "
                 "JOIN locations l ON l.message_id = m.id AND l.present = 0 "
@@ -2818,18 +2932,24 @@ class Store:
         """Every tag in use on a case or named by an auto-tag rule."""
         with self.lock:
             tags: list[str] = []
-            for (value,) in self.conn.execute("SELECT tags FROM cases"):
+            # Untagged cases are usually the majority; let SQL skip
+            # them and collapse identical tag strings before parsing.
+            for (value,) in self.conn.execute(
+                    "SELECT DISTINCT tags FROM cases WHERE tags <> ''"):
                 tags.extend(parse_tags(value))
-            for (value,) in self.conn.execute("SELECT tag FROM tag_rules"):
+            for (value,) in self.conn.execute(
+                    "SELECT DISTINCT tag FROM tag_rules WHERE tag <> ''"):
                 tags.extend(parse_tags(value))
             return sorted(set(tags))
 
     def tag_counts(self) -> list[tuple[str, int]]:
         counts: dict[str, int] = {}
         with self.lock:
-            for (value,) in self.conn.execute("SELECT tags FROM cases"):
+            for value, count in self.conn.execute(
+                    "SELECT tags, COUNT(*) FROM cases WHERE tags <> '' "
+                    "GROUP BY tags"):
                 for tag in parse_tags(value):
-                    counts[tag] = counts.get(tag, 0) + 1
+                    counts[tag] = counts.get(tag, 0) + count
         return sorted(counts.items())
 
     def tag_status_counts(self, tags: list[str]) -> dict:
@@ -2838,13 +2958,14 @@ class Store:
         if not tags:
             return result
         with self.lock:
-            for value, status in self.conn.execute(
-                    "SELECT tags, status FROM cases"):
+            for value, status, count in self.conn.execute(
+                    "SELECT tags, status, COUNT(*) FROM cases "
+                    "WHERE tags <> '' GROUP BY tags, status"):
                 for tag in parse_tags(value):
                     if tag in result:
-                        result[tag][1] += 1
+                        result[tag][1] += count
                         if status == "未対応":
-                            result[tag][0] += 1
+                            result[tag][0] += count
         return result
 
     def bulk_update_tags(self, case_ids: list[int], tags,
@@ -2856,7 +2977,7 @@ class Store:
         if not case_ids or not wanted:
             return 0
         changed = 0
-        with self.lock:
+        with self.lock, self.conn:
             for case_id in dict.fromkeys(case_ids):
                 row = self.conn.execute(
                     "SELECT tags FROM cases WHERE id = ?", (case_id,)).fetchone()
@@ -2894,7 +3015,7 @@ class Store:
                 re.compile(keyword)
             except re.error as exc:
                 raise ValueError(f"正規表現が不正です: {exc}") from exc
-        with self.lock:
+        with self.lock, self.conn:
             cur = None
             for one in tags:
                 cur = self.conn.execute(
@@ -2917,7 +3038,7 @@ class Store:
         if set_status and set_status not in STATUSES:
             raise ValueError(f"ステータスが不正です: {set_status}")
         validate_cond(cond)
-        with self.lock:
+        with self.lock, self.conn:
             cur = None
             for one in tags:
                 cur = self.conn.execute(
@@ -3095,7 +3216,7 @@ class Store:
         if wanted:
             return self.bulk_update_tags(case_ids, wanted, remove=True)
         changed = 0
-        with self.lock:
+        with self.lock, self.conn:
             for case_id in case_ids:
                 row = self.conn.execute(
                     "SELECT tags FROM cases WHERE id = ?",
@@ -3121,7 +3242,7 @@ class Store:
         ids = list(dict.fromkeys(int(i) for i in case_ids))
         if len(ids) < 2:
             return None
-        with self.lock:
+        with self.lock, self.conn:
             placeholders = ",".join("?" * len(ids))
             rows = self.conn.execute(
                 f"SELECT c.*, (SELECT MIN(m.date_iso) FROM messages m "
@@ -3134,8 +3255,10 @@ class Store:
             others = rows[1:]
             tags = parse_tags(target["tags"])
             memos = [target["memo"].strip()] if target["memo"].strip() else []
-            status = target["status"]
-            priority = target["priority"]
+            status = target["status"] if target["status"] in STATUSES \
+                else STATUSES[0]
+            priority = target["priority"] \
+                if target["priority"] in PRIORITIES else ""
             due_dates = [target["due_date"]] if target["due_date"] else []
             new_flag = int(target["new_flag"])
             last_message_at = target["last_message_at"] or ""
@@ -3146,9 +3269,9 @@ class Store:
                 memo = row["memo"].strip()
                 if memo and memo not in memos:
                     memos.append(memo)
-                if STATUSES.index(row["status"]) < STATUSES.index(status):
+                if status_rank(row["status"]) < status_rank(status):
                     status = row["status"]
-                if PRIORITIES.index(row["priority"]) < PRIORITIES.index(priority):
+                if priority_rank(row["priority"]) < priority_rank(priority):
                     priority = row["priority"]
                 if row["due_date"]:
                     due_dates.append(row["due_date"])
@@ -3186,7 +3309,7 @@ class Store:
         References root also links them). The group with the earliest
         mail stays; each other group becomes its own case copying
         status, priority, due date, and tags."""
-        with self.lock:
+        with self.lock, self.conn:
             case = self.conn.execute(
                 "SELECT * FROM cases WHERE id = ?", (case_id,)).fetchone()
             if case is None:
@@ -3258,7 +3381,10 @@ class Store:
                     "due_date, tags, created_at, updated_at, "
                     "last_message_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (thread, first["subject"] or case["title"],
-                     case["status"], case["priority"], case["due_date"],
+                     case["status"] if case["status"] in STATUSES
+                     else STATUSES[0],
+                     case["priority"] if case["priority"] in PRIORITIES
+                     else "", case["due_date"],
                      case["tags"], now_iso(), now_iso(),
                      max((m["date_iso"] for m in group), default=None)))
                 new_id = int(cursor.lastrowid)
@@ -3650,9 +3776,47 @@ def make_handler(app: App):
             except ValueError:
                 return False
 
+        def host_allowed(self) -> bool:
+            """Reject DNS-rebinding: the Host header must name this
+            server itself (loopback, localhost, or an allow-listed
+            address) on the port actually being listened on. A
+            rebinding site reaches us from 127.0.0.1, so the client
+            IP check alone cannot tell it apart from the user."""
+            hosts = self.headers.get_all("Host") or []
+            if len(hosts) != 1:
+                return False
+            host = hosts[0].strip().lower()
+            if not host or any(c in host for c in " \t@/\\"):
+                return False
+            port = self.server.server_address[1]
+            if host.startswith("["):
+                end = host.find("]")
+                if end < 0:
+                    return False
+                name, rest = host[1:end], host[end + 1:]
+                if rest and not rest.startswith(":"):
+                    return False
+                host_port = rest[1:] if rest else ""
+            elif ":" in host:
+                name, _, host_port = host.rpartition(":")
+            else:
+                name, host_port = host, ""
+            if host_port:
+                if not host_port.isdigit() or int(host_port) != port:
+                    return False
+            elif port != 80:
+                return False
+            if name == "localhost":
+                return True
+            try:
+                address = ipaddress.ip_address(name)
+            except ValueError:
+                return False
+            return address.is_loopback or store.is_ip_allowed(name)
+
         def guard_access(self) -> bool:
             """Default-deny: only loopback and allow-listed IPs may proceed."""
-            if store.is_ip_allowed(self.client_ip()):
+            if store.is_ip_allowed(self.client_ip()) and self.host_allowed():
                 return True
             body = "403 Forbidden: このIPアドレスからのアクセスは許可されていません。"
             data = body.encode("utf-8")
