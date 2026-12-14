@@ -1675,6 +1675,72 @@ class StorageReductionTest(unittest.TestCase):
             store.conn.close()
 
 
+class PrewarmTest(unittest.TestCase):
+    def test_prewarm_fills_aggregate_cache_and_writes_invalidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mailbox = root / "sylpheed"
+            inbox = mailbox / "inbox"
+            inbox.mkdir(parents=True)
+            (inbox / "1").write_bytes(make_mail(
+                "p1@example.jp", "依頼P", "本文Pです",
+                date="Mon, 7 Dec 2026 10:00:00 +0900"))
+            store = mcm.Store(root / "data", background_delay=0)
+            source = store.get_source(store.add_source(
+                "sylpheed", "sylpheed", str(mailbox)))
+            store.scan_source(source)
+            store.set_setting("top_tags", "仕事")
+            case_id = int(store.list_cases()[0]["id"])
+            store.update_case(case_id, "未対応", "中", "", "", "仕事")
+            # Simulate a fresh launch: empty aggregate cache.
+            store._agg_cache.clear()
+            store._agg_cache_changes = -1
+            store.start_prewarm()
+            self.assertTrue(store.wait_prewarm(timeout=10))
+            today = datetime.now().date()
+            date_from = mcm.previous_fiscal_year_start(today)
+            keys = {("stats", today.isoformat()),
+                    ("count", "", "", 0, "", False, False, "all",
+                     False, date_from, today.isoformat(), ""),
+                    ("all_tags",),
+                    ("tag_status_counts", ("仕事",))}
+            self.assertTrue(keys <= set(store._agg_cache))
+            self.assertEqual(store.stats()["messages"], 1)
+            self.assertEqual(store.count_cases(
+                date_from=date_from, date_to=today.isoformat()), 1)
+            self.assertEqual(store.all_tags(), ["仕事"])
+            self.assertEqual(store.tag_status_counts(["仕事"]),
+                             {"仕事": [1, 1]})
+            # A write after prewarming must not serve stale values.
+            store.update_case(case_id, "完了", "中", "", "", "仕事")
+            self.assertEqual(store.stats()["open_cases"], 0)
+            self.assertEqual(store.tag_status_counts(["仕事"]),
+                             {"仕事": [0, 1]})
+            store.conn.close()
+
+    def test_background_delay_is_skipped_by_wait(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = mcm.Store(root / "data", background_delay=60)
+            # Legacy rows appear only via an old database; force a
+            # migration thread to exist on the next launch.
+            with store.lock:
+                store.conn.execute(
+                    "INSERT INTO settings(key, value) VALUES "
+                    "('storage_migration_done', '0') ON CONFLICT(key) "
+                    "DO UPDATE SET value = '0'")
+                store.conn.commit()
+            store.conn.close()
+            store = mcm.Store(root / "data", background_delay=60)
+            self.assertIsNotNone(store._storage_thread)
+            # wait_* wakes the delayed thread instead of sleeping
+            # out the whole delay.
+            self.assertTrue(store.wait_storage_migration(timeout=10))
+            self.assertEqual(
+                store.get_setting("storage_migration_done"), "1")
+            store.conn.close()
+
+
 class TrayStateTest(unittest.TestCase):
     def tearDown(self):
         mcm._tray_state["set_ready"] = None
