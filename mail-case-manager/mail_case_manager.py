@@ -56,7 +56,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.7"
+VERSION = "0.9.8"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -202,6 +202,12 @@ class Source:
     exclude_dirs: str = ""
     last_scan_at: str | None = None
     last_scan_result: str | None = None
+    last_full_scan_at: str | None = None
+    last_full_scan_seconds: float | None = None
+    last_full_scan_result: str | None = None
+    last_quick_scan_at: str | None = None
+    last_quick_scan_seconds: float | None = None
+    last_quick_scan_result: str | None = None
 
 
 @dataclass
@@ -747,6 +753,26 @@ def format_elapsed(seconds: int) -> str:
     if minutes:
         return f"{minutes}分{secs}秒"
     return f"{secs}秒"
+
+
+def format_scan_duration(seconds) -> str:
+    if seconds is None:
+        return "所要時間不明"
+    if seconds < 1:
+        return "1秒未満"
+    return format_elapsed(round(seconds))
+
+
+def scan_record_html(label: str, at, seconds, result) -> str:
+    """One full/quick scan record for the sources list."""
+    if not at:
+        return f"{esc(label)}: 未実施"
+    error_note = " エラーあり" if result and "エラー" in result else ""
+    return (f"{esc(label)}: {esc(format_date(at))}{error_note}<br>"
+            f"<span class='small'>所要時間 "
+            f"{esc(format_scan_duration(seconds))}"
+            + (f" / {esc(result)}" if result else "")
+            + "</span>")
 
 
 # --------------------------------------------------------------------------
@@ -1611,7 +1637,13 @@ CREATE TABLE IF NOT EXISTS sources (
     enabled INTEGER NOT NULL DEFAULT 1,
     exclude_dirs TEXT NOT NULL DEFAULT '',
     last_scan_at TEXT,
-    last_scan_result TEXT
+    last_scan_result TEXT,
+    last_full_scan_at TEXT,
+    last_full_scan_seconds REAL,
+    last_full_scan_result TEXT,
+    last_quick_scan_at TEXT,
+    last_quick_scan_seconds REAL,
+    last_quick_scan_result TEXT
 );
 CREATE TABLE IF NOT EXISTS cases (
     id INTEGER PRIMARY KEY,
@@ -1979,6 +2011,24 @@ class Store:
                     ("sources", "exclude_dirs",
                      "ALTER TABLE sources ADD COLUMN exclude_dirs "
                      "TEXT NOT NULL DEFAULT ''"),
+                    ("sources", "last_full_scan_at",
+                     "ALTER TABLE sources ADD COLUMN "
+                     "last_full_scan_at TEXT"),
+                    ("sources", "last_full_scan_seconds",
+                     "ALTER TABLE sources ADD COLUMN "
+                     "last_full_scan_seconds REAL"),
+                    ("sources", "last_full_scan_result",
+                     "ALTER TABLE sources ADD COLUMN "
+                     "last_full_scan_result TEXT"),
+                    ("sources", "last_quick_scan_at",
+                     "ALTER TABLE sources ADD COLUMN "
+                     "last_quick_scan_at TEXT"),
+                    ("sources", "last_quick_scan_seconds",
+                     "ALTER TABLE sources ADD COLUMN "
+                     "last_quick_scan_seconds REAL"),
+                    ("sources", "last_quick_scan_result",
+                     "ALTER TABLE sources ADD COLUMN "
+                     "last_quick_scan_result TEXT"),
                     ("messages", "to_text",
                      "ALTER TABLE messages ADD COLUMN to_text "
                      "TEXT NOT NULL DEFAULT ''"),
@@ -1998,6 +2048,24 @@ class Store:
                     f"PRAGMA table_info({table})")]
                 if column not in cols:
                     self.conn.execute(ddl)
+            # Carry the single legacy scan record over to the
+            # full/quick split where possible.  The legacy time
+            # was the scan start and its duration is unknown, so
+            # only the time and result move across.  Rows that
+            # already have a split record are left alone.
+            self.conn.execute(
+                "UPDATE sources SET last_quick_scan_at = last_scan_at, "
+                "last_quick_scan_result = last_scan_result "
+                "WHERE last_full_scan_at IS NULL "
+                "AND last_quick_scan_at IS NULL "
+                "AND last_scan_at IS NOT NULL "
+                "AND last_scan_result LIKE 'クイックスキャン:%'")
+            self.conn.execute(
+                "UPDATE sources SET last_full_scan_at = last_scan_at, "
+                "last_full_scan_result = last_scan_result "
+                "WHERE last_full_scan_at IS NULL "
+                "AND last_quick_scan_at IS NULL "
+                "AND last_scan_at IS NOT NULL")
             self.fts = self._init_fts()
             self.conn.commit()
             # Restore the persisted aggregate snapshot when no
@@ -2638,7 +2706,14 @@ class Store:
                        enabled=bool(r["enabled"]),
                        exclude_dirs=r["exclude_dirs"] or "",
                        last_scan_at=r["last_scan_at"],
-                       last_scan_result=r["last_scan_result"]) for r in rows]
+                       last_scan_result=r["last_scan_result"],
+                       last_full_scan_at=r["last_full_scan_at"],
+                       last_full_scan_seconds=r["last_full_scan_seconds"],
+                       last_full_scan_result=r["last_full_scan_result"],
+                       last_quick_scan_at=r["last_quick_scan_at"],
+                       last_quick_scan_seconds=r["last_quick_scan_seconds"],
+                       last_quick_scan_result=r["last_quick_scan_result"])
+                for r in rows]
 
     def get_source(self, source_id: int) -> Source | None:
         for source in self.list_sources():
@@ -2738,6 +2813,7 @@ class Store:
 
     def _scan_source_inner(self, source: Source, progress=None,
                            quick: bool = False) -> dict:
+        scan_started = time.monotonic()
         scanner = SCANNERS[source.type]
         since = None
         if quick and source.last_scan_at:
@@ -2874,7 +2950,7 @@ class Store:
         result = (f"検出 {fmt_num(found)} 通 / 新規 {fmt_num(new_messages)} 通 / "
                   f"既存 {fmt_num(updated)} 通 / "
                   f"見つからなくなった場所 {fmt_num(missing)} 件")
-        if since is not None:
+        if quick:
             result = "クイックスキャン: " + result
         if errors:
             result += f" / エラー {len(errors)} 件: " + "; ".join(errors[:5])
@@ -2884,17 +2960,33 @@ class Store:
         # without errors; otherwise files that could not be read this
         # time would fall behind the basis and quick scans would skip
         # them for good.
+        finished_at = now_iso()
+        duration_seconds = time.monotonic() - scan_started
+        # The full/quick records note when the scan ended and how
+        # long it took, errors included: the result text carries
+        # the error count, so an errored run is not shown as a
+        # clean completion.  Only the quick-scan basis
+        # (last_scan_at) stays put on errors, as before.
+        kind = "quick" if quick else "full"
         with self._scan_write_txn():
             self.conn.execute(
-                "UPDATE sources SET last_scan_at = ?, last_scan_result = ? WHERE id = ?",
+                "UPDATE sources SET last_scan_at = ?, "
+                "last_scan_result = ?, "
+                f"last_{kind}_scan_at = ?, "
+                f"last_{kind}_scan_seconds = ?, "
+                f"last_{kind}_scan_result = ? WHERE id = ?",
                 (started if not errors else source.last_scan_at,
-                 result, source.id))
+                 result, finished_at, duration_seconds, result,
+                 source.id))
             self.conn.commit()
         # A scan can grow the -wal file by a lot; fold it back now
         # instead of leaving it until the next checkpoint.
         self.checkpoint_wal()
         return {"source": source.name, "found": found, "new": new_messages,
-                "updated": updated, "missing_locations": missing, "errors": errors}
+                "updated": updated, "missing_locations": missing,
+                "errors": errors, "quick": quick,
+                "finished_at": finished_at,
+                "duration_seconds": duration_seconds}
 
     def scan_all(self, progress=None, quick: bool = False) -> list[dict]:
         return [self.scan_source(s, progress=progress, quick=quick)
@@ -6467,8 +6559,12 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
 <label class="small">除外するサブディレクトリ (1行に1つ)<br>
 <textarea name="exclude_dirs" rows="2" cols="28">{esc(source.exclude_dirs)}</textarea></label>
 <button type="submit" class="sub">保存</button></form></td>
-<td>{esc(format_date(source.last_scan_at or ''))}<br>
-<span class="small">{esc(source.last_scan_result or '未スキャン')}</span></td>
+<td>{scan_record_html('通常スキャン', source.last_full_scan_at,
+                       source.last_full_scan_seconds,
+                       source.last_full_scan_result)}<br>
+{scan_record_html('クイックスキャン', source.last_quick_scan_at,
+                   source.last_quick_scan_seconds,
+                   source.last_quick_scan_result)}</td>
 <td><form method="post" action="/scan" class="inline">
 <input type="hidden" name="csrf" value="{app.csrf}">
 <input type="hidden" name="source_id" value="{source.id}">
@@ -6598,7 +6694,7 @@ Outlook: .pst / .ost ファイル、または .eml / .msg を置いたフォル�
 inbox/old のような相対パスならその場所と配下をスキャンしません。
 すでに取り込んだメールが除外対象に入ると、次回の通常スキャンで
 原本なしとして表示されます。</p></div>
-<table class="sources"><colgroup><col style="width:16%"><col style="width:13%"><col style="width:39%"><col style="width:18%"><col style="width:14%"></colgroup><tr><th>名前</th><th>種別</th><th>パス</th><th>最終スキャン</th><th>操作</th></tr>
+<table class="sources"><colgroup><col style="width:14%"><col style="width:11%"><col style="width:33%"><col style="width:28%"><col style="width:14%"></colgroup><tr><th>名前</th><th>種別</th><th>パス</th><th>最後のスキャン</th><th>操作</th></tr>
 {''.join(rows) if rows else '<tr><td colspan="5">ソースがありません。</td></tr>'}
 </table>
 <script>
