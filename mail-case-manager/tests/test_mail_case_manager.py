@@ -9,9 +9,11 @@ import base64
 import http.client
 import json
 import re
+import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 import urllib.parse
@@ -1673,6 +1675,82 @@ class StorageReductionTest(unittest.TestCase):
             self.assertEqual(len(store.list_cases(
                 "請求金額", query_field="body")), 1)
             store.conn.close()
+
+
+class ForegroundPriorityTest(unittest.TestCase):
+    def _store_with_new_case(self, root):
+        mailbox = root / "sylpheed"
+        inbox = mailbox / "inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "1").write_bytes(make_mail(
+            "n1@example.jp", "依頼N", "本文Nです",
+            date="Mon, 7 Dec 2026 10:00:00 +0900"))
+        (inbox / "2").write_bytes(make_mail(
+            "n2@example.jp", "Re: 依頼N", "返信です",
+            references=["n1@example.jp"],
+            date="Tue, 8 Dec 2026 10:00:00 +0900"))
+        store = mcm.Store(root / "data", background_delay=0)
+        source = store.get_source(store.add_source(
+            "sylpheed", "sylpheed", str(mailbox)))
+        store.scan_source(source)
+        store.scan_source(source)
+        case_id = int(store.list_cases()[0]["id"])
+        with store.lock:
+            store.conn.execute(
+                "UPDATE cases SET new_flag = 1 WHERE id = ?",
+                (case_id,))
+            store.conn.commit()
+        return store, case_id
+
+    def test_clear_new_keeps_aggregate_cache(self):
+        # A badge click must not drop every cached aggregate:
+        # the next list page would recompute them all.
+        with tempfile.TemporaryDirectory() as tmp:
+            store, case_id = self._store_with_new_case(Path(tmp))
+            self.assertEqual(store.stats()["new_cases"], 1)
+            self.assertEqual(store.count_cases(), 1)
+            keys_before = set(store._agg_cache)
+            store.clear_new_flag(case_id)
+            self.assertTrue(keys_before <= set(store._agg_cache))
+            self.assertEqual(store.stats()["new_cases"], 0)
+            self.assertEqual(store.count_cases(), 1)
+            self.assertEqual(store.count_cases(only_new=True), 0)
+            store.conn.close()
+
+    def test_foreground_write_waits_out_background_lock(self):
+        # While a background batch holds the SQLite write lock,
+        # reads still answer and a badge click retries until it
+        # lands instead of failing after the busy timeout.
+        with tempfile.TemporaryDirectory() as tmp:
+            store, case_id = self._store_with_new_case(Path(tmp))
+            self.assertEqual(store.stats()["new_cases"], 1)
+            holder = sqlite3.connect(str(store.db_path),
+                                     check_same_thread=False)
+            holder.isolation_level = None
+            holder.execute("BEGIN IMMEDIATE")
+            holder.execute(
+                "UPDATE settings SET value = value "
+                "WHERE key = 'storage_migration_done'")
+
+            def release():
+                time.sleep(1.5)
+                holder.execute("COMMIT")
+                holder.close()
+
+            threading.Thread(target=release).start()
+            started = time.monotonic()
+            self.assertEqual(store.stats()["new_cases"], 1)
+            self.assertLess(time.monotonic() - started, 1.0)
+            store.clear_new_flag(case_id)
+            self.assertLess(time.monotonic() - started, 10)
+            self.assertEqual(store.stats()["new_cases"], 0)
+            store.conn.close()
+
+    def test_background_batch_adapts_to_elapsed(self):
+        self.assertEqual(mcm.Store._adapt_batch(1000, 2.0), 500)
+        self.assertEqual(mcm.Store._adapt_batch(20, 2.0), 10)
+        self.assertEqual(mcm.Store._adapt_batch(100, 0.01), 200)
+        self.assertEqual(mcm.Store._adapt_batch(100, 0.3), 100)
 
 
 class PrewarmTest(unittest.TestCase):
