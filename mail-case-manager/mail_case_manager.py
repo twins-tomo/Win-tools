@@ -55,7 +55,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.8.8"
+VERSION = "0.8.9"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -3863,9 +3863,9 @@ button.due-clear{padding:2px 8px;font-size:12px;margin-left:4px}
 form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
 label{font-size:13px;color:#3c4657}
 td.date,th.date{white-space:nowrap;min-width:115px}
-table.cases th.col-title,table.cases td.col-title{width:30%;min-width:min(260px,30vw)}
-table.cases th.col-sender,table.cases td.col-sender{width:20%;min-width:min(240px,28vw)}
-table.cases th.col-snippet,table.cases td.col-snippet{width:16%}
+table.cases th.col-title,table.cases td.col-title{width:24%;min-width:min(220px,26vw)}
+table.cases th.col-sender,table.cases td.col-sender{width:15%;min-width:min(200px,24vw)}
+table.cases th.col-snippet,table.cases td.col-snippet{min-width:min(260px,32vw)}
 table.cases th.col-status,table.cases td.col-status,
 table.cases th.col-priority,table.cases td.col-priority,
 table.cases th.col-count,table.cases td.col-count{width:1%;white-space:nowrap}
