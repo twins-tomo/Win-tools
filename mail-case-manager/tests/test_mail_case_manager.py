@@ -1516,12 +1516,17 @@ class StorageReductionTest(unittest.TestCase):
                  "header_value": "TestMailer"})), 1)
             # Legacy plain-JSON headers and a stored snippet are
             # migrated in the background on the next startup.
+            # Clearing the completion flag simulates a database
+            # from before the migration existed.
             with store.lock:
                 store.conn.execute(
                     "UPDATE messages SET headers_json = ?, "
                     "snippet = '古い冒頭' WHERE message_id = 's1@example.jp'",
                     (json.dumps([["X-Mailer", "TestMailer 1.0"]],
                                 ensure_ascii=False),))
+                store.conn.execute(
+                    "DELETE FROM settings WHERE key LIKE "
+                    "'storage_migration_%'")
                 store.conn.commit()
             store.conn.close()
             store = mcm.Store(root / "data")
@@ -1555,6 +1560,116 @@ class StorageReductionTest(unittest.TestCase):
             self.assertIn("freelist_bytes", info)
             result = store.optimize_db()
             self.assertEqual(result["after"]["freelist_pages"], 0)
+            self.assertEqual(len(store.list_cases(
+                "請求金額", query_field="body")), 1)
+            store.conn.close()
+
+    def test_storage_migration_done_flag_skips_rescan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mailbox, inbox = self._mailbox(root)
+            store = mcm.Store(root / "data")
+            source = store.get_source(
+                store.add_source("sylpheed", "sylpheed", str(mailbox)))
+            store.scan_source(source)
+            self.assertTrue(store.wait_storage_migration(timeout=10))
+            self.assertEqual(
+                store.get_setting("storage_migration_done"), "1")
+            # A legacy row appearing after completion (only possible
+            # by editing the database directly) is not rescanned:
+            # startup must not walk the whole table every time.
+            with store.lock:
+                store.conn.execute(
+                    "UPDATE messages SET snippet = '古い冒頭' "
+                    "WHERE message_id = 's1@example.jp'")
+                store.conn.commit()
+            store.conn.close()
+            store = mcm.Store(root / "data")
+            self.assertIsNone(store._storage_thread)
+            self.assertFalse(store._storage_migrating)
+            row = store.conn.execute(
+                "SELECT snippet FROM messages "
+                "WHERE message_id = 's1@example.jp'").fetchone()
+            self.assertEqual(row["snippet"], "古い冒頭")
+            store.conn.close()
+
+    def test_storage_migration_resumes_from_cursor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mailbox, inbox = self._mailbox(root)
+            store = mcm.Store(root / "data")
+            source = store.get_source(
+                store.add_source("sylpheed", "sylpheed", str(mailbox)))
+            store.scan_source(source)
+            self.assertTrue(store.wait_storage_migration(timeout=10))
+            ids = [r[0] for r in store.conn.execute(
+                "SELECT id FROM messages ORDER BY id")]
+            # Simulate an interrupted migration: every row legacy,
+            # cursor already past the first row, no completion flag.
+            with store.lock:
+                store.conn.execute(
+                    "UPDATE messages SET snippet = '古い冒頭', "
+                    "headers_json = '[]'")
+                store.conn.execute(
+                    "DELETE FROM settings WHERE key = "
+                    "'storage_migration_done'")
+                store.conn.execute(
+                    "INSERT INTO settings(key, value) VALUES "
+                    "('storage_migration_cursor', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET "
+                    "value = excluded.value", (str(ids[0]),))
+                store.conn.commit()
+            store.conn.close()
+            store = mcm.Store(root / "data")
+            self.assertTrue(store.wait_storage_migration(timeout=10))
+            rows = store.conn.execute(
+                "SELECT id, snippet, headers_json FROM messages "
+                "ORDER BY id").fetchall()
+            # Rows after the cursor are migrated; the row before it
+            # was already done in the interrupted run.
+            self.assertEqual(rows[0]["snippet"], "古い冒頭")
+            self.assertEqual(rows[1]["snippet"], "")
+            self.assertIsInstance(rows[1]["headers_json"], bytes)
+            self.assertEqual(
+                store.get_setting("storage_migration_done"), "1")
+            store.conn.close()
+
+    def test_fts_refill_resumes_and_ready_flag_skips_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mailbox, inbox = self._mailbox(root)
+            store = mcm.Store(root / "data")
+            source = store.get_source(
+                store.add_source("sylpheed", "sylpheed", str(mailbox)))
+            store.scan_source(source)
+            self.assertTrue(store.wait_storage_migration(timeout=10))
+            # Simulate an interrupted refill: one document missing
+            # from the index and no completion flag.
+            with store.lock:
+                store.conn.execute(
+                    "DELETE FROM messages_fts WHERE rowid = "
+                    "(SELECT id FROM messages "
+                    "WHERE message_id = 's1@example.jp')")
+                store.conn.execute(
+                    "DELETE FROM settings WHERE key = 'fts_index_ready'")
+                store.conn.commit()
+            store.conn.close()
+            store = mcm.Store(root / "data")
+            self.assertTrue(store.wait_fts_rebuild(timeout=10))
+            self.assertTrue(store.fts_trigram)
+            self.assertEqual(store.conn.execute(
+                "SELECT COUNT(*) FROM messages_fts_docsize"
+            ).fetchone()[0], 2)
+            self.assertEqual(len(store.list_cases(
+                "請求金額", query_field="body")), 1)
+            self.assertEqual(
+                store.get_setting("fts_index_ready"), "1")
+            store.conn.close()
+            # With the flag set, startup trusts the index and does
+            # not start a refill.
+            store = mcm.Store(root / "data")
+            self.assertIsNone(store._fts_rebuild_thread)
+            self.assertTrue(store.fts_trigram)
             self.assertEqual(len(store.list_cases(
                 "請求金額", query_field="body")), 1)
             store.conn.close()
