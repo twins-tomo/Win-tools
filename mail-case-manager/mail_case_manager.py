@@ -56,7 +56,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.9"
+VERSION = "0.9.10"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -1824,6 +1824,72 @@ COND_FIELDS = [
 ]
 
 
+def split_cond_terms(value: str) -> list[str]:
+    """Split a condition field into space-separated terms.
+
+    A double-quoted stretch is one term even when it contains
+    spaces; inside quotes, \\" is a literal quote.  An unclosed
+    quote takes the rest of the value as one term."""
+    terms: list[str] = []
+    current: list[str] = []
+    in_quotes = False
+    started = False
+    chars = list(value or "")
+    index = 0
+    while index < len(chars):
+        char = chars[index]
+        if in_quotes:
+            if char == "\\" and index + 1 < len(chars) \
+                    and chars[index + 1] == '"':
+                current.append('"')
+                index += 2
+                continue
+            if char == '"':
+                in_quotes = False
+            else:
+                current.append(char)
+        elif char == '"':
+            in_quotes = True
+            started = True
+        elif char.isspace():
+            if started or current:
+                term = "".join(current)
+                if term:
+                    terms.append(term)
+                current = []
+                started = False
+        else:
+            current.append(char)
+            started = True
+        index += 1
+    term = "".join(current)
+    if term:
+        terms.append(term)
+    return terms
+
+
+def cond_terms(cond: dict, key: str) -> list[str]:
+    """Terms for one condition field.
+
+    Conditions saved before multi-term support have no
+    multi_terms marker and no per-field joiner; their value is
+    one phrase, spaces included, exactly as it behaved when
+    saved.  A regex is likewise always one whole pattern."""
+    value = (cond.get(key) or "").strip()
+    if not value:
+        return []
+    if cond.get("regex"):
+        return [value]
+    if cond.get("multi_terms") or f"{key}_terms_joiner" in cond:
+        return split_cond_terms(value)
+    return [value]
+
+
+def cond_terms_joiner(cond: dict, key: str) -> str:
+    """How the terms inside one field combine: 'AND' or 'OR'."""
+    return "OR" if cond.get(f"{key}_terms_joiner") == "OR" else "AND"
+
+
 def cond_from_form(form: dict) -> dict:
     """Advanced-search-style condition dict from form fields."""
     cond = {key: (form.get(key) or "").strip() for key, _ in COND_FIELDS}
@@ -1832,14 +1898,25 @@ def cond_from_form(form: dict) -> dict:
     cond["joiner"] = "OR" if form.get("joiner") == "OR" else "AND"
     cond["regex"] = form.get("regex") == "1"
     cond["case_sensitive"] = form.get("case_sensitive") == "1"
+    # Multi-term fields: space-separated terms per field, each
+    # field choosing whether all terms or any term must match.
+    # The marker distinguishes these from conditions saved
+    # before multi-term support, whose spaces are one phrase.
+    cond["multi_terms"] = True
+    for key, _label in COND_FIELDS + [("header_value", "")]:
+        cond[f"{key}_match"] = (
+            "exact" if form.get(f"{key}_match") == "exact" else "partial")
+        cond[f"{key}_terms_joiner"] = (
+            "OR" if form.get(f"{key}_terms_joiner") == "OR" else "AND")
     return cond
 
 
 def validate_cond(cond: dict) -> None:
     """Raise ValueError unless the condition specifies something valid."""
     values = [cond.get(key) or "" for key, _ in COND_FIELDS]
-    if not any(values) and not (cond.get("header_name")
-                                and cond.get("header_value")):
+    has_terms = any(cond_terms(cond, key) for key, _ in COND_FIELDS)
+    if not has_terms and not (cond.get("header_name")
+                              and cond_terms(cond, "header_value")):
         raise ValueError("条件を1つ以上指定してください")
     if cond.get("header_value") and not re.fullmatch(
             r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", cond.get("header_name") or ""):
@@ -1853,11 +1930,24 @@ def validate_cond(cond: dict) -> None:
                     raise ValueError(f"正規表現が不正です: {exc}") from exc
 
 
+def _cond_field_summary(cond: dict, key: str, label: str) -> str:
+    terms = cond_terms(cond, key)
+    if len(terms) > 1:
+        inner = " / " if cond_terms_joiner(cond, key) == "OR" else " + "
+        text = f"{label}: [{inner.join(terms)}]"
+    else:
+        text = f"{label}: {cond.get(key, '')}"
+    if not cond.get("regex") and cond.get(f"{key}_match") == "exact":
+        text += " (完全一致)"
+    return text
+
+
 def cond_summary(cond: dict) -> str:
-    parts = [f"{label}: {cond[key]}" for key, label in COND_FIELDS
-             if cond.get(key)]
-    if cond.get("header_name") and cond.get("header_value"):
-        parts.append(f"{cond['header_name']}: {cond['header_value']}")
+    parts = [_cond_field_summary(cond, key, label)
+             for key, label in COND_FIELDS if cond_terms(cond, key)]
+    if cond.get("header_name") and cond_terms(cond, "header_value"):
+        parts.append(_cond_field_summary(
+            cond, "header_value", cond["header_name"]))
     joiner = " / " if cond.get("joiner") == "OR" else " + "
     text = joiner.join(parts)
     if cond.get("regex"):
@@ -1867,12 +1957,31 @@ def cond_summary(cond: dict) -> str:
     return text
 
 
+def cond_match_select_html(values: dict, key: str) -> str:
+    mode = values.get(f"{key}_match", "partial")
+    options = "".join(
+        f"<option value='{v}'{' selected' if mode == v else ''}>{label}</option>"
+        for v, label in (("partial", "部分一致"), ("exact", "完全一致")))
+    return f"<select name='{key}_match' title='一致方法'>{options}</select>"
+
+
+def cond_terms_joiner_select_html(values: dict, key: str) -> str:
+    mode = values.get(f"{key}_terms_joiner", "AND")
+    options = "".join(
+        f"<option value='{v}'{' selected' if mode == v else ''}>{label}</option>"
+        for v, label in (("AND", "全て一致"), ("OR", "どれか一致")))
+    return (f"<select name='{key}_terms_joiner' "
+            f"title='複数語の組み合わせ'>{options}</select>")
+
+
 def cond_inputs_html(values: dict | None = None) -> str:
     """Form inputs for an advanced-search-style condition."""
     values = values or {}
     rows = "".join(
         f"<label>{label} <input name='{key}' size='36' "
-        f"value=\"{esc(values.get(key, ''))}\"></label><br>"
+        f"value=\"{esc(values.get(key, ''))}\"></label> "
+        + cond_match_select_html(values, key) + " "
+        + cond_terms_joiner_select_html(values, key) + "<br>"
         for key, label in COND_FIELDS)
     joiner = values.get("joiner", "AND")
     joiner_options = "".join(
@@ -1887,7 +1996,14 @@ def cond_inputs_html(values: dict | None = None) -> str:
           f"list='header-names' placeholder='例: X-Mailer' "
           f"value=\"{esc(values.get('header_name', ''))}\"></label> "
           f"<label>の値 <input name='header_value' size='32' "
-          f"value=\"{esc(values.get('header_value', ''))}\"></label><br>"
+          f"value=\"{esc(values.get('header_value', ''))}\"></label> "
+          + cond_match_select_html(values, "header_value") + " "
+          + cond_terms_joiner_select_html(values, "header_value")
+          + "<br><span class='small'>各項目にスペース区切りで複数語を"
+            "指定でき、項目ごとに全て一致かどれか一致かを選べます。"
+            "スペースを含む語は二重引用符で囲んでください。"
+            "正規表現を使う場合は全体が一つのパターンになります。"
+            "</span><br>"
           f"<label>条件の組み合わせ <select name='joiner'>"
           f"{joiner_options}</select></label> "
           f"<label><input type='checkbox' name='regex' value='1'{regex_mark}> "
@@ -3261,6 +3377,41 @@ class Store:
             return 0
 
         conn.create_function("HEADERMATCH", 6, header_match)
+
+        def header_match_terms(headers_json, name, terms_json, joiner,
+                               regex, case_sensitive, exact=0):
+            # All terms are judged against one header value, so
+            # an AND of two terms cannot be satisfied by two
+            # different headers that share the name.
+            try:
+                terms = json.loads(terms_json or "[]")
+            except ValueError:
+                return 0
+            if not terms:
+                return 0
+            pairs = decode_headers(headers_json)
+            wanted = (name or "").lower()
+            for pair in pairs:
+                if len(pair) != 2 or str(pair[0]).lower() != wanted:
+                    continue
+                text = str(pair[1])
+                hits = []
+                for value in terms:
+                    if regex:
+                        hits.append(re.search(
+                            value, text,
+                            0 if case_sensitive else re.I) is not None)
+                    elif exact:
+                        hits.append(value == text if case_sensitive
+                                    else value.lower() == text.lower())
+                    else:
+                        hits.append(value in text if case_sensitive
+                                    else value.lower() in text.lower())
+                if any(hits) if joiner == "OR" else all(hits):
+                    return 1
+            return 0
+
+        conn.create_function("HEADERMATCHTERMS", 7, header_match_terms)
         conn.create_function(
             "PYCONTAINS", 3,
             lambda val, needle, cs: 1 if val and (
@@ -3725,9 +3876,13 @@ class Store:
         """Advanced search. cond keys: keyword, subject, sender, recipients,
         body, attachment, folder, date_from, date_to, status,
         has_attachment, only_new, only_missing, joiner ('AND'/'OR'),
-        regex (bool), case_sensitive (bool), and per-field match
+        regex (bool), case_sensitive (bool), per-field match
         modes '<field>_match' / 'header_value_match' ('partial'
-        default, or 'exact'; regex takes precedence over the mode).
+        default, or 'exact'; regex takes precedence over the mode),
+        and per-field term joiners '<field>_terms_joiner' /
+        'header_value_terms_joiner' ('AND' default, or 'OR') for
+        the space-separated terms of a multi_terms condition
+        (see cond_terms; a regex stays one whole pattern).
         Returns case rows with match_count. Raises ValueError on a
         bad regex."""
         started = time.monotonic()
@@ -3758,6 +3913,47 @@ class Store:
                 return clause, [pattern]
             return (f"PYCONTAINS({column}, ?, ?)", [value, 0])
 
+        def combine(clauses_params, joiner: str):
+            clauses = [sql for sql, _p in clauses_params]
+            params = []
+            for _sql, p in clauses_params:
+                params.extend(p)
+            if len(clauses) == 1:
+                return clauses[0], params
+            return "(" + f" {joiner} ".join(clauses) + ")", params
+
+        def indexable(term: str) -> bool:
+            return len(term) >= 3 and self._native_match_ok(term)
+
+        def fts_narrowing(key: str, terms: list[str],
+                          columns: list[str]):
+            """FTS expression narrowing this field, plus whether
+            it fully covers the field clause.
+
+            With terms joined by AND, the indexable terms alone
+            narrow the candidates and the SQL clause still checks
+            the rest.  With OR, narrowing is only sound when
+            every term is indexable, since a match may come from
+            any one of them.  A covered partial field needs no
+            re-verification: a trigram phrase match is a
+            substring match, and re-checking it with LIKE over
+            every candidate body was what made sender+body
+            searches take minutes."""
+            if use_regex:
+                return None, False
+            joiner = cond_terms_joiner(cond, key)
+            usable = [term for term in terms if indexable(term)]
+            if not usable or (joiner == "OR" and len(usable) < len(terms)):
+                return None, False
+            groups = []
+            for term in usable:
+                phrase = '"' + term.replace('"', '""') + '"'
+                groups.append("(" + " OR ".join(
+                    f"{c} : {phrase}" for c in columns) + ")")
+            covered = (len(usable) == len(terms)
+                       and not exact_mode(key) and not case_sensitive)
+            return f" {joiner} ".join(groups), covered
+
         field_map = {
             "subject": "m.subject",
             "sender": "m.sender",
@@ -3767,70 +3963,71 @@ class Store:
             "body": "m.body_text",
             "attachment": "m.attachments_json",
         }
-        # Each part: (sql, params, fts) where fts is (value, columns)
-        # when the trigram index can narrow this condition, else
-        # None.  A partial condition the index covers needs no
-        # exact re-verification once candidates come from the
-        # index: a trigram phrase match is a substring match, and
-        # re-checking it with LIKE over every candidate body was
-        # what made sender+body searches take minutes (the old
-        # code narrowed by only the first condition, then LIKE-
-        # scanned the bodies of all its candidates).
-        parts: list[tuple[str, list, tuple | None]] = []
-        keyword = (cond.get("keyword") or "").strip()
-        if keyword:
-            kw_parts, kw_params = [], []
-            for column in ("m.subject", "m.sender", "m.recipients",
-                           "m.body_text"):
-                e, p = expr(column, keyword, exact_mode("keyword"))
-                kw_parts.append(e)
-                kw_params.extend(p)
-            fts = None
-            if len(keyword) >= 3 and self._native_match_ok(keyword):
-                fts = (keyword, ["subject", "sender", "recipients",
-                                  "body_text"])
-            parts.append(("(" + " OR ".join(kw_parts) + ")",
-                          kw_params, fts))
+        # Each part: (sql, params, fts_expr, fts_covered).
+        parts: list[tuple[str, list, str | None, bool]] = []
+        keyword_terms = cond_terms(cond, "keyword")
+        if keyword_terms:
+            term_clauses = []
+            for term in keyword_terms:
+                term_clauses.append(combine(
+                    [expr(column, term, exact_mode("keyword"))
+                     for column in ("m.subject", "m.sender",
+                                    "m.recipients", "m.body_text")],
+                    "OR"))
+            sql, params = combine(
+                term_clauses, cond_terms_joiner(cond, "keyword"))
+            fts_expr, covered = fts_narrowing(
+                "keyword", keyword_terms,
+                ["subject", "sender", "recipients", "body_text"])
+            parts.append((sql, params, fts_expr, covered))
         for key, column in field_map.items():
-            value = (cond.get(key) or "").strip()
-            if not value:
+            terms = cond_terms(cond, key)
+            if not terms:
                 continue
             if key == "attachment" and exact_mode(key) \
                     and not use_regex:
-                parts.append((
-                    "ATTACHMENTEXACT(m.attachments_json, ?, ?)",
-                    [value, 1 if case_sensitive else 0], None))
+                sql, params = combine(
+                    [("ATTACHMENTEXACT(m.attachments_json, ?, ?)",
+                      [term, 1 if case_sensitive else 0])
+                     for term in terms],
+                    cond_terms_joiner(cond, key))
+                parts.append((sql, params, None, False))
                 continue
-            e, p = expr(column, value, exact_mode(key))
-            fts = None
-            if key in ("subject", "sender", "recipients", "body") \
-                    and len(value) >= 3 \
-                    and self._native_match_ok(value):
-                fts_column = {"body": "body_text"}.get(key, key)
-                fts = (value, [fts_column])
-            parts.append((e, p, fts))
+            sql, params = combine(
+                [expr(column, term, exact_mode(key)) for term in terms],
+                cond_terms_joiner(cond, key))
+            fts_expr, covered = (None, False)
+            if key in ("subject", "sender", "recipients", "body"):
+                fts_expr, covered = fts_narrowing(
+                    key, terms, [{"body": "body_text"}.get(key, key)])
+            parts.append((sql, params, fts_expr, covered))
         header_name = (cond.get("header_name") or "").strip()
-        header_value = (cond.get("header_value") or "").strip()
-        if header_name and header_value:
+        header_terms = cond_terms(cond, "header_value")
+        if header_name and header_terms:
             if not re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", header_name):
                 raise ValueError(f"ヘッダ名が不正です: {header_name}")
             if use_regex:
                 try:
-                    re.compile(header_value)
+                    re.compile(header_terms[0])
                 except re.error as exc:
                     raise ValueError(f"正規表現が不正です: {exc}") from exc
             parts.append((
-                "HEADERMATCH(m.headers_json, ?, ?, ?, ?, ?)",
-                [header_name, header_value,
+                "HEADERMATCHTERMS(m.headers_json, ?, ?, ?, ?, ?, ?)",
+                [header_name, json.dumps(header_terms, ensure_ascii=False),
+                 cond_terms_joiner(cond, "header_value"),
                  1 if use_regex else 0,
                  1 if case_sensitive else 0,
-                 1 if exact_mode("header_value") else 0], None))
-        folder = (cond.get("folder") or "").strip()
-        if folder:
-            e, p = expr("l.folder_path", folder, exact_mode("folder"))
+                 1 if exact_mode("header_value") else 0], None, False))
+        folder_terms = cond_terms(cond, "folder")
+        if folder_terms:
+            inner, params = combine(
+                [expr("l.folder_path", term, exact_mode("folder"))
+                 for term in folder_terms],
+                cond_terms_joiner(cond, "folder"))
             parts.append((
                 "EXISTS (SELECT 1 FROM locations l "
-                f"WHERE l.message_id = m.id AND {e})", p, None))
+                f"WHERE l.message_id = m.id AND {inner})",
+                params, None, False))
 
         joiner = "OR" if cond.get("joiner") == "OR" else "AND"
         extra_where: list[str] = []
@@ -3865,36 +4062,19 @@ class Store:
         if (not use_regex and joiner == "AND"
                 and self.fts and self.fts_trigram):
             match_parts = []
-            for index, (_sql, _params, fts) in enumerate(parts):
-                if fts is None:
+            for index, (_sql, _params, fts_expr, fts_covered) \
+                    in enumerate(parts):
+                if fts_expr is None:
                     continue
-                value, columns = fts
-                phrase = '"' + value.replace('"', '""') + '"'
-                match_parts.append(
-                    "(" + " OR ".join(f"{c} : {phrase}"
-                                      for c in columns) + ")")
-            part_keys = []
-            if keyword:
-                part_keys.append("keyword")
-            part_keys.extend(
-                key for key in field_map if (cond.get(key) or "").strip())
-            if header_name and header_value:
-                part_keys.append("header_value")
-            if folder:
-                part_keys.append("folder")
-            for index, (_sql, _params, fts) in enumerate(parts):
-                if fts is None or case_sensitive:
-                    continue
-                if index < len(part_keys) \
-                        and exact_mode(part_keys[index]):
-                    continue
-                covered.add(index)
+                match_parts.append(f"({fts_expr})")
+                if fts_covered:
+                    covered.add(index)
             if match_parts:
                 candidate_match = " AND ".join(match_parts)
 
         def build_where(skip_covered: bool):
             clauses, params = [], []
-            active = [(sql, p) for index, (sql, p, _fts)
+            active = [(sql, p) for index, (sql, p, _fts, _cov)
                       in enumerate(parts)
                       if not (skip_covered and index in covered)]
             if active:
@@ -4770,36 +4950,69 @@ class Store:
 
     @staticmethod
     def _cond_matches(cond: dict, values: dict, headers: list) -> bool:
-        """Evaluate an advanced-search-style condition on one mail."""
+        """Evaluate an advanced-search-style condition on one mail.
+
+        Mirrors search_cases: space-separated terms inside a
+        field combine by that field's terms joiner, fields
+        combine by the condition joiner, exact mode and case
+        sensitivity apply per term, and a regex is one whole
+        pattern that overrides the match mode."""
         regex = bool(cond.get("regex"))
         case_sensitive = bool(cond.get("case_sensitive"))
 
-        def hit(needle: str, text: str) -> bool:
+        def hit(key: str, needle: str, text: str) -> bool:
+            text = text or ""
             if regex:
                 return re.search(
-                    needle, text or "",
+                    needle, text,
                     0 if case_sensitive else re.I) is not None
+            if cond.get(f"{key}_match") == "exact":
+                return (needle == text if case_sensitive
+                        else needle.lower() == text.lower())
             if case_sensitive:
-                return needle in (text or "")
-            return needle.lower() in (text or "").lower()
+                return needle in text
+            return needle.lower() in text.lower()
+
+        def combine(key: str, hits: list[bool]) -> bool:
+            return (any(hits) if cond_terms_joiner(cond, key) == "OR"
+                    else all(hits))
 
         results = []
-        keyword = cond.get("keyword") or ""
-        if keyword:
-            results.append(any(
-                hit(keyword, values.get(field, ""))
-                for field in ("subject", "sender", "recipients", "body")))
+        keyword_terms = cond_terms(cond, "keyword")
+        if keyword_terms:
+            results.append(combine("keyword", [
+                any(hit("keyword", term, values.get(field, ""))
+                    for field in ("subject", "sender",
+                                  "recipients", "body"))
+                for term in keyword_terms]))
         for key, _label in COND_FIELDS:
             if key == "keyword":
                 continue
-            needle = cond.get(key) or ""
-            if needle:
-                results.append(hit(needle, values.get(key, "")))
-        if cond.get("header_name") and cond.get("header_value"):
+            terms = cond_terms(cond, key)
+            if not terms:
+                continue
+            if key == "attachment" and not regex \
+                    and cond.get("attachment_match") == "exact":
+                names = values.get("attachment_names")
+                if names is None:
+                    names = [values.get("attachment", "")]
+                results.append(combine(key, [
+                    any(hit(key, term, name) for name in names)
+                    for term in terms]))
+                continue
+            results.append(combine(key, [
+                hit(key, term, values.get(key, "")) for term in terms]))
+        if cond.get("header_name") and cond_terms(cond, "header_value"):
             wanted = cond["header_name"].lower()
+            terms = cond_terms(cond, "header_value")
+            # Terms are judged against one header value, as in
+            # HEADERMATCHTERMS, not spread across same-name
+            # headers.
             results.append(any(
                 str(name).lower() == wanted
-                and hit(cond["header_value"], str(value))
+                and combine("header_value", [
+                    hit("header_value", term, str(value))
+                    for term in terms])
                 for name, value in headers))
         if not results:
             return False
@@ -4818,6 +5031,8 @@ class Store:
                   "recipients": parsed.recipients, "body": parsed.body_text,
                   "attachment": " ".join(
                       a.get("name", "") for a in parsed.attachments),
+                  "attachment_names": [
+                      a.get("name", "") for a in parsed.attachments],
                   "folder": folder_path}
         matched = [r for r in rules
                    if self._cond_matches(self.rule_cond(r), values,
@@ -4863,7 +5078,18 @@ class Store:
                          "has_attachment": False, "only_new": False,
                          "only_missing": False})
             if folder:
-                cond["folder"] = folder
+                # One folder name, spaces included: quote it so a
+                # multi-term condition does not split it, and drop
+                # the rule's folder match mode with it.  A legacy
+                # condition already treats the value as one phrase.
+                if cond.get("multi_terms") \
+                        or "folder_terms_joiner" in cond:
+                    cond["folder"] = '"' + folder.replace(
+                        '"', '\\"') + '"'
+                    cond["folder_terms_joiner"] = "AND"
+                else:
+                    cond["folder"] = folder
+                cond["folder_match"] = "partial"
             rows = self.search_cases(cond, limit=100000)
             case_ids = [int(r["id"]) for r in rows]
             set_status = rule["set_status"] \
@@ -5695,15 +5921,16 @@ def make_handler(app: App):
                 ("folder", "フォルダ名"),
             ]
             cond = {key: params.get(key, "") for key, _ in fields}
-            for key, _label in fields:
+            cond["multi_terms"] = True
+            for key, _label in fields + [("header_value", "")]:
                 cond[f"{key}_match"] = (
                     "exact" if params.get(f"{key}_match") == "exact"
                     else "partial")
+                cond[f"{key}_terms_joiner"] = (
+                    "OR" if params.get(f"{key}_terms_joiner") == "OR"
+                    else "AND")
             cond["header_name"] = params.get("header_name", "")
             cond["header_value"] = params.get("header_value", "")
-            cond["header_value_match"] = (
-                "exact" if params.get("header_value_match") == "exact"
-                else "partial")
             cond.update({
                 "date_from": params.get("date_from", ""),
                 "date_to": params.get("date_to", ""),
@@ -5748,20 +5975,11 @@ def make_handler(app: App):
                 elif not results_html:
                     results_html = "<p>一致する案件はありませんでした。</p>"
 
-            def match_select(key):
-                mode = params.get(f"{key}_match", "partial")
-                options = "".join(
-                    f"<option value='{v}'"
-                    f"{' selected' if mode == v else ''}>{label}</option>"
-                    for v, label in (("partial", "部分一致"),
-                                     ("exact", "完全一致")))
-                return (f"<select name='{key}_match' "
-                        f"title='一致方法'>{options}</select>")
-
             def text_input(key, label):
                 return (f"<label>{label} <input name='{key}' size='40' "
                         f"value=\"{esc(params.get(key, ''))}\"></label> "
-                        + match_select(key))
+                        + cond_match_select_html(params, key) + " "
+                        + cond_terms_joiner_select_html(params, key))
 
             def check(key, label):
                 mark = " checked" if params.get(key) == "1" else ""
@@ -5785,7 +6003,7 @@ def make_handler(app: App):
 <label>任意ヘッダ <input name="header_name" size="22" list="header-names"
  placeholder="例: X-Mailer" value="{esc(cond['header_name'])}"></label>
 <label>の値 <input name="header_value" size="32"
- value="{esc(cond['header_value'])}"></label> {match_select('header_value')}
+ value="{esc(cond['header_value'])}"></label> {cond_match_select_html(params, 'header_value')} {cond_terms_joiner_select_html(params, 'header_value')}
 <datalist id="header-names">
 <option value="X-Mailer"><option value="List-Id"><option value="Reply-To">
 <option value="Return-Path"><option value="Authentication-Results">
@@ -5803,8 +6021,11 @@ def make_handler(app: App):
 </form>
 <p class="small">正規表現は Python 形式です。例: 件名に「請求|見積」、差出人に「@example\\.com$」。
 日付・ステータス・チェック項目は、組み合わせ設定にかかわらず常に AND です。
-各条件ごとに部分一致か完全一致かを選べます。正規表現を使う場合は、
-完全一致・部分一致の指定より正規表現が優先されます。</p>
+各条件ごとに部分一致か完全一致かを選べます。各項目にスペース区切りで
+複数語を指定でき、項目ごとに全て一致かどれか一致かを選べます。
+スペースを含む語は二重引用符で囲んでください。正規表現を使う場合は、
+全体が一つのパターンになり、完全一致・部分一致や複数語の指定より
+正規表現が優先されます。</p>
 {results_html}
 </div>
 """
