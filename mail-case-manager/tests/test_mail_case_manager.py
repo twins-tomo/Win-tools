@@ -829,7 +829,7 @@ class MailCaseManagerTest(unittest.TestCase):
             self.store.update_source(source.id, "x", "  ")
 
 
-    def test_search_falls_back_when_fts_index_misses(self):
+    def test_top_search_trusts_complete_fts_index(self):
         mailbox, inbox = self._mailbox_with([
             make_mail("s1@example.jp", "依頼", "本文")])
         # Sender with a colon inside the address, as reported.
@@ -842,22 +842,39 @@ class MailCaseManagerTest(unittest.TestCase):
             len(self.store.list_cases(query="xab", query_field="sender")), 1)
         self.assertEqual(
             len(self.store.list_cases(query="ab", query_field="sender")), 1)
-        # Simulate the index missing this mail entirely: search must
-        # fall back to the exact scan instead of reporting no hits.
+        # A full address, punctuation included, hits through the
+        # index, and a no-hit address returns at once.
+        self.assertEqual(
+            len(self.store.list_cases(
+                query="xab:cd@example.jp")), 1)
+        self.assertEqual(
+            len(self.store.list_cases(
+                query="nobody@nowhere.example.org")), 0)
+        # A short term mixed with a long one still verifies the
+        # short term against the index candidates.
+        self.assertEqual(
+            len(self.store.list_cases(query="xab 本文")), 1)
+        self.assertEqual(
+            len(self.store.list_cases(query="xab 存在しない")), 0)
+        # Both searches trust a complete index: an empty
+        # candidate set is a true no-hit, and re-scanning every
+        # body with LIKE in that case took minutes on a large
+        # mailbox for a search with no results.  Simulate the
+        # index missing this mail entirely to pin that down.
         with self.store.lock:
             self.store.conn.execute("DELETE FROM messages_fts")
             self.store.conn.commit()
-            self.store._search_cache.clear()
+            self.store._clear_search_cache()
         self.assertEqual(
-            len(self.store.list_cases(query="xab", query_field="sender")), 1)
+            len(self.store.list_cases(query="xab", query_field="sender")), 0)
         self.assertEqual(
-            len(self.store.list_cases(query="xab")), 1)
-        # Advanced search trusts a complete index instead: an
-        # empty candidate set is a true no-hit, and re-scanning
-        # every body with LIKE in that case took minutes on a
-        # large mailbox for a search with no results.
+            len(self.store.list_cases(query="xab")), 0)
         self.assertEqual(
             len(self.store.search_cases({"sender": "xab"})), 0)
+        # A 2-character term cannot use the index and still falls
+        # back to the exact scan.
+        self.assertEqual(
+            len(self.store.list_cases(query="ab", query_field="sender")), 1)
 
 
     def test_cc_quote_not_escaped(self):
