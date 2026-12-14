@@ -2190,6 +2190,8 @@ class ShutdownGuardTest(unittest.TestCase):
                     "after": {"db_bytes": 90}}
 
         self.store.optimize_db = slow_optimize
+        self.store.wait_storage_migration(timeout=10)
+        self.store.wait_fts_rebuild(timeout=10)
 
     def tearDown(self):
         self.release.set()
@@ -2313,6 +2315,113 @@ class ShutdownGuardTest(unittest.TestCase):
         self.assertEqual(location, "/sources?msg=" + busy_msg)
         self.release.set()
         self.wait_maintenance_done()
+
+
+
+class BackgroundStatusTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = mcm.Store(Path(self.tmp.name) / "data")
+        self.store.wait_storage_migration(timeout=10)
+        self.store.wait_fts_rebuild(timeout=10)
+        self.app = mcm.App(self.store)
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     mcm.make_handler(self.app))
+        self.port = server.server_address[1]
+        threading.Thread(target=server.serve_forever,
+                         daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        self.addCleanup(self.store.conn.close)
+        self.addCleanup(self.tmp.cleanup)
+
+    def request(self, method, path, fields=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port,
+                                          timeout=10)
+        try:
+            body = (urllib.parse.urlencode(fields)
+                    if fields is not None else None)
+            headers = ({"Content-Type":
+                        "application/x-www-form-urlencoded"}
+                       if fields is not None else {})
+            conn.request(method, path, body=body, headers=headers)
+            response = conn.getresponse()
+            return (response.status, response.getheader("Location"),
+                    response.read().decode("utf-8", "replace"))
+        finally:
+            conn.close()
+
+    def test_background_progress_and_completion_visible(self):
+        self.store._bg_set("fts", state="running", done=50, total=200)
+        status = self.store.background_status()
+        self.assertTrue(status["running"])
+        self.assertEqual(status["items"]["fts"]["percent"], 25)
+        self.assertIn("インデックス再構築は実行中です (25%", status["message"])
+        self.assertIn("失敗ではありません", status["message"])
+        code, _loc, body = self.request("GET", "/sources")
+        self.assertEqual(code, 200)
+        self.assertIn("背景処理:", body)
+        self.assertIn("インデックス再構築は実行中です", body)
+        self.assertIn("disabled>データベースを最適化", body)
+        code, _loc, body = self.request("GET", "/api/background-status")
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(body)["running"])
+        self.store._bg_set("fts", state="done", done=200)
+        status = self.store.background_status()
+        self.assertFalse(status["running"])
+        self.assertIn("インデックス再構築は完了しています",
+                      status["message"])
+        self.assertIn("データ移行は完了しています", status["message"])
+
+    def test_optimize_refusal_is_waiting_not_failure(self):
+        self.store._bg_set("storage", state="running", done=1, total=10)
+        self.assertFalse(self.app.start_maintenance())
+        self.assertEqual(self.app.maint_state["status"], "waiting")
+        self.assertIn("まだ実行できません",
+                      self.app.maint_state["message"])
+        self.assertNotIn("失敗", self.app.maint_state["message"])
+        code, location, _body = self.request(
+            "POST", "/maintenance/optimize", {"csrf": self.app.csrf})
+        self.assertEqual(code, 303)
+        note = urllib.parse.unquote(location)
+        self.assertIn("最適化はまだ実行できません", note)
+        self.assertNotIn("失敗", note)
+        # The store-level refusal is the same wait state.
+        self.store._storage_migrating = True
+        try:
+            with self.assertRaises(mcm.BackgroundWorkRunning):
+                self.store.optimize_db()
+        finally:
+            self.store._storage_migrating = False
+
+    def test_maintenance_status_tracks_elapsed_and_done(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_optimize():
+            started.set()
+            release.wait(timeout=10)
+            return {"before": {"db_bytes": 100},
+                    "after": {"db_bytes": 90}}
+
+        self.store.optimize_db = slow_optimize
+        self.assertTrue(self.app.start_maintenance())
+        self.assertTrue(started.wait(timeout=5))
+        code, _loc, body = self.request(
+            "GET", "/api/maintenance-status")
+        self.assertEqual(code, 200)
+        state = json.loads(body)
+        self.assertTrue(state["running"])
+        self.assertEqual(state["status"], "running")
+        self.assertIn("background", state)
+        release.set()
+        for _ in range(100):
+            if not self.app.maintenance_running():
+                break
+            time.sleep(0.05)
+        self.assertEqual(self.app.maint_state["status"], "done")
+        self.assertIn("最適化が終わりました",
+                      self.app.maint_state["message"])
 
 
 class TrayStateTest(unittest.TestCase):
