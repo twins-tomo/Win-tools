@@ -2174,6 +2174,174 @@ class AdvancedSearchExactTest(unittest.TestCase):
         self.assertEqual(
             self.titles({"sender": "com", "body": "本文です"}), [])
 
+    def test_multi_terms_and_or_per_field(self):
+        # Default inside a field is all terms.
+        self.assertEqual(
+            self.titles({"subject": "1月分 請求書",
+                         "multi_terms": True}),
+            ["請求書 1月分"])
+        self.assertEqual(
+            self.titles({"subject": "請求書 見積書",
+                         "multi_terms": True}),
+            [])
+        # Any term, chosen per field.
+        self.assertEqual(
+            self.titles({"subject": "請求書 見積書",
+                         "multi_terms": True,
+                         "subject_terms_joiner": "OR"}),
+            ["請求書", "請求書 1月分"])
+        # Field joiners are independent of the field-to-field
+        # joiner: sender any-of, and body must also match.
+        self.assertEqual(
+            self.titles({"sender": "nobody@example.jp sender@example.jp",
+                         "sender_terms_joiner": "OR",
+                         "body": "確認ください",
+                         "multi_terms": True}),
+            ["請求書 1月分"])
+        # Keyword terms may match in different columns.
+        self.assertEqual(
+            self.titles({"keyword": "請求書 確認ください",
+                         "multi_terms": True}),
+            ["請求書 1月分"])
+        self.assertEqual(
+            self.titles({"keyword": "請求書 確認ください",
+                         "multi_terms": True,
+                         "keyword_terms_joiner": "OR"}),
+            ["請求書", "請求書 1月分"])
+
+    def test_multi_terms_quoted_phrase_and_legacy(self):
+        self.assertEqual(
+            mcm.split_cond_terms('"請求書 1月分" 確認'),
+            ["請求書 1月分", "確認"])
+        self.assertEqual(
+            mcm.split_cond_terms(
+                '"a ' + chr(92) + '"b' + chr(92) + '" c"'),
+            ['a "b" c'])
+        self.assertEqual(
+            self.titles({"subject": '"請求書 1月分"',
+                         "multi_terms": True}),
+            ["請求書 1月分"])
+        # A condition saved before multi-term support keeps its
+        # spaces as one phrase, in order.
+        self.assertEqual(
+            self.titles({"subject": "請求書 1月分"}),
+            ["請求書 1月分"])
+        self.assertEqual(
+            self.titles({"subject": "1月分 請求書"}), [])
+
+    def test_multi_terms_exact_header_attachment_folder(self):
+        self.assertEqual(
+            self.titles({"subject": "請求書 見積書",
+                         "subject_match": "exact",
+                         "subject_terms_joiner": "OR",
+                         "multi_terms": True}),
+            ["請求書"])
+        self.assertEqual(
+            self.titles({"subject": "請求書 見積書",
+                         "subject_match": "exact",
+                         "multi_terms": True}),
+            [])
+        self.assertEqual(
+            self.titles({"header_name": "X-Mailer",
+                         "header_value": "TestMailer 10.0",
+                         "multi_terms": True}),
+            ["請求書 1月分"])
+        self.assertEqual(
+            self.titles({"header_name": "X-Mailer",
+                         "header_value": "Other TestMailer",
+                         "header_value_terms_joiner": "OR",
+                         "multi_terms": True}),
+            ["請求書", "請求書 1月分"])
+        self.assertEqual(
+            self.titles({"attachment": "請求書.pdf 見積書.pdf",
+                         "attachment_match": "exact",
+                         "attachment_terms_joiner": "OR",
+                         "multi_terms": True}),
+            ["請求書"])
+        folder = self.store.conn.execute(
+            "SELECT folder_path FROM locations LIMIT 1").fetchone()[0]
+        self.assertEqual(
+            len(self.titles({"folder": f"{folder} old",
+                             "folder_match": "exact",
+                             "folder_terms_joiner": "OR",
+                             "multi_terms": True})), 2)
+        self.assertEqual(
+            len(self.titles({"folder": f"{folder} old",
+                             "folder_match": "exact",
+                             "multi_terms": True})), 0)
+
+    def test_multi_terms_regex_and_case_and_fts(self):
+        # A regex stays one whole pattern, spaces included, and
+        # the terms joiner does not split it.
+        self.assertEqual(
+            self.titles({"subject": "請求書 1月分|見積書",
+                         "subject_terms_joiner": "OR",
+                         "multi_terms": True, "regex": True}),
+            ["請求書 1月分"])
+        self.assertEqual(
+            len(self.titles({"sender": "SENDER@EXAMPLE.JP other",
+                             "sender_terms_joiner": "OR",
+                             "multi_terms": True,
+                             "case_sensitive": True})), 0)
+        # FTS narrowing with any-of terms, and with a short term
+        # mixed in on both joiners, stays correct.
+        self.assertEqual(
+            self.titles({"sender": "exa",
+                         "body": "確認ください 存在しない語",
+                         "body_terms_joiner": "OR",
+                         "multi_terms": True}),
+            ["請求書 1月分"])
+        self.assertEqual(
+            self.titles({"body": "確認ください 確認",
+                         "multi_terms": True}),
+            ["請求書 1月分"])
+        self.assertEqual(
+            self.titles({"body": "存在しない語 確認",
+                         "body_terms_joiner": "OR",
+                         "multi_terms": True}),
+            ["請求書 1月分"])
+        self.assertEqual(
+            self.titles({"body": "存在しない語 もう一つ",
+                         "body_terms_joiner": "OR",
+                         "multi_terms": True}),
+            [])
+
+    def test_multi_terms_form_summary_and_tag_rule(self):
+        cond = mcm.cond_from_form({
+            "sender": "a@example.jp b@example.jp",
+            "sender_terms_joiner": "OR",
+            "subject": "請求書", "subject_match": "exact"})
+        self.assertTrue(cond["multi_terms"])
+        self.assertEqual(cond["sender_terms_joiner"], "OR")
+        self.assertEqual(cond["subject_terms_joiner"], "AND")
+        self.assertEqual(cond["subject_match"], "exact")
+        summary = mcm.cond_summary(cond)
+        self.assertIn("[a@example.jp / b@example.jp]", summary)
+        self.assertIn("完全一致", summary)
+        html = mcm.cond_inputs_html(cond)
+        self.assertIn("name='sender_terms_joiner'", html)
+        self.assertIn("name='header_value_terms_joiner'", html)
+        self.assertIn("どれか一致", html)
+        # Saved and read back, the rule keeps its meaning at
+        # scan time as well as in search.
+        self.store.add_tag_rule_cond("複数語", cond)
+        rule = self.store.list_tag_rules()[-1]
+        saved = self.store.rule_cond(rule)
+        values = {"subject": "請求書", "sender": "b@example.jp",
+                  "recipients": "", "body": "", "to": "", "cc": "",
+                  "attachment": "", "folder": ""}
+        self.assertTrue(self.store._cond_matches(saved, values, []))
+        values["subject"] = "請求書 1月分"
+        self.assertFalse(self.store._cond_matches(saved, values, []))
+        # A legacy saved condition without the marker still
+        # matches its spaced value as one phrase.
+        legacy = {"subject": "請求書 1月分", "joiner": "AND",
+                  "regex": False, "case_sensitive": False}
+        values["subject"] = "請求書 1月分"
+        self.assertTrue(self.store._cond_matches(legacy, values, []))
+        values["subject"] = "1月分 請求書"
+        self.assertFalse(self.store._cond_matches(legacy, values, []))
+
 
 class ShutdownGuardTest(unittest.TestCase):
     def setUp(self):
