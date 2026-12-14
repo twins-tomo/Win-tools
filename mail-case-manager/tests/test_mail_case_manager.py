@@ -1146,10 +1146,15 @@ class MailCaseManagerTest(unittest.TestCase):
         status, _headers, body = request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn("HTTP依頼", body)
-        # Layout stretches with the window; sender column gets a
-        # generous share of the extra width.
+        # Layout stretches with the window; the sender column is
+        # widened modestly and the snippet keeps the remaining width.
         self.assertIn("width:min(96vw,1800px)", body)
-        self.assertIn("table.cases th.col-sender", body)
+        self.assertIn("table.cases th.col-title,table.cases td.col-title"
+                      "{width:24%", body)
+        self.assertIn("table.cases th.col-sender,table.cases td.col-sender"
+                      "{width:15%;min-width:min(200px,24vw)}", body)
+        self.assertIn("table.cases th.col-snippet,table.cases td.col-snippet"
+                      "{min-width:min(260px,32vw)}", body)
         self.assertIn("class='col-sender'", body)
         self.assertIn('class="cases"', body)
         csrf = re.search(r'name="csrf" value="([0-9a-f]+)"', body).group(1)
