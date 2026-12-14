@@ -56,7 +56,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.6"
+VERSION = "0.9.7"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -6732,9 +6732,12 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
                 return
             path = urllib.parse.urlparse(self.path).path
             if path == "/scan":
-                app.start_scan(int(form.get("source_id") or 0),
-                               quick=form.get("quick") == "1")
-                self.redirect("/sources")
+                if not app.start_scan(int(form.get("source_id") or 0),
+                                      quick=form.get("quick") == "1"):
+                    self.redirect("/sources?msg=" + urllib.parse.quote(
+                        "スキャンまたは最適化の実行中です。終わってから実行してください"))
+                else:
+                    self.redirect("/sources")
             elif path == "/maintenance/optimize":
                 if not self.is_loopback_client():
                     self.send_html(self.page("エラー", "<div class='card'>この操作はこのPCからだけできます。</div>"), 403)
