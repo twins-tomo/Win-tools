@@ -327,7 +327,9 @@ class MailCaseManagerTest(unittest.TestCase):
             source, progress=lambda name, found, total=None: progress_calls.append((found, total)))
         self.assertEqual(result["found"], 25)
         self.assertTrue(progress_calls)  # progress reported during scan
-        self.assertEqual(progress_calls[0], (0, 25))  # total known upfront
+        # Counting is reported first, then the total is known.
+        self.assertEqual(progress_calls[0], (0, None))
+        self.assertIn((0, 25), progress_calls)
         self.assertEqual(self.store.count_cases(), 25)
         page1 = self.store.list_cases(limit=10, offset=0)
         page3 = self.store.list_cases(limit=10, offset=20)
@@ -2205,6 +2207,113 @@ class TrayStateTest(unittest.TestCase):
             raise RuntimeError("tray gone")
         mcm._tray_state["set_ready"] = boom
         mcm.tray_set_ready()  # must not raise
+
+
+class ScanStallTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = mcm.Store(self.root / "data")
+
+    def tearDown(self):
+        self.store.conn.close()
+        self.tmp.cleanup()
+
+    def test_pages_and_progress_during_locked_scan(self):
+        mailbox = self.root / "sylpheed" / "inbox"
+        mailbox.mkdir(parents=True)
+        for i in range(30):
+            (mailbox / str(i + 1)).write_bytes(make_mail(
+                f"s{i}@example.jp", f"件名{i}", "本文です"))
+        source_id = self.store.add_source("sy", "sylpheed",
+                                          str(self.root / "sylpheed"))
+        source = self.store.get_source(source_id)
+        self.store.get_setting("accent")  # warm the settings cache
+        self.store.stats()  # warm aggregates
+        # Another writer holds the database write lock, as a
+        # background migration batch used to while the scan waited
+        # out its busy_timeout holding the store lock.
+        blocker = sqlite3.connect(str(self.store.db_path))
+        blocker.isolation_level = None
+        blocker.execute("BEGIN IMMEDIATE")
+        blocker.execute(
+            "UPDATE settings SET value = value WHERE key = 'accent'")
+        progress_calls = []
+        result = {}
+        thread = threading.Thread(
+            target=lambda: result.update(self.store.scan_source(
+                source,
+                progress=lambda n, f, t=None, current="":
+                    progress_calls.append((f, t, current)))),
+            daemon=True)
+        thread.start()
+        try:
+            time.sleep(1.0)
+            started = time.monotonic()
+            self.store.get_setting("accent")
+            self.store.stats()
+            self.store.list_cases()
+            self.assertLess(time.monotonic() - started, 2.0)
+            # Progress named the mail being processed.
+            self.assertTrue(any(c[2] for c in progress_calls))
+        finally:
+            blocker.execute("ROLLBACK")
+            blocker.close()
+        thread.join(timeout=30)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(result.get("found"), 30)
+
+    def test_background_write_pauses_during_scan(self):
+        self.store._scan_active = 1
+        conn = sqlite3.connect(str(self.store.db_path))
+        conn.isolation_level = None
+        done = []
+        thread = threading.Thread(
+            target=lambda: done.append(self.store._run_background_write(
+                conn, lambda: conn.execute(
+                    "UPDATE settings SET value = value "
+                    "WHERE key = 'accent'"))),
+            daemon=True)
+        thread.start()
+        time.sleep(0.7)
+        self.assertEqual(done, [])
+        self.store._scan_active = 0
+        thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        conn.close()
+
+    def test_scan_status_elapsed_keeps_moving(self):
+        app = mcm.App(self.store)
+        app.scan_state.update(running=True, message="スキャン中",
+                              started_at=time.time() - 65,
+                              updated_at=time.time() - 60,
+                              current="/mail/inbox/4401")
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     mcm.make_handler(app))
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever,
+                                  daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request("GET", "/api/scan-status")
+            response = conn.getresponse()
+            state = json.loads(response.read().decode("utf-8"))
+        finally:
+            conn.close()
+        self.assertGreaterEqual(state["elapsed"], 65)
+        self.assertGreaterEqual(state["stale_seconds"], 60)
+        self.assertEqual(state["current"], "/mail/inbox/4401")
+
+    def test_large_iso2022_body_decodes_fast(self):
+        body = ("あ" * 200000).encode("iso2022_jp")
+        started = time.monotonic()
+        text = mcm._decode_iso2022_lenient(body)
+        self.assertEqual(len(text), 200000)
+        self.assertLess(time.monotonic() - started, 2.0)
+
 
 
 if __name__ == "__main__":
