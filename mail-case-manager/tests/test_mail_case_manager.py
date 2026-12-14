@@ -852,8 +852,12 @@ class MailCaseManagerTest(unittest.TestCase):
             len(self.store.list_cases(query="xab", query_field="sender")), 1)
         self.assertEqual(
             len(self.store.list_cases(query="xab")), 1)
+        # Advanced search trusts a complete index instead: an
+        # empty candidate set is a true no-hit, and re-scanning
+        # every body with LIKE in that case took minutes on a
+        # large mailbox for a search with no results.
         self.assertEqual(
-            len(self.store.search_cases({"sender": "xab"})), 1)
+            len(self.store.search_cases({"sender": "xab"})), 0)
 
 
     def test_cc_quote_not_escaped(self):
@@ -1145,9 +1149,23 @@ class MailCaseManagerTest(unittest.TestCase):
             finally:
                 conn.close()
 
+        mcm.set_timing_log_path(self.store.data_dir / "app.log")
+        self.addCleanup(mcm.set_timing_log_path, None)
         status, _headers, body = request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn("HTTP依頼", body)
+        # First list view logs its breakdown; later views log only
+        # the total.
+        status, _headers, _body = request("GET", "/")
+        self.assertEqual(status, 200)
+        timing = (self.store.data_dir / "app.log").read_text(
+            encoding="utf-8")
+        self.assertIn("一覧初回表示", timing)
+        self.assertIn("件数取得", timing)
+        self.assertIn("統計", timing)
+        self.assertIn("一覧取得", timing)
+        self.assertIn("HTML生成", timing)
+        self.assertIn("一覧表示 2回目", timing)
         # Layout stretches with the window; the sender column is
         # widened modestly and the snippet keeps the remaining width.
         self.assertIn("width:min(96vw,1800px)", body)
@@ -1817,6 +1835,246 @@ class PrewarmTest(unittest.TestCase):
             self.assertEqual(
                 store.get_setting("storage_migration_done"), "1")
             store.conn.close()
+
+
+class AggregateSnapshotTest(unittest.TestCase):
+    def _store_with_case(self, root):
+        mailbox = root / "sylpheed"
+        inbox = mailbox / "inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "1").write_bytes(make_mail(
+            "s1@example.jp", "依頼S", "本文Sです",
+            date="Mon, 7 Dec 2026 10:00:00 +0900"))
+        (inbox / "2").write_bytes(make_mail(
+            "s2@example.jp", "Re: 依頼S", "返信です",
+            references=["s1@example.jp"],
+            date="Tue, 8 Dec 2026 10:00:00 +0900"))
+        store = mcm.Store(root / "data", background_delay=0)
+        source = store.get_source(store.add_source(
+            "sylpheed", "sylpheed", str(mailbox)))
+        store.scan_source(source)
+        store.set_setting("top_tags", "仕事")
+        case_id = int(store.list_cases()[0]["id"])
+        store.update_case(case_id, "未対応", "中", "", "", "仕事")
+        return store, case_id
+
+    def test_snapshot_restored_on_next_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store, _case_id = self._store_with_case(root)
+            store.start_prewarm()
+            self.assertTrue(store.wait_prewarm(timeout=10))
+            self.assertTrue(store.get_setting("agg_snapshot"))
+            store.conn.close()
+            # Next launch: aggregates come from the snapshot, with
+            # the same values, before any recomputation.
+            store = mcm.Store(root / "data", background_delay=0)
+            self.assertTrue(store._agg_cache)
+            self.assertEqual(store.stats()["messages"], 2)
+            today = datetime.now().date()
+            self.assertEqual(store.count_cases(
+                date_from=mcm.previous_fiscal_year_start(today),
+                date_to=today.isoformat()), 1)
+            self.assertEqual(store.all_tags(), ["仕事"])
+            self.assertEqual(store.tag_status_counts(["仕事"]),
+                             {"仕事": [1, 1]})
+            store.conn.close()
+
+    def test_snapshot_discarded_after_aggregate_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store, case_id = self._store_with_case(root)
+            store.start_prewarm()
+            self.assertTrue(store.wait_prewarm(timeout=10))
+            # A status change after the snapshot was saved bumps
+            # the epoch through the trigger, so the next launch
+            # must not serve the stale snapshot.
+            with store.lock:
+                store.conn.execute(
+                    "UPDATE cases SET status = '完了' WHERE id = ?",
+                    (case_id,))
+                store.conn.commit()
+            store.conn.close()
+            store = mcm.Store(root / "data", background_delay=0)
+            self.assertEqual(store._agg_cache, {})
+            self.assertEqual(store.stats()["open_cases"], 0)
+            store.conn.close()
+
+    def test_badge_click_snapshot_stays_fresh(self):
+        # Clearing a new flag adjusts the cached stats; the
+        # debounced snapshot save must persist the adjusted value
+        # under the new epoch.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store, case_id = self._store_with_case(root)
+            with store.lock:
+                store.conn.execute(
+                    "UPDATE cases SET new_flag = 1 WHERE id = ?",
+                    (case_id,))
+                store.conn.commit()
+            store.start_prewarm()
+            self.assertTrue(store.wait_prewarm(timeout=10))
+            self.assertEqual(store.stats()["new_cases"], 1)
+            store.clear_new_flag(case_id)
+            self.assertEqual(store.stats()["new_cases"], 0)
+            store._save_agg_snapshot()
+            store.conn.close()
+            store = mcm.Store(root / "data", background_delay=0)
+            self.assertEqual(store.stats()["new_cases"], 0)
+            store.conn.close()
+
+    def test_timing_log_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log_path = root / "data" / "app.log"
+            mcm.set_timing_log_path(log_path)
+            try:
+                mcm.log_timing("プロセス開始", detail="version test")
+                mcm.log_timing("一覧初回表示", 1.25,
+                               "件数取得 0.500秒 / 統計 0.250秒")
+            finally:
+                mcm.set_timing_log_path(None)
+            text = log_path.read_text(encoding="utf-8")
+            self.assertIn("[timing]", text)
+            self.assertIn("プロセス開始", text)
+            self.assertIn("一覧初回表示 1.250秒", text)
+            self.assertIn("件数取得 0.500秒", text)
+
+    def test_bat_fast_path_and_crlf(self):
+        bat = (Path(__file__).resolve().parent.parent
+               / "MailCaseManager.bat").read_bytes()
+        # CRLF everywhere, no lone LF.
+        self.assertNotIn(b"\n", bat.replace(b"\r\n", b""))
+        text = bat.decode("ascii")
+        # Fast path checks the stamp age with the bundled Python
+        # and jumps straight to launch, skipping PowerShell.
+        self.assertIn(".python-update-check", text)
+        self.assertIn("goto launch", text)
+        self.assertLess(text.index("goto launch"),
+                        text.index("powershell"))
+
+
+class AdvancedSearchExactTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        mailbox = self.root / "sylpheed"
+        inbox = mailbox / "inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "1").write_bytes(make_mail(
+            "e1@example.jp", "請求書", "本文です",
+            date="Mon, 7 Dec 2026 10:00:00 +0900",
+            extra_headers=["X-Mailer: TestMailer 1.0"]))
+        (inbox / "2").write_bytes(make_mail(
+            "e2@example.jp", "請求書 1月分", "本文です。確認ください",
+            date="Tue, 8 Dec 2026 10:00:00 +0900",
+            extra_headers=["X-Mailer: TestMailer 10.0"]))
+        self.store = mcm.Store(self.root / "data", background_delay=0)
+        source = self.store.get_source(self.store.add_source(
+            "sylpheed", "sylpheed", str(mailbox)))
+        self.store.scan_source(source)
+        # Attachment names for the exact-attachment check.
+        with self.store.lock:
+            self.store.conn.execute(
+                "UPDATE messages SET attachments_json = ? "
+                "WHERE subject = '請求書'",
+                ('[{"name": "請求書.pdf", "size": 10}]',))
+            self.store.conn.execute(
+                "UPDATE messages SET attachments_json = ? "
+                "WHERE subject = '請求書 1月分'",
+                ('[{"name": "請求書.pdf.bak", "size": 10}]',))
+            self.store.conn.commit()
+
+    def tearDown(self):
+        self.store.conn.close()
+        self.tmp.cleanup()
+
+    def titles(self, cond):
+        return sorted(r["title"] for r in self.store.search_cases(cond))
+
+    def test_partial_is_default(self):
+        self.assertEqual(self.titles({"subject": "請求書"}),
+                         ["請求書", "請求書 1月分"])
+
+    def test_exact_subject(self):
+        self.assertEqual(
+            self.titles({"subject": "請求書", "subject_match": "exact"}),
+            ["請求書"])
+
+    def test_exact_per_field_independent(self):
+        # Subject exact, body partial: only the first mail.
+        self.assertEqual(
+            self.titles({"subject": "請求書", "subject_match": "exact",
+                         "body": "本文"}),
+            ["請求書"])
+        # Subject partial, body exact.
+        self.assertEqual(
+            self.titles({"subject": "請求書", "body": "本文です",
+                         "body_match": "exact"}),
+            ["請求書"])
+
+    def test_exact_sender_and_case(self):
+        sender = "Sender <sender@example.jp>"
+        self.assertEqual(
+            len(self.titles({"sender": sender,
+                             "sender_match": "exact"})), 2)
+        self.assertEqual(
+            len(self.titles({"sender": sender.upper(),
+                             "sender_match": "exact"})), 2)
+        self.assertEqual(
+            len(self.titles({"sender": sender.upper(),
+                             "sender_match": "exact",
+                             "case_sensitive": True})), 0)
+        self.assertEqual(
+            len(self.titles({"sender": "sender@example.jp",
+                             "sender_match": "exact"})), 0)
+
+    def test_exact_keyword_header_attachment_folder(self):
+        self.assertEqual(
+            self.titles({"keyword": "請求書",
+                         "keyword_match": "exact"}), ["請求書"])
+        self.assertEqual(
+            self.titles({"header_name": "X-Mailer",
+                         "header_value": "TestMailer 1.0",
+                         "header_value_match": "exact"}), ["請求書"])
+        self.assertEqual(
+            self.titles({"attachment": "請求書.pdf",
+                         "attachment_match": "exact"}), ["請求書"])
+        folder = self.store.conn.execute(
+            "SELECT folder_path FROM locations LIMIT 1").fetchone()[0]
+        self.assertEqual(
+            len(self.titles({"folder": folder,
+                             "folder_match": "exact"})), 2)
+        self.assertEqual(
+            len(self.titles({"folder": folder[:-1],
+                             "folder_match": "exact"})), 0)
+
+    def test_regex_takes_precedence_over_exact(self):
+        self.assertEqual(
+            self.titles({"subject": "請求書.*", "subject_match": "exact",
+                         "regex": True}),
+            ["請求書", "請求書 1月分"])
+
+    def test_exact_short_term_and_timing_log(self):
+        log = self.root / "data" / "app.log"
+        mcm.set_timing_log_path(log)
+        try:
+            self.assertEqual(
+                self.titles({"subject": "請求", "subject_match": "exact"}),
+                [])
+        finally:
+            mcm.set_timing_log_path(None)
+        text = log.read_text(encoding="utf-8")
+        self.assertIn("[timing]", text)
+        self.assertIn("詳細検索", text)
+        self.assertIn("結果 0 件", text)
+
+    def test_sender_and_body_intersect(self):
+        self.assertEqual(
+            self.titles({"sender": "exa", "body": "確認ください"}),
+            ["請求書 1月分"])
+        self.assertEqual(
+            self.titles({"sender": "com", "body": "本文です"}), [])
 
 
 class TrayStateTest(unittest.TestCase):
