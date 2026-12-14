@@ -56,7 +56,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.2"
+VERSION = "0.9.3"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -69,6 +69,47 @@ def status_rank(value) -> int:
 def priority_rank(value) -> int:
     """Sort rank of a priority; blank/unknown sort after 低."""
     return PRIORITIES.index(value) if value in PRIORITIES else len(PRIORITIES)
+
+
+# --------------------------------------------------------------------------
+# Timing log (startup / first page diagnosis)
+# --------------------------------------------------------------------------
+# First-page slowness on a multi-GB mailbox could not be pinned down
+# from warm-cache measurements, so the few moments that matter --
+# process start, tray icon, Store init, server ready, and the first
+# list page with its breakdown -- are timed into data/app.log.
+# Later list pages log only their total, so the log stays small.
+
+_PROCESS_START = time.monotonic()
+_timing_log_path: Path | None = None
+_timing_lock = threading.Lock()
+
+
+def set_timing_log_path(path: Path | None) -> None:
+    global _timing_log_path
+    _timing_log_path = path
+
+
+def log_timing(label: str, seconds: float | None = None,
+               detail: str = "") -> None:
+    """Append one timing line to data/app.log.  Never raises."""
+    path = _timing_log_path
+    if path is None:
+        return
+    elapsed = time.monotonic() - _PROCESS_START
+    parts = [f"[timing] {datetime.now():%Y-%m-%d %H:%M:%S} {label}"]
+    if seconds is not None:
+        parts.append(f"{seconds:.3f}秒")
+    parts.append(f"(起動から {elapsed:.3f}秒)")
+    if detail:
+        parts.append(detail)
+    try:
+        with _timing_lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(" ".join(parts) + "\n")
+    except OSError:
+        pass
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
 ACCENT_PRESETS = {
     "#23406b": "紺 (既定)",
@@ -1629,6 +1670,64 @@ CREATE TABLE IF NOT EXISTS allowed_ips (
     note TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
+-- Aggregate epoch: bumped by triggers whenever a write can change
+-- the list-page aggregates (stats, default count, tag tallies).
+-- A persisted aggregate snapshot (see Store._save_agg_snapshot) is
+-- trusted on the next launch only while the epoch is unchanged, so
+-- the first page does not have to rescan a multi-GB database just
+-- to count cases.  Writes that cannot affect the aggregates --
+-- header compression, snippet clearing, title sync, priority and
+-- memo edits, location moves -- do not bump it.
+CREATE TRIGGER IF NOT EXISTS trg_agg_epoch_cases_insert
+AFTER INSERT ON cases BEGIN
+    INSERT INTO settings(key, value) VALUES ('agg_epoch', '1')
+    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_agg_epoch_cases_delete
+AFTER DELETE ON cases BEGIN
+    INSERT INTO settings(key, value) VALUES ('agg_epoch', '1')
+    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_agg_epoch_cases_update
+AFTER UPDATE OF status, tags, new_flag, due_date ON cases
+WHEN OLD.status <> NEW.status OR OLD.tags <> NEW.tags
+  OR OLD.new_flag <> NEW.new_flag
+  OR OLD.due_date IS NOT NEW.due_date BEGIN
+    INSERT INTO settings(key, value) VALUES ('agg_epoch', '1')
+    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_agg_epoch_messages_insert
+AFTER INSERT ON messages BEGIN
+    INSERT INTO settings(key, value) VALUES ('agg_epoch', '1')
+    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_agg_epoch_messages_delete
+AFTER DELETE ON messages BEGIN
+    INSERT INTO settings(key, value) VALUES ('agg_epoch', '1')
+    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_agg_epoch_messages_update
+AFTER UPDATE OF case_id, date_iso ON messages
+WHEN OLD.case_id <> NEW.case_id OR OLD.date_iso <> NEW.date_iso BEGIN
+    INSERT INTO settings(key, value) VALUES ('agg_epoch', '1')
+    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_agg_epoch_tag_rules_insert
+AFTER INSERT ON tag_rules BEGIN
+    INSERT INTO settings(key, value) VALUES ('agg_epoch', '1')
+    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_agg_epoch_tag_rules_delete
+AFTER DELETE ON tag_rules BEGIN
+    INSERT INTO settings(key, value) VALUES ('agg_epoch', '1')
+    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_agg_epoch_tag_rules_update
+AFTER UPDATE OF tag ON tag_rules
+WHEN OLD.tag <> NEW.tag BEGIN
+    INSERT INTO settings(key, value) VALUES ('agg_epoch', '1')
+    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;
+END;
 """
 
 
@@ -1788,44 +1887,7 @@ class Store:
         # recompiling (or even re-looking-up) the pattern each time is
         # measurable on a full scan.
         self._regex_cache: dict = {}
-
-        def regexp(pat, val, flags=0):
-            if not val:
-                return 0
-            key = (pat, flags)
-            rx = self._regex_cache.get(key)
-            if rx is None:
-                if len(self._regex_cache) > 64:
-                    self._regex_cache.clear()
-                rx = re.compile(pat, flags)
-                self._regex_cache[key] = rx
-            return 1 if rx.search(val) else 0
-
-        self.conn.create_function(
-            "REGEXP", 2, lambda pat, val: regexp(pat, val))
-        self.conn.create_function(
-            "REGEXPI", 2, lambda pat, val: regexp(pat, val, re.I))
-        def header_match(headers_json, name, value, regex, case_sensitive):
-            pairs = decode_headers(headers_json)
-            wanted = (name or "").lower()
-            for pair in pairs:
-                if len(pair) != 2 or str(pair[0]).lower() != wanted:
-                    continue
-                text = str(pair[1])
-                if regex:
-                    if re.search(value, text,
-                                 0 if case_sensitive else re.I):
-                        return 1
-                elif (value in text if case_sensitive
-                      else value.lower() in text.lower()):
-                    return 1
-            return 0
-
-        self.conn.create_function("HEADERMATCH", 5, header_match)
-        self.conn.create_function(
-            "PYCONTAINS", 3,
-            lambda val, needle, cs: 1 if val and (
-                needle in val if cs else needle.lower() in val.lower()) else 0)
+        self._register_functions(self.conn)
         # Top-page search runs the same message search twice (count and
         # list); cache the ids until a scan changes the messages.
         self._search_cache: dict = {}
@@ -1847,6 +1909,12 @@ class Store:
         # so an aggregate computed across such a write is not
         # stored over the adjustment.
         self._agg_generation = 0
+        # Aggregate epoch (see the trg_agg_epoch_* triggers) each
+        # cache entry was computed at.  Entries whose epoch still
+        # matches the database can be persisted as a snapshot and
+        # restored on the next launch.
+        self._agg_cache_epoch: dict = {}
+        self._snapshot_timer: threading.Timer | None = None
         self._settings_cache: dict | None = None
         self._tag_rules_cache = None
         self.fts_trigram = False
@@ -1898,6 +1966,11 @@ class Store:
                     self.conn.execute(ddl)
             self.fts = self._init_fts()
             self.conn.commit()
+            # Restore the persisted aggregate snapshot when no
+            # aggregate-affecting write happened since it was saved
+            # (epoch unchanged), so the first list page does not
+            # rescan the whole database to count cases.
+            self._load_agg_snapshot()
             storage_done = self._stored_setting(
                 "storage_migration_done") == "1"
             try:
@@ -2190,6 +2263,7 @@ class Store:
             self.conn.execute("VACUUM")
             self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             self._agg_cache.clear()
+            self._agg_cache_epoch.clear()
             self._search_cache.clear()
             after = self.db_info()
         return {"before": before, "after": after}
@@ -2847,6 +2921,75 @@ class Store:
              parsed.body_text))
 
     # -- queries ------------------------------------------------------------
+    def _register_functions(self, conn) -> None:
+        """Search helper functions, registered on the store
+        connection and on every read connection (advanced search
+        runs on a read connection so it does not hold the store
+        lock for minutes on a large mailbox)."""
+        def regexp(pat, val, flags=0):
+            if not val:
+                return 0
+            key = (pat, flags)
+            rx = self._regex_cache.get(key)
+            if rx is None:
+                if len(self._regex_cache) > 64:
+                    self._regex_cache.clear()
+                rx = re.compile(pat, flags)
+                self._regex_cache[key] = rx
+            return 1 if rx.search(val) else 0
+
+        conn.create_function(
+            "REGEXP", 2, lambda pat, val: regexp(pat, val))
+        conn.create_function(
+            "REGEXPI", 2, lambda pat, val: regexp(pat, val, re.I))
+
+        def header_match(headers_json, name, value, regex,
+                         case_sensitive, exact=0):
+            pairs = decode_headers(headers_json)
+            wanted = (name or "").lower()
+            for pair in pairs:
+                if len(pair) != 2 or str(pair[0]).lower() != wanted:
+                    continue
+                text = str(pair[1])
+                if regex:
+                    if re.search(value, text,
+                                 0 if case_sensitive else re.I):
+                        return 1
+                elif exact:
+                    if (value == text if case_sensitive
+                            else value.lower() == text.lower()):
+                        return 1
+                elif (value in text if case_sensitive
+                      else value.lower() in text.lower()):
+                    return 1
+            return 0
+
+        conn.create_function("HEADERMATCH", 6, header_match)
+        conn.create_function(
+            "PYCONTAINS", 3,
+            lambda val, needle, cs: 1 if val and (
+                needle in val if cs else needle.lower() in val.lower()) else 0)
+        conn.create_function(
+            "PYEXACT", 3,
+            lambda val, needle, cs: 1 if val is not None and (
+                val == needle if cs
+                else str(val).lower() == needle.lower()) else 0)
+
+        def attachment_exact(attachments_json, value, case_sensitive):
+            try:
+                items = json.loads(attachments_json or "[]")
+            except (ValueError, TypeError):
+                return 0
+            for item in items if isinstance(items, list) else []:
+                name = str(item.get("name", "")) \
+                    if isinstance(item, dict) else ""
+                if (name == value if case_sensitive
+                        else name.lower() == value.lower()):
+                    return 1
+            return 0
+
+        conn.create_function("ATTACHMENTEXACT", 3, attachment_exact)
+
     def _read_connection(self):
         """A short-lived read connection for aggregate/list queries.
 
@@ -2867,6 +3010,7 @@ class Store:
             conn.execute("PRAGMA mmap_size = 268435456")
         except sqlite3.Error:
             pass
+        self._register_functions(conn)
         return conn
 
     def _cached(self, key, compute):
@@ -2882,6 +3026,7 @@ class Store:
                 generation = self._agg_generation
                 if changes != self._agg_cache_changes:
                     self._agg_cache.clear()
+                    self._agg_cache_epoch.clear()
                     self._agg_cache_changes = changes
                 if key in self._agg_cache:
                     return self._agg_cache[key]
@@ -2897,7 +3042,9 @@ class Store:
         try:
             conn = self._read_connection()
             try:
+                epoch = self._agg_epoch(conn)
                 value = compute(conn)
+                epoch_stable = self._agg_epoch(conn) == epoch
             finally:
                 conn.close()
         except BaseException:
@@ -2912,8 +3059,26 @@ class Store:
                     and self._agg_generation == generation:
                 if len(self._agg_cache) > 64:
                     self._agg_cache.clear()
+                    self._agg_cache_epoch.clear()
                 self._agg_cache[key] = value
-            return value
+                if epoch_stable:
+                    self._agg_cache_epoch[key] = epoch
+                else:
+                    self._agg_cache_epoch.pop(key, None)
+        if key[0] in ("stats", "count", "all_tags",
+                      "tag_status_counts"):
+            self._schedule_agg_snapshot()
+        return value
+
+    @staticmethod
+    def _agg_epoch(conn) -> int:
+        try:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = 'agg_epoch'"
+            ).fetchone()
+            return int(row[0]) if row else 0
+        except (sqlite3.Error, ValueError):
+            return -1
 
     def _note_small_write(self, adjust=None, drop=None) -> None:
         """Keep the aggregate cache across a small row update.
@@ -2933,6 +3098,129 @@ class Store:
         if drop is not None:
             for key in [k for k in self._agg_cache if drop(k)]:
                 del self._agg_cache[key]
+                self._agg_cache_epoch.pop(key, None)
+        # Entries kept (or adjusted) above are valid at the new
+        # epoch the write just created.
+        epoch = self._agg_epoch(self.conn)
+        for key in self._agg_cache:
+            if key in self._agg_cache_epoch:
+                self._agg_cache_epoch[key] = epoch
+        self._schedule_agg_snapshot()
+
+    # -- persisted aggregate snapshot --------------------------------------
+    # The first list page after launch otherwise pays the cold
+    # count/stats/tag scans over a multi-GB database, and opening
+    # the page before prewarming finishes just waits for the same
+    # scans.  Persisting the default view's aggregates, tagged
+    # with the aggregate epoch they were computed at, lets the
+    # next launch serve them instantly when nothing that affects
+    # them was written in between (triggers bump the epoch).
+
+    def _schedule_agg_snapshot(self) -> None:
+        """Save the snapshot a few seconds after aggregates settle,
+        coalescing bursts (prewarm computes four in a row)."""
+        with self.lock:
+            if self._snapshot_timer is not None:
+                self._snapshot_timer.cancel()
+            timer = threading.Timer(3.0, self._save_agg_snapshot)
+            timer.daemon = True
+            self._snapshot_timer = timer
+            timer.start()
+
+    def _save_agg_snapshot(self) -> None:
+        """Persist snapshot-eligible cache entries at the current
+        epoch.  Entries computed at an older epoch are skipped, so
+        a stale value is never saved under a fresh epoch."""
+        try:
+            with self.lock:
+                epoch = self._agg_epoch(self.conn)
+                if epoch < 0:
+                    return
+                snapshot: dict = {"epoch": epoch}
+                for key, value in self._agg_cache.items():
+                    if self._agg_cache_epoch.get(key) != epoch:
+                        continue
+                    if key[0] == "stats":
+                        snapshot["stats"] = {"date": key[1],
+                                             "value": value}
+                    elif key[0] == "count" and key[1:9] == (
+                            "", "", 0, "", False, False, "all", False) \
+                            and key[11] == "":
+                        snapshot["count"] = {"date_from": key[9],
+                                             "date_to": key[10],
+                                             "value": value}
+                    elif key[0] == "all_tags":
+                        snapshot["all_tags"] = value
+                    elif key[0] == "tag_status_counts":
+                        snapshot["tag_status_counts"] = {
+                            "tags": list(key[1]),
+                            "value": {tag: list(pair) for tag, pair
+                                      in value.items()}}
+                if len(snapshot) <= 1:
+                    return
+                payload = json.dumps(snapshot, ensure_ascii=False)
+            # Write without the store lock: a settings upsert is
+            # tiny, and holding the lock through a busy_timeout
+            # wait would stall page loads behind it.
+            conn = sqlite3.connect(str(self.db_path), timeout=30)
+            try:
+                conn.execute("PRAGMA busy_timeout = 5000")
+                conn.execute(
+                    "INSERT INTO settings(key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    ("agg_snapshot", payload))
+                conn.commit()
+            finally:
+                conn.close()
+            with self.lock:
+                if self._settings_cache is not None:
+                    self._settings_cache["agg_snapshot"] = payload
+        except Exception:
+            # A snapshot is only an optimization; the next launch
+            # simply recomputes the aggregates.
+            pass
+
+    def _load_agg_snapshot(self) -> None:
+        """Restore persisted aggregates into the cache when the
+        epoch is unchanged.  Caller holds the lock (init time)."""
+        try:
+            raw = self._stored_setting("agg_snapshot")
+            if not raw:
+                return
+            snapshot = json.loads(raw)
+            epoch = self._agg_epoch(self.conn)
+            if epoch < 0 or snapshot.get("epoch") != epoch:
+                return
+            entries = {}
+            stats = snapshot.get("stats")
+            if isinstance(stats, dict) and isinstance(
+                    stats.get("value"), dict):
+                entries[("stats", stats.get("date", ""))] = stats["value"]
+            count = snapshot.get("count")
+            if isinstance(count, dict) and isinstance(
+                    count.get("value"), int):
+                entries[("count", "", "", 0, "", False, False, "all",
+                         False, count.get("date_from", ""),
+                         count.get("date_to", ""), "")] = count["value"]
+            if isinstance(snapshot.get("all_tags"), list):
+                entries[("all_tags",)] = snapshot["all_tags"]
+            tsc = snapshot.get("tag_status_counts")
+            if isinstance(tsc, dict) and isinstance(
+                    tsc.get("value"), dict):
+                entries[("tag_status_counts",
+                         tuple(tsc.get("tags") or []))] = {
+                    tag: list(pair) for tag, pair
+                    in tsc["value"].items()}
+            if not entries:
+                return
+            self._agg_cache.update(entries)
+            for key in entries:
+                self._agg_cache_epoch[key] = epoch
+            self._agg_cache_changes = self.conn.total_changes
+            log_timing("集計スナップショット読み込み",
+                       detail=f"{len(entries)} 件")
+        except Exception:
+            pass
 
     def stats(self) -> dict:
         # Overdue depends on the calendar day, so the day is
@@ -2984,6 +3272,7 @@ class Store:
 
     def _prewarm(self) -> None:
         _lower_thread_priority()
+        started = time.monotonic()
         try:
             today = datetime.now().date()
             date_from = (self.get_setting("default_date_from", "")
@@ -3008,6 +3297,10 @@ class Store:
             # rows themselves are not cached.
             self.list_cases(limit=page_size, date_from=date_from,
                             date_to=date_to)
+            # Persist now, not only on the debounce timer, so a
+            # short session still leaves a snapshot for next time.
+            self._save_agg_snapshot()
+            log_timing("集計先読み完了", time.monotonic() - started)
         except Exception:
             # Prewarming is an optimization; the first page simply
             # computes the aggregates itself if this fails.
@@ -3096,12 +3389,19 @@ class Store:
         """Advanced search. cond keys: keyword, subject, sender, recipients,
         body, attachment, folder, date_from, date_to, status,
         has_attachment, only_new, only_missing, joiner ('AND'/'OR'),
-        regex (bool), case_sensitive (bool). Returns case rows with
-        match_count. Raises ValueError on a bad regex."""
+        regex (bool), case_sensitive (bool), and per-field match
+        modes '<field>_match' / 'header_value_match' ('partial'
+        default, or 'exact'; regex takes precedence over the mode).
+        Returns case rows with match_count. Raises ValueError on a
+        bad regex."""
+        started = time.monotonic()
         use_regex = bool(cond.get("regex"))
         case_sensitive = bool(cond.get("case_sensitive"))
 
-        def expr(column: str, value: str):
+        def exact_mode(key: str) -> bool:
+            return cond.get(f"{key}_match") == "exact"
+
+        def expr(column: str, value: str, exact: bool = False):
             if use_regex:
                 try:
                     re.compile(value)
@@ -3109,6 +3409,12 @@ class Store:
                     raise ValueError(f"正規表現が不正です: {exc}") from exc
                 func = "REGEXP" if case_sensitive else "REGEXPI"
                 return f"{func}(?, {column})", [value]
+            if exact:
+                if case_sensitive:
+                    return f"{column} = ?", [value]
+                if self._native_match_ok(value):
+                    return f"{column} = ? COLLATE NOCASE", [value]
+                return (f"PYEXACT({column}, ?, ?)", [value, 0])
             if case_sensitive:
                 return f"instr({column}, ?) > 0", [value]
             if self._native_match_ok(value):
@@ -3125,24 +3431,48 @@ class Store:
             "body": "m.body_text",
             "attachment": "m.attachments_json",
         }
-        parts: list[str] = []
-        params: list = []
+        # Each part: (sql, params, fts) where fts is (value, columns)
+        # when the trigram index can narrow this condition, else
+        # None.  A partial condition the index covers needs no
+        # exact re-verification once candidates come from the
+        # index: a trigram phrase match is a substring match, and
+        # re-checking it with LIKE over every candidate body was
+        # what made sender+body searches take minutes (the old
+        # code narrowed by only the first condition, then LIKE-
+        # scanned the bodies of all its candidates).
+        parts: list[tuple[str, list, tuple | None]] = []
         keyword = (cond.get("keyword") or "").strip()
         if keyword:
             kw_parts, kw_params = [], []
             for column in ("m.subject", "m.sender", "m.recipients",
                            "m.body_text"):
-                e, p = expr(column, keyword)
+                e, p = expr(column, keyword, exact_mode("keyword"))
                 kw_parts.append(e)
                 kw_params.extend(p)
-            parts.append("(" + " OR ".join(kw_parts) + ")")
-            params.extend(kw_params)
+            fts = None
+            if len(keyword) >= 3 and self._native_match_ok(keyword):
+                fts = (keyword, ["subject", "sender", "recipients",
+                                  "body_text"])
+            parts.append(("(" + " OR ".join(kw_parts) + ")",
+                          kw_params, fts))
         for key, column in field_map.items():
             value = (cond.get(key) or "").strip()
-            if value:
-                e, p = expr(column, value)
-                parts.append(e)
-                params.extend(p)
+            if not value:
+                continue
+            if key == "attachment" and exact_mode(key) \
+                    and not use_regex:
+                parts.append((
+                    "ATTACHMENTEXACT(m.attachments_json, ?, ?)",
+                    [value, 1 if case_sensitive else 0], None))
+                continue
+            e, p = expr(column, value, exact_mode(key))
+            fts = None
+            if key in ("subject", "sender", "recipients", "body") \
+                    and len(value) >= 3 \
+                    and self._native_match_ok(value):
+                fts_column = {"body": "body_text"}.get(key, key)
+                fts = (value, [fts_column])
+            parts.append((e, p, fts))
         header_name = (cond.get("header_name") or "").strip()
         header_value = (cond.get("header_value") or "").strip()
         if header_name and header_value:
@@ -3153,95 +3483,176 @@ class Store:
                     re.compile(header_value)
                 except re.error as exc:
                     raise ValueError(f"正規表現が不正です: {exc}") from exc
-            parts.append("HEADERMATCH(m.headers_json, ?, ?, ?, ?)")
-            params.extend([header_name, header_value,
-                           1 if use_regex else 0,
-                           1 if case_sensitive else 0])
+            parts.append((
+                "HEADERMATCH(m.headers_json, ?, ?, ?, ?, ?)",
+                [header_name, header_value,
+                 1 if use_regex else 0,
+                 1 if case_sensitive else 0,
+                 1 if exact_mode("header_value") else 0], None))
         folder = (cond.get("folder") or "").strip()
         if folder:
-            e, p = expr("l.folder_path", folder)
-            parts.append(
+            e, p = expr("l.folder_path", folder, exact_mode("folder"))
+            parts.append((
                 "EXISTS (SELECT 1 FROM locations l "
-                f"WHERE l.message_id = m.id AND {e})")
-            params.extend(p)
+                f"WHERE l.message_id = m.id AND {e})", p, None))
 
         joiner = "OR" if cond.get("joiner") == "OR" else "AND"
-        where = []
-        if parts:
-            where.append("(" + f" {joiner} ".join(parts) + ")")
+        extra_where: list[str] = []
+        extra_params: list = []
         if cond.get("date_from"):
-            where.append("m.date_iso >= ?")
-            params.append(cond["date_from"])
+            extra_where.append("m.date_iso >= ?")
+            extra_params.append(cond["date_from"])
         if cond.get("date_to"):
-            where.append("m.date_iso < date(?, '+1 day')")
-            params.append(cond["date_to"])
+            extra_where.append("m.date_iso < date(?, '+1 day')")
+            extra_params.append(cond["date_to"])
         if cond.get("status"):
-            where.append("c.status = ?")
-            params.append(cond["status"])
+            extra_where.append("c.status = ?")
+            extra_params.append(cond["status"])
         if cond.get("has_attachment"):
-            where.append("m.attachments_json != '[]'")
+            extra_where.append("m.attachments_json != '[]'")
         if cond.get("only_new"):
-            where.append("c.new_flag = 1")
+            extra_where.append("c.new_flag = 1")
         if cond.get("only_missing"):
-            where.append(
+            extra_where.append(
                 "NOT EXISTS (SELECT 1 FROM locations l "
                 "WHERE l.message_id = m.id AND l.present = 1)")
-        # With AND joining, one indexable condition can narrow the
-        # candidates through the trigram index; the exact clauses
-        # above still verify every condition. OR joining cannot,
-        # because other conditions may match outside the candidates.
-        candidate_join = ""
-        candidate_params: list = []
+
+        # With AND joining, every indexable condition narrows the
+        # candidates through the trigram index at once (sender AND
+        # body intersect in the index, instead of one condition's
+        # candidates being LIKE-scanned for the other).  OR joining
+        # cannot, because other conditions may match outside the
+        # candidates.  Exact-mode conditions still narrow (an exact
+        # match contains the phrase) but keep their exact clause.
+        candidate_match = ""
+        covered: set[int] = set()
         if (not use_regex and joiner == "AND"
                 and self.fts and self.fts_trigram):
-            eligible = []
+            match_parts = []
+            for index, (_sql, _params, fts) in enumerate(parts):
+                if fts is None:
+                    continue
+                value, columns = fts
+                phrase = '"' + value.replace('"', '""') + '"'
+                match_parts.append(
+                    "(" + " OR ".join(f"{c} : {phrase}"
+                                      for c in columns) + ")")
+            part_keys = []
             if keyword:
-                eligible.append((keyword, ["subject", "sender",
-                                           "recipients", "body_text"]))
-            for key in ("subject", "sender", "recipients", "body"):
-                value = (cond.get(key) or "").strip()
-                if value:
-                    column = {"body": "body_text"}.get(key, key)
-                    eligible.append((value, [column]))
-            for value, columns in eligible:
-                if len(value) >= 3 and self._native_match_ok(value):
-                    candidate_join = (
-                        " JOIN (SELECT rowid AS mid FROM messages_fts "
-                        "WHERE messages_fts MATCH ?) f ON f.mid = m.id")
-                    candidate_params = [
-                        self._fts_match_expr([value], columns)]
-                    break
-        def run(join: str, join_params: list):
-            sql = """
-                SELECT c.*, COUNT(m.id) AS match_count,
-                       (SELECT COUNT(*) FROM messages mm
-                        WHERE mm.case_id = c.id) AS message_count,
-                       (SELECT mm.subject FROM messages mm
-                        WHERE mm.case_id = c.id
-                        ORDER BY mm.date_iso DESC, mm.id DESC LIMIT 1)
-                           AS latest_subject,
-                       (SELECT mm.subject FROM messages mm
-                        WHERE mm.case_id = c.id
-                        ORDER BY mm.date_iso ASC, mm.id ASC LIMIT 1)
-                           AS first_subject
-                FROM cases c JOIN messages m ON m.case_id = c.id
-            """ + join
-            run_params = join_params + params
-            if where:
-                sql += " WHERE " + " AND ".join(where)
-            sql += (" GROUP BY c.id ORDER BY c.last_message_at DESC LIMIT ?")
-            run_params.append(limit)
-            return self.conn.execute(sql, run_params).fetchall()
+                part_keys.append("keyword")
+            part_keys.extend(
+                key for key in field_map if (cond.get(key) or "").strip())
+            if header_name and header_value:
+                part_keys.append("header_value")
+            if folder:
+                part_keys.append("folder")
+            for index, (_sql, _params, fts) in enumerate(parts):
+                if fts is None or case_sensitive:
+                    continue
+                if index < len(part_keys) \
+                        and exact_mode(part_keys[index]):
+                    continue
+                covered.add(index)
+            if match_parts:
+                candidate_match = " AND ".join(match_parts)
 
-        with self.lock:
-            rows = run(candidate_join, candidate_params)
-            if candidate_join and not rows:
-                # The trigram index is only a narrowing aid; if it
-                # yields nothing (tokenization edge case or a stale
-                # index row), verify with the exact clauses alone
-                # instead of reporting no hits.
-                rows = run("", [])
+        def build_where(skip_covered: bool):
+            clauses, params = [], []
+            active = [(sql, p) for index, (sql, p, _fts)
+                      in enumerate(parts)
+                      if not (skip_covered and index in covered)]
+            if active:
+                clauses.append(
+                    "(" + f" {joiner} ".join(sql for sql, _p in active)
+                    + ")")
+                for _sql, p in active:
+                    params.extend(p)
+            clauses.extend(extra_where)
+            params.extend(extra_params)
+            return clauses, params
+
+        def run(conn, use_candidates: bool):
+            clauses, params = build_where(use_candidates)
+            join = " JOIN cand f ON f.mid = m.id" if use_candidates else ""
+            # Phase 1 picks the cases only.  Selecting c.* and the
+            # per-case subqueries in the same query made SQLite
+            # evaluate them for every matching group before the
+            # LIMIT, which dominated common-term searches.
+            sql = ("SELECT c.id AS cid, COUNT(m.id) AS match_count "
+                   "FROM cases c JOIN messages m ON m.case_id = c.id"
+                   + join)
+            if clauses:
+                sql += " WHERE " + " AND ".join(clauses)
+            sql += (" GROUP BY c.id ORDER BY c.last_message_at DESC "
+                    "LIMIT ?")
+            picked = conn.execute(sql, params + [limit]).fetchall()
+            if not picked:
+                return []
+            ids = [int(r["cid"]) for r in picked]
+            placeholders = ",".join("?" * len(ids))
+            details = {
+                int(r["id"]): dict(r)
+                for r in conn.execute(
+                    f"""
+                    SELECT c.*,
+                           (SELECT COUNT(*) FROM messages mm
+                            WHERE mm.case_id = c.id) AS message_count,
+                           (SELECT mm.subject FROM messages mm
+                            WHERE mm.case_id = c.id
+                            ORDER BY mm.date_iso DESC, mm.id DESC LIMIT 1)
+                               AS latest_subject,
+                           (SELECT mm.subject FROM messages mm
+                            WHERE mm.case_id = c.id
+                            ORDER BY mm.date_iso ASC, mm.id ASC LIMIT 1)
+                               AS first_subject
+                    FROM cases c WHERE c.id IN ({placeholders})
+                    """, ids)}
+            rows = []
+            for r in picked:
+                row = details.get(int(r["cid"]))
+                if row is not None:
+                    row["match_count"] = r["match_count"]
+                    rows.append(row)
             return rows
+
+        # A read connection, not the store lock: a long search must
+        # not block badge clicks and page loads behind it (and
+        # background writes do not block it either, under WAL).
+        conn = self._read_connection()
+        try:
+            if candidate_match:
+                # Materialize candidates in a temp table: the
+                # planner then scans the messages case index and
+                # probes the temp table instead of fetching every
+                # candidate message row, and an empty candidate
+                # set is known before the main query runs.
+                conn.execute(
+                    "CREATE TEMP TABLE cand (mid INTEGER PRIMARY KEY)")
+                conn.execute(
+                    "INSERT INTO cand SELECT rowid FROM messages_fts "
+                    "WHERE messages_fts MATCH ?", (candidate_match,))
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM cand").fetchone()[0]
+                rows = run(conn, True) if count else []
+            else:
+                rows = run(conn, False)
+            # No exact-scan fallback when the index yields
+            # nothing: fts_trigram is only true once the index is
+            # complete and maintained, and a trigram phrase match
+            # is a substring match, so an empty candidate set is
+            # a true no-hit.  The old fallback re-scanned every
+            # body with LIKE in exactly that case, which took
+            # minutes on a large mailbox for a search with no
+            # results at all.
+        finally:
+            conn.close()
+            log_timing(
+                "詳細検索", time.monotonic() - started,
+                f"結果 {len(rows) if 'rows' in locals() else 0} 件 / "
+                f"FTS候補絞り込み {'あり' if candidate_match else 'なし'} / "
+                f"組み合わせ {joiner}"
+                + (" / 正規表現" if use_regex else ""))
+        return rows
 
     def count_cases(self, query: str = "", status: str = "", source_id: int = 0,
                     folder: str = "", only_new: bool = False,
@@ -3587,6 +3998,7 @@ class Store:
                         self.conn.execute("PRAGMA busy_timeout = 30000")
                     if stale_before:
                         self._agg_cache.clear()
+                        self._agg_cache_epoch.clear()
                         self._agg_cache_changes = \
                             self.conn.total_changes
                     else:
@@ -4519,6 +4931,8 @@ class App:
                             "elapsed": 0, "elapsed_text": "0秒"}
         self._auto_scan_last = time.monotonic()
         self._auto_scan_thread = None
+        self._list_views = 0
+        self._list_views_lock = threading.Lock()
 
     def auto_quick_scan_settings(self) -> tuple[bool, float]:
         enabled = self.store.get_setting("auto_quick_scan", "0") == "1"
@@ -4808,8 +5222,15 @@ def make_handler(app: App):
                 ("folder", "フォルダ名"),
             ]
             cond = {key: params.get(key, "") for key, _ in fields}
+            for key, _label in fields:
+                cond[f"{key}_match"] = (
+                    "exact" if params.get(f"{key}_match") == "exact"
+                    else "partial")
             cond["header_name"] = params.get("header_name", "")
             cond["header_value"] = params.get("header_value", "")
+            cond["header_value_match"] = (
+                "exact" if params.get("header_value_match") == "exact"
+                else "partial")
             cond.update({
                 "date_from": params.get("date_from", ""),
                 "date_to": params.get("date_to", ""),
@@ -4854,9 +5275,20 @@ def make_handler(app: App):
                 elif not results_html:
                     results_html = "<p>一致する案件はありませんでした。</p>"
 
+            def match_select(key):
+                mode = params.get(f"{key}_match", "partial")
+                options = "".join(
+                    f"<option value='{v}'"
+                    f"{' selected' if mode == v else ''}>{label}</option>"
+                    for v, label in (("partial", "部分一致"),
+                                     ("exact", "完全一致")))
+                return (f"<select name='{key}_match' "
+                        f"title='一致方法'>{options}</select>")
+
             def text_input(key, label):
                 return (f"<label>{label} <input name='{key}' size='40' "
-                        f"value=\"{esc(params.get(key, ''))}\"></label>")
+                        f"value=\"{esc(params.get(key, ''))}\"></label> "
+                        + match_select(key))
 
             def check(key, label):
                 mark = " checked" if params.get(key) == "1" else ""
@@ -4880,7 +5312,7 @@ def make_handler(app: App):
 <label>任意ヘッダ <input name="header_name" size="22" list="header-names"
  placeholder="例: X-Mailer" value="{esc(cond['header_name'])}"></label>
 <label>の値 <input name="header_value" size="32"
- value="{esc(cond['header_value'])}"></label>
+ value="{esc(cond['header_value'])}"></label> {match_select('header_value')}
 <datalist id="header-names">
 <option value="X-Mailer"><option value="List-Id"><option value="Reply-To">
 <option value="Return-Path"><option value="Authentication-Results">
@@ -4898,14 +5330,15 @@ def make_handler(app: App):
 </form>
 <p class="small">正規表現は Python 形式です。例: 件名に「請求|見積」、差出人に「@example\\.com$」。
 日付・ステータス・チェック項目は、組み合わせ設定にかかわらず常に AND です。
-To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度行うと
-既存メールにも反映されます。</p>
+各条件ごとに部分一致か完全一致かを選べます。正規表現を使う場合は、
+完全一致・部分一致の指定より正規表現が優先されます。</p>
 {results_html}
 </div>
 """
             self.send_html(self.page("詳細検索", body))
 
         def view_cases(self, params: dict):
+            view_started = time.monotonic()
             query = params.get("q", "")
             query_field = params.get("qfield", "all")
             if query_field not in SEARCH_FIELDS:
@@ -4942,9 +5375,11 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
             saved_columns = store.get_setting(
                 "columns", ",".join(DEFAULT_COLUMNS))
             columns = [c for c in saved_columns.split(",") if c in LIST_COLUMNS]
+            count_started = time.monotonic()
             total = (0 if search_error else store.count_cases(
                 query, status, source_id, folder, only_new, only_missing,
                 query_field, query_regex, date_from, date_to, tag_filter))
+            count_seconds = time.monotonic() - count_started
             pages = max(1, (total + page_size - 1) // page_size)
             try:
                 page_no = int(params.get("page") or 1)
@@ -4956,12 +5391,15 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
                 sort = ""
             title_mode = store.get_setting("title_mode", "latest")
             search_always = store.get_setting("search_always", "0") == "1"
+            list_started = time.monotonic()
             cases = ([] if search_error else store.list_cases(
                 query, status, source_id, folder, only_new, only_missing,
                 limit=page_size, offset=(page_no - 1) * page_size,
                 sort=sort, query_field=query_field,
                 query_regex=query_regex, date_from=date_from,
                 date_to=date_to, tag=tag_filter))
+            list_seconds = time.monotonic() - list_started
+            html_started = time.monotonic()
             sources = store.list_sources()
             today = datetime.now().strftime("%Y-%m-%d")
 
@@ -5100,7 +5538,9 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
                 for key, label in LIST_COLUMNS.items())
             bulk_status_options = "".join(
                 f"<option>{s}</option>" for s in STATUSES)
+            tags_started = time.monotonic()
             all_tags = store.all_tags()
+            tags_seconds = time.monotonic() - tags_started
             tag_filter_options = "<option value=''>タグ問わず</option>" + "".join(
                 f"<option value='{esc(t)}'"
                 f"{' selected' if t == tag_filter else ''}>{esc(t)}</option>"
@@ -5165,7 +5605,9 @@ To・Cc・任意ヘッダの検索は、更新後に通常スキャンを一度�
             msg = search_error or params.get("msg", "")
             msg_note = f"<div class='card'>{esc(msg)}</div>" if msg else ""
             top_tags = parse_tags(store.get_setting("top_tags", ""))
+            tags_started = time.monotonic()
             top_tag_counts = store.tag_status_counts(top_tags)
+            tags_seconds += time.monotonic() - tags_started
             top_tag_chips = "".join(
                 f"<a class='badge top-tag' "
                 f"href='/?tag={urllib.parse.quote(tag)}'>"
@@ -5409,7 +5851,32 @@ async function pollScan(){{
 }}
 if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
 </script>"""
-            self.send_html(self.page("案件一覧", content))
+            html_seconds = (time.monotonic() - html_started
+                            - tags_seconds)
+            # page() reads stats for the header; time it separately
+            # here so the first-view breakdown shows it.  The call
+            # inside page() then hits the aggregate cache.
+            stats_started = time.monotonic()
+            store.stats()
+            stats_seconds = time.monotonic() - stats_started
+            page_started = time.monotonic()
+            body = self.page("案件一覧", content)
+            html_seconds += time.monotonic() - page_started
+            with app._list_views_lock:
+                app._list_views += 1
+                view_no = app._list_views
+            total_seconds = time.monotonic() - view_started
+            if view_no == 1:
+                log_timing(
+                    "一覧初回表示", total_seconds,
+                    f"件数取得 {count_seconds:.3f}秒 / "
+                    f"統計 {stats_seconds:.3f}秒 / "
+                    f"一覧取得 {list_seconds:.3f}秒 / "
+                    f"タグ集計 {tags_seconds:.3f}秒 / "
+                    f"HTML生成 {html_seconds:.3f}秒")
+            else:
+                log_timing(f"一覧表示 {view_no}回目", total_seconds)
+            self.send_html(body)
 
         def view_case(self, case_id: int, params: dict | None = None):
             params = params or {}
@@ -6531,6 +6998,7 @@ def run_tray_icon(url: str, on_exit,
     state["nid"] = nid
     if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
         return False
+    log_timing("トレイ表示")
     _tray_balloon["show"] = show_balloon
     _tray_state["set_ready"] = set_ready
     if _tray_state["ready"]:
@@ -6548,6 +7016,8 @@ def run_tray_icon(url: str, on_exit,
 def serve(store: Store, port: int, open_browser: bool = False,
           use_tray: bool = True, tray_started: bool = False,
           on_ready=None) -> None:
+    serve_started = time.monotonic()
+    set_timing_log_path(store.data_dir / "app.log")
     app = App(store)
     # Default-deny: listen on loopback only unless an external IP is
     # allow-listed; even then, non-listed IPs get 403 on every request.
@@ -6588,12 +7058,15 @@ def serve(store: Store, port: int, open_browser: bool = False,
                          daemon=True).start()
     if open_browser:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    log_timing("サーバー起動完了", time.monotonic() - serve_started)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n終了しました。")
     finally:
         server.server_close()
+        # Leave a fresh aggregate snapshot for the next launch.
+        store._save_agg_snapshot()
         store.checkpoint_wal()
 
 
@@ -6634,6 +7107,9 @@ def main(argv: list[str] | None = None) -> int:
 
     data_dir = Path(args.data_dir).expanduser() if args.data_dir else default_data_dir()
     command = args.command or "serve"
+    if command == "serve":
+        set_timing_log_path(data_dir / "app.log")
+        log_timing("プロセス開始", detail=f"version {VERSION}")
     if command == "serve" and (sys.stdout is None or sys.stderr is None):
         # pythonw.exe (no console): send output to a log file instead.
         # This must happen before Store() so that a startup failure
@@ -6678,6 +7154,7 @@ def main(argv: list[str] | None = None) -> int:
                   "起動中です。準備ができたらお知らせします。"),
             daemon=True).start()
         tray_started = True
+    store_started = time.monotonic()
     try:
         store = Store(data_dir)
     except Exception:
@@ -6686,6 +7163,7 @@ def main(argv: list[str] | None = None) -> int:
                      "起動に失敗しました。data/app.log を確認してください。")
         return 1
     if command == "serve":
+        log_timing("Store初期化完了", time.monotonic() - store_started)
         port = getattr(args, "port", None)
         if not port:
             try:
