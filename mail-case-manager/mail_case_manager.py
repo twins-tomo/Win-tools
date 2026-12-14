@@ -56,7 +56,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.4"
+VERSION = "0.9.5"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -1891,6 +1891,7 @@ class Store:
         # Top-page search runs the same message search twice (count and
         # list); cache the ids until a scan changes the messages.
         self._search_cache: dict = {}
+        self._search_generation = 0
         # Read-through cache for list-page aggregates (case count,
         # stats, tag tallies).  Keyed by the connection's total
         # change count, so any write through this connection --
@@ -2264,7 +2265,7 @@ class Store:
             self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             self._agg_cache.clear()
             self._agg_cache_epoch.clear()
-            self._search_cache.clear()
+            self._clear_search_cache()
             after = self.db_info()
         return {"before": before, "after": after}
 
@@ -2457,7 +2458,7 @@ class Store:
                         # check and before normal upserts resume.
                         self._fts_rebuilding = False
                         self.fts_trigram = self._fts_trigram_capable
-                        self._search_cache.clear()
+                        self._clear_search_cache()
                         break
 
                 def apply_dirty(dirty=dirty):
@@ -2784,7 +2785,7 @@ class Store:
                         parsed: ParsedMail,
                         folder_path: str = "", source_id: int = 0,
                         locator_json: str = "") -> tuple[int, bool]:
-        self._search_cache.clear()
+        self._clear_search_cache()
         row = self.conn.execute(
             "SELECT * FROM messages WHERE identity_key = ?", (identity,)).fetchone()
         if row is not None and parsed.message_id and \
@@ -2989,6 +2990,13 @@ class Store:
             return 0
 
         conn.create_function("ATTACHMENTEXACT", 3, attachment_exact)
+
+    def _clear_search_cache(self) -> None:
+        # The generation lets a top search that computed outside
+        # the store lock tell that a scan/delete invalidated the
+        # cache while it ran, so it does not store a stale result.
+        self._search_generation += 1
+        self._search_cache.clear()
 
     def _read_connection(self):
         """A short-lived read connection for aggregate/list queries.
@@ -3797,56 +3805,104 @@ class Store:
             cached = self._search_cache.get(cache_key)
             if cached is not None:
                 return list(cached)
+            generation = self._search_generation
+        if use_regex:
+            try:
+                re.compile(query)
+            except re.error as exc:
+                raise ValueError(f"正規表現が不正です: {exc}") from exc
+        # Run on a read connection without the store lock, like the
+        # advanced search: holding the lock for a whole top search
+        # blocked badge clicks and page loads behind it, and a
+        # write waiting on the database lock held the store lock
+        # in turn.  Under WAL the read snapshot is not blocked by
+        # background migration/refill writes either.
+        started = time.monotonic()
+        conn = self._read_connection()
+        try:
             if use_regex:
-                try:
-                    re.compile(query)
-                except re.error as exc:
-                    raise ValueError(f"正規表現が不正です: {exc}") from exc
                 clause = "(" + " OR ".join(
                     f"REGEXPI(?, {c})" for c in columns) + ")"
-                rows = self.conn.execute(
+                rows = conn.execute(
                     f"SELECT id FROM messages WHERE {clause} "
                     "ORDER BY date_iso DESC, id DESC LIMIT 5000",
                     [query] * len(columns)).fetchall()
                 result = [int(r[0]) for r in rows]
+                fts_used = False
             else:
-                result = self._search_message_ids_plain(query, columns)
-            if len(self._search_cache) > 32:
-                self._search_cache.clear()
-            self._search_cache[cache_key] = list(result)
-            return result
+                result, fts_used = self._search_message_ids_plain(
+                    query, columns, conn)
+        finally:
+            conn.close()
+            log_timing(
+                "トップ検索", time.monotonic() - started,
+                f"対象 {field} / "
+                f"結果 {len(result) if 'result' in locals() else 0} 件 / "
+                f"FTS候補絞り込み "
+                f"{'あり' if 'fts_used' in locals() and fts_used else 'なし'}"
+                + (" / 正規表現" if use_regex else ""))
+        with self.lock:
+            if self._search_generation == generation:
+                if len(self._search_cache) > 32:
+                    self._clear_search_cache()
+                self._search_cache[cache_key] = list(result)
+        return result
 
     def _search_message_ids_plain(self, query: str,
-                                  columns: list[str]) -> list[int]:
+                                  columns: list[str],
+                                  conn) -> tuple[list[int], bool]:
         terms = [t for t in re.split(r"\s+", query) if t]
-        # Exact-match clauses, used both for verification of index
-        # candidates and for the fallback full scan.
-        clauses, params = [], []
-        for term in terms:
+
+        def exact_clause(term: str):
             if self._native_match_ok(term):
                 sub, sub_params = [], []
                 for c in columns:
                     clause, pattern = self._like_clause(c, term)
                     sub.append(clause)
                     sub_params.append(pattern)
-                clauses.append("(" + " OR ".join(sub) + ")")
-                params.extend(sub_params)
-            else:
-                clauses.append("(" + " OR ".join(
-                    f"PYCONTAINS({c}, ?, 0)" for c in columns) + ")")
-                params.extend([term] * len(columns))
-        exact = " AND ".join(clauses)
+                return "(" + " OR ".join(sub) + ")", sub_params
+            return ("(" + " OR ".join(
+                f"PYCONTAINS({c}, ?, 0)" for c in columns) + ")",
+                [term] * len(columns))
+
         # The trigram index needs at least 3 characters per term, so
-        # short terms (a 2-character Japanese word, say) cannot use it;
-        # longer terms in the same query still narrow the candidates.
-        long_terms = [t for t in terms
-                      if len(t) >= 3 and self._native_match_ok(t)]
-        if self.fts and self.fts_trigram and long_terms:
-            match_expr = self._fts_match_expr(long_terms, columns)
+        # short terms (a 2-character Japanese word, say) cannot use
+        # it; longer terms in the same query still narrow the
+        # candidates.  Terms with non-ASCII cased letters cannot
+        # use it either (the index folds ASCII case only).
+        covered = [t for t in terms
+                   if len(t) >= 3 and self._native_match_ok(t)]
+        uncovered = [t for t in terms if t not in covered]
+        if self.fts and self.fts_trigram and covered:
+            # Trust the completed index, as the advanced search
+            # already does: a trigram phrase match is a substring
+            # match (punctuation in an address included), so the
+            # candidates for the covered terms are exact for those
+            # terms and a superset for the whole query.  The old
+            # code re-verified every candidate with LIKE over all
+            # columns, and when no candidate verified it fell
+            # through to a full LIKE scan of every body -- an
+            # address search with no hits took minutes on a large
+            # mailbox.  Only the uncovered terms still need exact
+            # verification, and an empty result is a true no-hit.
+            match_expr = self._fts_match_expr(covered, columns)
+            if not uncovered:
+                rows = conn.execute(
+                    "SELECT rowid FROM messages_fts "
+                    "WHERE messages_fts MATCH ? "
+                    "ORDER BY rowid LIMIT 5000",
+                    (match_expr,)).fetchall()
+                return [int(r[0]) for r in rows], True
+            clauses, params = [], []
+            for term in uncovered:
+                clause, sub_params = exact_clause(term)
+                clauses.append(clause)
+                params.extend(sub_params)
+            exact = " AND ".join(clauses)
             result: list[int] = []
             offset = 0
             while len(result) < 5000:
-                candidates = [int(r[0]) for r in self.conn.execute(
+                candidates = [int(r[0]) for r in conn.execute(
                     "SELECT rowid FROM messages_fts "
                     "WHERE messages_fts MATCH ? "
                     "ORDER BY rowid LIMIT 5000 OFFSET ?",
@@ -3855,7 +3911,7 @@ class Store:
                     break
                 offset += len(candidates)
                 placeholders = ",".join("?" * len(candidates))
-                rows = self.conn.execute(
+                rows = conn.execute(
                     f"SELECT id FROM messages "
                     f"WHERE id IN ({placeholders}) AND {exact} "
                     "ORDER BY id",
@@ -3863,17 +3919,21 @@ class Store:
                 result.extend(int(r[0]) for r in rows)
                 if len(candidates) < 5000:
                     break
-            if result:
-                return result[:5000]
-            # No index candidate verified: fall through to the exact
-            # scan below rather than reporting no hits, in case the
-            # index missed this term (tokenization edge case or a
-            # stale index row).
-        rows = self.conn.execute(
-            f"SELECT id FROM messages WHERE {exact} "
+            return result[:5000], True
+        # No usable index term (all terms short or non-native, or
+        # the index is still rebuilding): exact scan.  The date
+        # index order lets a common term stop at the 5000 cap
+        # without reading every body.
+        clauses, params = [], []
+        for term in terms:
+            clause, sub_params = exact_clause(term)
+            clauses.append(clause)
+            params.extend(sub_params)
+        rows = conn.execute(
+            f"SELECT id FROM messages WHERE {' AND '.join(clauses)} "
             "ORDER BY date_iso DESC, id DESC LIMIT 5000",
             params).fetchall()
-        return [int(r[0]) for r in rows]
+        return [int(r[0]) for r in rows], False
 
     def get_case(self, case_id: int) -> sqlite3.Row | None:
         # Include the first/latest message subjects so the detail page
@@ -4154,7 +4214,7 @@ class Store:
                     "DELETE FROM cases WHERE id = ?", (case_id,))
                 cases_deleted += 1
         self.conn.commit()
-        self._search_cache.clear()
+        self._clear_search_cache()
         return len(ids), cases_deleted
 
     def delete_missing_messages(self) -> tuple[int, int]:
@@ -4597,7 +4657,7 @@ class Store:
                  last_message_at or None, now_iso(), target["id"]))
             self._sync_case_title(int(target["id"]))
             self.conn.commit()
-            self._search_cache.clear()
+            self._clear_search_cache()
             return int(target["id"])
 
     def split_case(self, case_id: int) -> int:
@@ -4699,7 +4759,7 @@ class Store:
                 "WHERE id = ?", (remaining, now_iso(), case_id))
             self._sync_case_title(case_id)
             self.conn.commit()
-            self._search_cache.clear()
+            self._clear_search_cache()
             return created
 
 
