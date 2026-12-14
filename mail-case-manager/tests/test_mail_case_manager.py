@@ -2186,6 +2186,55 @@ class ShutdownGuardTest(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual(shutdown_calls, [True])
 
+    def test_scan_button_message_while_busy(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     mcm.make_handler(self.app))
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever,
+                                  daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        def post_scan(quick=False):
+            conn = http.client.HTTPConnection("127.0.0.1", port,
+                                              timeout=10)
+            try:
+                fields = {"csrf": self.app.csrf}
+                if quick:
+                    fields["quick"] = "1"
+                body = urllib.parse.urlencode(fields)
+                conn.request(
+                    "POST", "/scan", body=body,
+                    headers={"Content-Type":
+                             "application/x-www-form-urlencoded"})
+                response = conn.getresponse()
+                response.read()
+                return response.status, response.getheader("Location")
+            finally:
+                conn.close()
+
+        busy_msg = urllib.parse.quote(
+            "スキャンまたは最適化の実行中です。終わってから実行してください")
+        # While a scan is running, both buttons report busy instead of
+        # silently returning.
+        self.app.scan_state["running"] = True
+        try:
+            for quick in (False, True):
+                status, location = post_scan(quick=quick)
+                self.assertEqual(status, 303)
+                self.assertEqual(location, "/sources?msg=" + busy_msg)
+        finally:
+            self.app.scan_state["running"] = False
+        # Same while optimization is running.
+        self.assertTrue(self.app.start_maintenance())
+        self.assertTrue(self.started.wait(timeout=5))
+        status, location = post_scan(quick=True)
+        self.assertEqual(status, 303)
+        self.assertEqual(location, "/sources?msg=" + busy_msg)
+        self.release.set()
+        self.wait_maintenance_done()
+
 
 class TrayStateTest(unittest.TestCase):
     def tearDown(self):
