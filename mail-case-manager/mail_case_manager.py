@@ -56,7 +56,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.5"
+VERSION = "0.9.6"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -306,6 +306,24 @@ def _decode_iso2022_lenient(data: bytes) -> str:
             i += 1
             continue
         if jis and i + 1 < len(data) and data[i + 1:i + 2] != b"\x1b":
+            # Fast path: decode the whole JIS run at once.  The
+            # pair-by-pair fallback below is for runs containing a
+            # character JIS X 0208 lacks; running it over a whole
+            # large body because of one such character took
+            # minutes and looked like a frozen scan.
+            end = data.find(b"\x1b", i)
+            if end < 0:
+                end = len(data)
+            run = data[i:end]
+            if len(run) % 2:
+                run = run[:-1]
+            try:
+                out.append((b"\x1b$B" + run + b"\x1b(B").decode(
+                    "iso2022_jp"))
+                i += len(run)
+                continue
+            except UnicodeDecodeError:
+                pass
             pair = data[i:i + 2]
             for prefix, codec in ((b"\x1b$B", "iso2022_jp"),
                                   (b"\x1b$(Q", "iso2022_jp_2004"),
@@ -340,20 +358,34 @@ def decode_bytes(data: bytes, charset: str | None = None) -> str:
     for enc in [charset, "utf-8", "iso-2022-jp", "cp932", "euc-jp"]:
         if enc and enc.lower() not in [c.lower() for c in candidates]:
             candidates.append(enc)
+    # Scoring every candidate over a multi-MB body is wasted
+    # work; a sample decides the encoding just as well, and only
+    # the winner is decoded in full.
+    sample = data if len(data) <= 65536 else data[:65536]
     best = None
     for index, enc in enumerate(candidates):
         try:
-            text = data.decode(enc)
+            text = sample.decode(enc)
         except (UnicodeDecodeError, LookupError):
-            continue
+            # A sample cut mid-character fails strict decoding;
+            # retry the sample leniently for scoring only.
+            try:
+                text = sample.decode(enc, "replace")
+            except LookupError:
+                continue
         # Small bonus for the declared charset and earlier candidates
         # so ties keep the declared interpretation.
         score = _decode_score(text) + (6 if index == 0 and charset else 0) \
             - index
         if best is None or score > best[0]:
-            best = (score, text)
+            best = (score, text, enc)
     if best is not None:
-        return best[1]
+        if sample is data:
+            return best[1]
+        try:
+            return data.decode(best[2])
+        except (UnicodeDecodeError, LookupError):
+            return data.decode(best[2], "replace")
     # Broken sequences must never abort a scan.
     for enc in candidates:
         try:
@@ -1938,6 +1970,7 @@ class Store:
                                   if background_delay is None
                                   else background_delay)
         self._background_wake = threading.Event()
+        self._scan_active = 0
         self.lock = threading.RLock()
         with self.lock:
             self.conn.executescript(SCHEMA)
@@ -2033,8 +2066,18 @@ class Store:
             if self._settings_cache is not None:
                 self._settings_cache.update(pairs)
 
-    @staticmethod
-    def _run_background_write(conn, work):
+    def _wait_scan_idle(self) -> None:
+        # Background migration/refill must not compete with a scan
+        # for the single SQLite writer lock: each side grabbing the
+        # lock in turn made the scan wait out its 30-second
+        # busy_timeout while holding the store lock, freezing the
+        # list page and the progress display.  The scan is the
+        # foreground job the user is watching, so background work
+        # simply pauses until it finishes (progress is saved).
+        while self._scan_active:
+            time.sleep(0.5)
+
+    def _run_background_write(self, conn, work):
         """Run one background write batch, retrying while locked.
 
         BEGIN IMMEDIATE takes the write lock before any read, so
@@ -2044,6 +2087,7 @@ class Store:
         held: foreground writers simply wait out the short batch
         through their own busy_timeout."""
         while True:
+            self._wait_scan_idle()
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 result = work()
@@ -2649,8 +2693,51 @@ class Store:
         return False
 
     # -- scanning ---------------------------------------------------------
+    @contextlib.contextmanager
+    def _scan_write_txn(self):
+        # BEGIN IMMEDIATE with a short busy_timeout, releasing the
+        # store lock between attempts.  Waiting out the full
+        # 30-second busy_timeout while holding the store lock
+        # froze every page (settings reads take the lock) and the
+        # progress display whenever another writer held the
+        # database.  The lock stays held from the successful BEGIN
+        # through the item, so no other store-connection writer
+        # can commit the scan batch from underneath it.
+        while True:
+            self.lock.acquire()
+            try:
+                if not self.conn.in_transaction:
+                    self.conn.execute("PRAGMA busy_timeout = 250")
+                    try:
+                        self.conn.execute("BEGIN IMMEDIATE")
+                    finally:
+                        self.conn.execute("PRAGMA busy_timeout = 30000")
+                break
+            except sqlite3.OperationalError as exc:
+                self.lock.release()
+                if "locked" not in str(exc).lower():
+                    raise
+                time.sleep(0.2)
+            except BaseException:
+                self.lock.release()
+                raise
+        try:
+            yield
+        finally:
+            self.lock.release()
+
     def scan_source(self, source: Source, progress=None,
                     quick: bool = False) -> dict:
+        with self.lock:
+            self._scan_active += 1
+        try:
+            return self._scan_source_inner(source, progress, quick)
+        finally:
+            with self.lock:
+                self._scan_active -= 1
+
+    def _scan_source_inner(self, source: Source, progress=None,
+                           quick: bool = False) -> dict:
         scanner = SCANNERS[source.type]
         since = None
         if quick and source.last_scan_at:
@@ -2659,9 +2746,18 @@ class Store:
                          - 120)
             except ValueError:
                 since = None
+        def report(found_count, total_count, current=""):
+            if progress is None:
+                return
+            try:
+                progress(source.name, found_count, total_count,
+                         current=current)
+            except TypeError:
+                progress(source.name, found_count, total_count)
+
+        report(0, None)
         total = count_source_messages(source, since=since)
-        if progress is not None:
-            progress(source.name, 0, total)
+        report(0, total)
         errors: list[str] = []
         found = new_messages = updated = 0
         seen_locations: set[tuple[int, str, str]] = set()
@@ -2669,18 +2765,20 @@ class Store:
         batch_started = time.monotonic()
         try:
             iterator = scanner(source, errors, since=since)
+            last_report = 0.0
             for item in iterator:
+                item_started = time.monotonic()
+                current = str(item.locator.get("path", item.folder_path))
+                if item_started - last_report > 0.5:
+                    # Name the mail being processed, so a stall on
+                    # one huge or broken mail is visible in the
+                    # progress display instead of a frozen count.
+                    report(found, total, current=current)
+                    last_report = item_started
                 try:
                     parsed = item.parsed if item.parsed is not None else parse_raw_mail(item.raw or b"")
                     identity, thread, content_hash = identity_and_thread(parsed)
-                    with self.lock:
-                        if not self.conn.in_transaction:
-                            # Take the write lock before reading, so
-                            # a background migration/rebuild commit
-                            # in between cannot turn this batch's
-                            # first write into a snapshot-upgrade
-                            # failure (database is locked).
-                            self.conn.execute("BEGIN IMMEDIATE")
+                    with self._scan_write_txn():
                         self.conn.execute("SAVEPOINT scan_item")
                         container = str(item.locator.get("path", ""))
                         locator_json = json.dumps(
@@ -2725,8 +2823,14 @@ class Store:
                     continue
                 seen_locations.add((message_id, item.folder_path, container))
                 found += 1
-                if progress is not None and found % 20 == 0:
-                    progress(source.name, found, total)
+                item_seconds = time.monotonic() - item_started
+                if item_seconds > 5:
+                    log_timing("スキャンの遅いメール", item_seconds,
+                               detail=f"{current} "
+                               f"({len(item.raw or b'')} bytes)")
+                if found % 20 == 0:
+                    report(found, total, current=current)
+                    last_report = time.monotonic()
                 if is_new:
                     new_messages += 1
                 else:
@@ -2736,36 +2840,51 @@ class Store:
         with self.lock:
             self.conn.commit()
         missing = 0
-        with self.lock:
-            if not self.conn.in_transaction:
-                self.conn.execute("BEGIN IMMEDIATE")
-            # When anything failed to read (source gone, drive not
-            # connected, one broken file), locations that were not
-            # seen this time may simply be unread, not deleted.
-            # Marking them missing could lead to deleting their
-            # records, so skip the missing judgement entirely.
-            rows = [] if since is not None or errors else self.conn.execute(
-                "SELECT id, message_id, folder_path, container FROM locations "
-                "WHERE source_id = ? AND present = 1", (source.id,)).fetchall()
-            for row in rows:
-                key = (row["message_id"], row["folder_path"], row["container"])
-                if key not in seen_locations:
-                    self.conn.execute(
-                        "UPDATE locations SET present = 0 WHERE id = ?", (row["id"],))
-                    missing += 1
-            result = (f"検出 {fmt_num(found)} 通 / 新規 {fmt_num(new_messages)} 通 / "
-                      f"既存 {fmt_num(updated)} 通 / "
-                      f"見つからなくなった場所 {fmt_num(missing)} 件")
-            if since is not None:
-                result = "クイックスキャン: " + result
-            if errors:
-                result += f" / エラー {len(errors)} 件: " + "; ".join(errors[:5])
-                if since is None:
-                    result += " / エラーのため欠落判定は行っていません"
-            # Only advance the quick-scan basis when the scan completed
-            # without errors; otherwise files that could not be read this
-            # time would fall behind the basis and quick scans would skip
-            # them for good.
+        # When anything failed to read (source gone, drive not
+        # connected, one broken file), locations that were not
+        # seen this time may simply be unread, not deleted.
+        # Marking them missing could lead to deleting their
+        # records, so skip the missing judgement entirely.
+        # The judgement touches every location row; collect the
+        # missing ids on a read connection and update in chunks
+        # that release the store lock in between, so the list
+        # page and progress stay responsive at scan end too.
+        if since is None and not errors:
+            report(found, total, current="欠落判定中")
+            conn = self._read_connection()
+            try:
+                missing_ids = [
+                    row["id"] for row in conn.execute(
+                        "SELECT id, message_id, folder_path, container "
+                        "FROM locations WHERE source_id = ? "
+                        "AND present = 1", (source.id,))
+                    if (row["message_id"], row["folder_path"],
+                        row["container"]) not in seen_locations]
+            finally:
+                conn.close()
+            for offset in range(0, len(missing_ids), 1000):
+                chunk = missing_ids[offset:offset + 1000]
+                with self._scan_write_txn():
+                    self.conn.executemany(
+                        "UPDATE locations SET present = 0 WHERE id = ?",
+                        [(i,) for i in chunk])
+                    self.conn.commit()
+                missing += len(chunk)
+                report(found, total, current="欠落判定中")
+        result = (f"検出 {fmt_num(found)} 通 / 新規 {fmt_num(new_messages)} 通 / "
+                  f"既存 {fmt_num(updated)} 通 / "
+                  f"見つからなくなった場所 {fmt_num(missing)} 件")
+        if since is not None:
+            result = "クイックスキャン: " + result
+        if errors:
+            result += f" / エラー {len(errors)} 件: " + "; ".join(errors[:5])
+            if since is None:
+                result += " / エラーのため欠落判定は行っていません"
+        # Only advance the quick-scan basis when the scan completed
+        # without errors; otherwise files that could not be read this
+        # time would fall behind the basis and quick scans would skip
+        # them for good.
+        with self._scan_write_txn():
             self.conn.execute(
                 "UPDATE sources SET last_scan_at = ?, last_scan_result = ? WHERE id = ?",
                 (started if not errors else source.last_scan_at,
@@ -3032,6 +3151,13 @@ class Store:
             with self.lock:
                 changes = self.conn.total_changes
                 generation = self._agg_generation
+                if self._scan_active and key in self._agg_cache:
+                    # A scan commits every fraction of a second, so
+                    # total_changes keeps moving and every list page
+                    # would recompute cold aggregates against the
+                    # disk the scan is thrashing.  Serve the values
+                    # from before the scan until it finishes.
+                    return self._agg_cache[key]
                 if changes != self._agg_cache_changes:
                     self._agg_cache.clear()
                     self._agg_cache_epoch.clear()
@@ -3295,20 +3421,46 @@ class Store:
                 page_size = 20
             # Go through _cached so a page opened while prewarming
             # waits for these results instead of running the same
-            # cold scans a second time in parallel.
-            self.stats()
-            self.count_cases(date_from=date_from, date_to=date_to)
-            self.all_tags()
-            self.tag_status_counts(top_tags)
-            # Also run the default first-page list query so its
-            # index and message pages are in the OS cache; the
-            # rows themselves are not cached.
-            self.list_cases(limit=page_size, date_from=date_from,
-                            date_to=date_to)
-            # Persist now, not only on the debounce timer, so a
-            # short session still leaves a snapshot for next time.
-            self._save_agg_snapshot()
-            log_timing("集計先読み完了", time.monotonic() - started)
+            # cold scans a second time in parallel.  Each step is
+            # timed separately: on the real mailbox the whole
+            # prewarm took 11.8 seconds, and which step dominates
+            # decides the fix.  If a scan starts meanwhile, stop:
+            # the scan is the foreground job, pages serve the
+            # aggregates already cached, and prewarm reads would
+            # only compete for the same disk.
+            steps = [
+                ("統計", lambda: self.stats()),
+                ("件数", lambda: self.count_cases(
+                    date_from=date_from, date_to=date_to)),
+                ("タグ", lambda: self.all_tags()),
+                ("トップタグ", lambda: self.tag_status_counts(
+                    top_tags)),
+                # Also run the default first-page list query so
+                # its index and message pages are in the OS
+                # cache; the rows themselves are not cached.
+                ("一覧", lambda: self.list_cases(
+                    limit=page_size, date_from=date_from,
+                    date_to=date_to)),
+            ]
+            timings = []
+            for label, step in steps:
+                if self._scan_active:
+                    log_timing("集計先読み中断", time.monotonic() - started,
+                               detail="スキャン開始のため "
+                               + " ".join(timings))
+                    return
+                step_started = time.monotonic()
+                step()
+                timings.append(
+                    f"{label} {time.monotonic() - step_started:.3f}秒")
+            if not self._scan_active:
+                # Persist now, not only on the debounce timer, so a
+                # short session still leaves a snapshot for next
+                # time.  Skipped during a scan: the write would
+                # queue behind the scan batches.
+                self._save_agg_snapshot()
+            log_timing("集計先読み完了", time.monotonic() - started,
+                       detail=" ".join(timings))
         except Exception:
             # Prewarming is an optimization; the first page simply
             # computes the aggregates itself if this fails.
@@ -5004,7 +5156,8 @@ class App:
         self.server = None
         self.scan_state = {"running": False, "message": "", "source": "",
                            "found": 0, "total": None, "percent": None, "elapsed": 0,
-                           "elapsed_text": "0秒"}
+                           "elapsed_text": "0秒", "current": "",
+                           "started_at": None, "updated_at": None}
         self.scan_lock = threading.Lock()
         self.maint_state = {"running": False, "message": "",
                             "elapsed": 0, "elapsed_text": "0秒"}
@@ -5058,10 +5211,13 @@ class App:
                 return False
             self.scan_state = {"running": True, "message": "スキャン中...",
                                "source": "", "found": 0, "total": None, "percent": None,
-                               "elapsed": 0, "elapsed_text": "0秒"}
+                               "elapsed": 0, "elapsed_text": "0秒",
+                               "current": "", "started_at": time.time(),
+                               "updated_at": time.time()}
         started = time.time()
 
-        def progress(source_name: str, found: int, total=None):
+        def progress(source_name: str, found: int, total=None,
+                     current: str = ""):
             percent = (min(100, int(found * 100 / total))
                        if total else None)
             if total:
@@ -5074,9 +5230,11 @@ class App:
                     percent=percent,
                     elapsed=int(time.time() - started),
                     elapsed_text=format_elapsed(int(time.time() - started)),
+                    current=current, updated_at=time.time(),
                     message=f"スキャン中: {source_name}({detail}"
                             + (f"、{percent}%" if percent is not None else "")
-                            + ")")
+                            + ")"
+                            + (f" 処理中: {current}" if current else ""))
 
         def run():
             try:
@@ -5096,6 +5254,8 @@ class App:
             with self.scan_lock:
                 self.scan_state = {"running": False, "message": message,
                                    "source": "", "found": 0, "percent": 100,
+                                   "current": "", "started_at": None,
+                                   "updated_at": time.time(),
                                    "elapsed": int(time.time() - started),
                                    "elapsed_text": format_elapsed(
                                        int(time.time() - started))}
@@ -5289,8 +5449,20 @@ def make_handler(app: App):
             elif path == "/access":
                 self.view_access(params)
             elif path in ("/api/scan-status", "/api/maintenance-status"):
-                state = (app.scan_state if path == "/api/scan-status"
-                         else app.maint_state)
+                state = dict(app.scan_state if path == "/api/scan-status"
+                             else app.maint_state)
+                if state.get("running") and state.get("started_at"):
+                    # Elapsed must keep moving even when one mail
+                    # stalls the scan; it used to be recomputed
+                    # only on progress updates, so a stall froze
+                    # the displayed elapsed time too.
+                    elapsed = int(time.time() - state["started_at"])
+                    state["elapsed"] = elapsed
+                    state["elapsed_text"] = format_elapsed(elapsed)
+                    updated = state.get("updated_at")
+                    if updated:
+                        state["stale_seconds"] = int(
+                            time.time() - updated)
                 data = json.dumps(state, ensure_ascii=False).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
