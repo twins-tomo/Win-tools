@@ -558,6 +558,85 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertTrue(result["errors"])
         self.assertIsNone(self.store.get_source(source.id).last_scan_at)
 
+    def test_full_and_quick_scan_records_are_separate(self):
+        mailbox, inbox = self._mailbox_with([
+            make_mail("s1@example.jp", "件名", "本文")])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        source = self.store.get_source(source.id)
+        self.assertIsNotNone(source.last_full_scan_at)
+        self.assertIsNotNone(source.last_full_scan_seconds)
+        self.assertGreaterEqual(source.last_full_scan_seconds, 0)
+        self.assertIn("検出 1 通", source.last_full_scan_result)
+        self.assertIsNone(source.last_quick_scan_at)
+        self.store.scan_source(source, quick=True)
+        source = self.store.get_source(source.id)
+        self.assertIsNotNone(source.last_quick_scan_at)
+        self.assertIsNotNone(source.last_quick_scan_seconds)
+        self.assertTrue(source.last_quick_scan_result.startswith(
+            "クイックスキャン:"))
+        # The full record survives the quick scan untouched.
+        self.assertIn("検出 1 通", source.last_full_scan_result)
+        self.assertEqual(mcm.format_scan_duration(None), "所要時間不明")
+        self.assertEqual(mcm.format_scan_duration(0.2), "1秒未満")
+        self.assertEqual(mcm.format_scan_duration(3725), "1時間2分5秒")
+        html = mcm.scan_record_html(
+            "クイックスキャン", None, None, None)
+        self.assertIn("未実施", html)
+
+    def test_errored_scan_record_shows_error(self):
+        source = self.add("sylpheed", self.root / "missing-mailbox")
+        result = self.store.scan_source(source, quick=True)
+        self.assertTrue(result["errors"])
+        source = self.store.get_source(source.id)
+        # Ended with errors: recorded, but marked as errored and
+        # the quick-scan basis does not advance.
+        self.assertIsNotNone(source.last_quick_scan_at)
+        self.assertIsNotNone(source.last_quick_scan_seconds)
+        self.assertIn("エラー", source.last_quick_scan_result)
+        self.assertIsNone(source.last_scan_at)
+        html = mcm.scan_record_html(
+            "クイックスキャン", source.last_quick_scan_at,
+            source.last_quick_scan_seconds,
+            source.last_quick_scan_result)
+        self.assertIn("エラーあり", html)
+
+    def test_legacy_scan_record_is_carried_over(self):
+        data = self.root / "legacy-data"
+        data.mkdir()
+        conn = sqlite3.connect(str(data / "mail_cases.sqlite3"))
+        conn.execute(
+            "CREATE TABLE sources (id INTEGER PRIMARY KEY, "
+            "name TEXT NOT NULL, type TEXT NOT NULL, path TEXT NOT NULL, "
+            "enabled INTEGER NOT NULL DEFAULT 1, "
+            "exclude_dirs TEXT NOT NULL DEFAULT '', "
+            "last_scan_at TEXT, last_scan_result TEXT)")
+        conn.execute(
+            "INSERT INTO sources(name, type, path, last_scan_at, "
+            "last_scan_result) VALUES (?, ?, ?, ?, ?)",
+            ("旧通常", "sylpheed", "/tmp/a",
+             "2026-12-01T00:00:00+00:00", "検出 3 通"))
+        conn.execute(
+            "INSERT INTO sources(name, type, path, last_scan_at, "
+            "last_scan_result) VALUES (?, ?, ?, ?, ?)",
+            ("旧クイック", "sylpheed", "/tmp/b",
+             "2026-12-02T00:00:00+00:00", "クイックスキャン: 検出 1 通"))
+        conn.commit()
+        conn.close()
+        store = mcm.Store(data)
+        try:
+            full, quick = store.list_sources()
+            self.assertEqual(full.last_full_scan_at,
+                             "2026-12-01T00:00:00+00:00")
+            self.assertEqual(full.last_full_scan_result, "検出 3 通")
+            self.assertIsNone(full.last_full_scan_seconds)
+            self.assertIsNone(full.last_quick_scan_at)
+            self.assertEqual(quick.last_quick_scan_at,
+                             "2026-12-02T00:00:00+00:00")
+            self.assertIsNone(quick.last_full_scan_at)
+        finally:
+            store.conn.close()
+
     def _mailbox_with(self, mails):
         mailbox = self.root / "sylpheed"
         inbox = mailbox / "inbox"
