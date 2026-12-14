@@ -55,7 +55,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.8.9"
+VERSION = "0.9.0"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -1811,6 +1811,7 @@ class Store:
         self._fts_trigram_capable = False
         self._fts_external = False
         self._fts_rebuild_needed = False
+        self._fts_reset_needed = False
         self._fts_rebuilding = False
         # Messages changed while the index refills in the background:
         # id -> the indexed values before the change (None for a mail
@@ -1850,6 +1851,13 @@ class Store:
                     self.conn.execute(ddl)
             self.fts = self._init_fts()
             self.conn.commit()
+            storage_done = self._stored_setting(
+                "storage_migration_done") == "1"
+            try:
+                storage_cursor = int(self._stored_setting(
+                    "storage_migration_cursor") or 0)
+            except ValueError:
+                storage_cursor = 0
         if self._fts_rebuild_needed:
             # Refilling the index can take a while with many mails.
             # Doing it here would delay the tray icon and the web UI
@@ -1861,39 +1869,146 @@ class Store:
                 target=self._rebuild_fts, daemon=True)
             self._fts_rebuild_thread.start()
         # Compress legacy plain-JSON headers and clear the stored
-        # snippet column in the background, in small batches, so
-        # startup stays fast on a large mailbox.  Idempotent: rows
-        # already migrated no longer match the selection.
-        self._storage_migrating = True
-        self._storage_thread = threading.Thread(
-            target=self._migrate_storage, daemon=True)
-        self._storage_thread.start()
+        # snippet column in the background.  Completion is recorded
+        # in settings, so later startups do not rescan the whole
+        # messages table just to find nothing left to do; an
+        # interrupted run resumes from its saved cursor.  Rows
+        # written by current versions are already in the new form,
+        # so once the flag is set no legacy row can appear.
+        if not storage_done:
+            self._storage_migrating = True
+            self._storage_thread = threading.Thread(
+                target=self._migrate_storage, args=(storage_cursor,),
+                daemon=True)
+            self._storage_thread.start()
 
-    def _migrate_storage(self) -> None:
+    def _stored_setting(self, key: str) -> str:
+        """Read one setting straight from the table (init-time use,
+        before the settings cache exists).  Caller holds the lock."""
+        try:
+            row = self.conn.execute(
+                "SELECT value FROM settings WHERE key = ?",
+                (key,)).fetchone()
+        except sqlite3.Error:
+            return ""
+        return row[0] if row else ""
+
+    def _write_setting_external(self, conn, key: str,
+                                value: str) -> None:
+        """Persist a setting from a background thread's connection.
+        The caller commits, then calls _sync_settings_cache.
+
+        The cache sync must not happen here: this connection holds
+        a write transaction at this point, and taking the store
+        lock while holding it deadlocks against a UI thread that
+        holds the lock and is waiting for the database."""
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value))
+
+    def _sync_settings_cache(self, pairs: dict) -> None:
+        with self.lock:
+            if self._settings_cache is not None:
+                self._settings_cache.update(pairs)
+
+    @staticmethod
+    def _run_background_write(conn, work):
+        """Run one background write batch, retrying while locked.
+
+        BEGIN IMMEDIATE takes the write lock before any read, so
+        the batch cannot hit the WAL read-snapshot upgrade failure
+        (SQLITE_BUSY_SNAPSHOT, which busy_timeout does not retry)
+        when a scan commits in between.  The store lock is not
+        held: foreground writers simply wait out the short batch
+        through their own busy_timeout."""
+        while True:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                result = work()
+                conn.execute("COMMIT")
+                return result
+            except sqlite3.OperationalError as exc:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                if "locked" not in str(exc).lower():
+                    raise
+                time.sleep(0.1)
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+    def _migrate_storage(self, cursor: int = 0) -> None:
         # Own connection: sharing one sqlite3 connection between
         # threads is not safe even with a lock around most uses.
+        # The scan walks message ids once, in order, remembering
+        # where it stopped; the previous form re-scanned from the
+        # first row for every batch (quadratic on a large mailbox)
+        # while holding the store lock, which starved startup and
+        # the web UI for minutes.  No store lock is held here, and
+        # each batch is a short write transaction (see
+        # _run_background_write), so scans and page loads proceed
+        # beside it.  The guarded UPDATEs lose gracefully to a
+        # concurrent scan rewrite of the same row.
         conn = sqlite3.connect(str(self.db_path), timeout=30)
+        conn.isolation_level = None
         conn.row_factory = sqlite3.Row
         try:
+            conn.execute("PRAGMA busy_timeout = 30000")
+            conn.execute("PRAGMA synchronous = NORMAL")
             while True:
-                with self.lock:
+                def batch():
                     rows = conn.execute(
-                        "SELECT id, headers_json FROM messages "
-                        "WHERE snippet <> '' "
-                        "OR typeof(headers_json) = 'text' "
-                        "ORDER BY id LIMIT 200").fetchall()
+                        "SELECT id, snippet <> '' AS has_snippet, "
+                        "typeof(headers_json) = 'text' "
+                        "AS legacy_headers, "
+                        "CASE WHEN typeof(headers_json) = 'text' "
+                        "THEN headers_json END AS headers_json "
+                        "FROM messages WHERE id > ? "
+                        "ORDER BY id LIMIT 1000", (cursor,)).fetchall()
                     if not rows:
-                        break
+                        self._write_setting_external(
+                            conn, "storage_migration_done", "1")
+                        self._write_setting_external(
+                            conn, "storage_migration_cursor",
+                            str(cursor))
+                        return None
                     for row in rows:
-                        conn.execute(
-                            "UPDATE messages SET snippet = '', "
-                            "headers_json = ? WHERE id = ?",
-                            (encode_headers(decode_headers(
-                                row["headers_json"])), row["id"]))
-                    conn.commit()
+                        if row["legacy_headers"]:
+                            conn.execute(
+                                "UPDATE messages SET snippet = '', "
+                                "headers_json = ? WHERE id = ? "
+                                "AND typeof(headers_json) = 'text'",
+                                (encode_headers(decode_headers(
+                                    row["headers_json"])), row["id"]))
+                        elif row["has_snippet"]:
+                            conn.execute(
+                                "UPDATE messages SET snippet = '' "
+                                "WHERE id = ? AND snippet <> ''",
+                                (row["id"],))
+                    new_cursor = int(rows[-1]["id"])
+                    self._write_setting_external(
+                        conn, "storage_migration_cursor",
+                        str(new_cursor))
+                    return new_cursor
+
+                new_cursor = self._run_background_write(conn, batch)
+                if new_cursor is None:
+                    self._sync_settings_cache({
+                        "storage_migration_done": "1",
+                        "storage_migration_cursor": str(cursor)})
+                    break
+                cursor = new_cursor
+                self._sync_settings_cache(
+                    {"storage_migration_cursor": str(cursor)})
+                # Yield the disk briefly so page loads stay snappy
+                # while a large mailbox migrates.
+                time.sleep(0.002)
         except Exception:
             # A vanished data folder (shutdown racing the thread)
-            # is not worth a traceback; anything else is.
+            # is not worth a traceback; anything else is.  The
+            # saved cursor lets the next startup resume.
             if self.db_path.exists():
                 traceback.print_exc()
         finally:
@@ -1994,12 +2109,13 @@ class Store:
         return (f"CREATE VIRTUAL TABLE {name} USING fts5("
                 f"subject, sender, recipients, body_text{content}{tokenize})")
 
-    def _create_fts(self, name: str = "messages_fts") -> bool:
+    def _create_fts(self, name: str = "messages_fts", conn=None) -> bool:
         """Create the index table, preferring trigram external content."""
+        conn = conn or self.conn
         for trigram, external in ((True, True), (True, False),
                                   (False, True), (False, False)):
             try:
-                self.conn.execute(self._fts_ddl(name, trigram, external))
+                conn.execute(self._fts_ddl(name, trigram, external))
             except sqlite3.Error:
                 continue
             if name == "messages_fts":
@@ -2029,138 +2145,176 @@ class Store:
         # old table is rebuilt and refilled from messages).  Indexes
         # created before v0.8.7 also stored a second copy of every
         # indexed column; those are migrated to external content.
+        #
+        # Startup must stay fast on a multi-GB mailbox, so nothing
+        # heavy runs here: dropping or refilling the index happens
+        # in the background thread, and once a refill has completed
+        # (recorded in settings) later startups trust the index --
+        # scans keep it in step -- instead of counting both tables
+        # on every launch.  Search falls back to a plain scan while
+        # a refill is running.
         row = self.conn.execute(
             "SELECT sql FROM sqlite_master "
             "WHERE type = 'table' AND name = 'messages_fts'").fetchone()
         existing = row[0] if row else ""
         usable = bool(existing) and "recipients" in existing
         external = "content=" in existing.replace(" ", "").lower()
-        if usable and not external:
-            # Build the replacement first and swap inside one
-            # transaction: if anything fails, the old index stays
-            # exactly as it was and search keeps working.
-            self.conn.execute("DROP TABLE IF EXISTS messages_fts_new")
-            trigram = "trigram" in existing
-            created = False
-            for tri in ((True, False) if trigram else (False,)):
-                try:
-                    self.conn.execute(
-                        self._fts_ddl("messages_fts_new", tri, True))
-                    created = True
-                    break
-                except sqlite3.Error:
-                    continue
-            if created:
-                try:
-                    self.conn.commit()
-                    self.conn.execute("BEGIN IMMEDIATE")
-                    self.conn.execute("DROP TABLE messages_fts")
-                    self.conn.execute(
-                        "ALTER TABLE messages_fts_new "
-                        "RENAME TO messages_fts")
-                    self.conn.commit()
-                    existing = self._fts_ddl("messages_fts", tri, True)
-                    external = True
-                    print("全文検索インデックスを外部コンテンツ形式へ"
-                          "移行しました(再構築はバックグラウンド実行)",
-                          file=sys.stderr, flush=True)
-                except sqlite3.Error:
-                    self.conn.rollback()
-                    self.conn.execute(
-                        "DROP TABLE IF EXISTS messages_fts_new")
-                    self.conn.commit()
-        if not usable:
-            if existing:
-                self.conn.execute("DROP TABLE messages_fts")
+        self._fts_trigram_capable = "trigram" in existing
+        if usable and external:
+            self._fts_external = True
+            if self._stored_setting("fts_index_ready") == "1":
+                self.fts_trigram = self._fts_trigram_capable
+                return True
+        elif existing:
+            # Old shape (missing columns, or storing its own copy of
+            # every column): replace it in the background.  The old
+            # table can be gigabytes, so dropping it here would
+            # hold startup for minutes.
+            self._fts_external = True
+            self._fts_reset_needed = True
+            self._fts_rebuild_needed = True
+            self._write_setting_external(
+                self.conn, "fts_index_ready", "0")
+            print("全文検索インデックスを外部コンテンツ形式へ"
+                  "移行します(バックグラウンド実行)",
+                  file=sys.stderr, flush=True)
+            return True
+        else:
+            # No index yet (fresh database): creating the empty
+            # table is cheap, so do it now.
             if not self._create_fts():
                 return False
-        else:
-            self._fts_trigram_capable = "trigram" in existing
-            self._fts_external = external
         try:
             fts_count = self._fts_indexed_count()
             msg_count = self.conn.execute(
                 "SELECT COUNT(*) FROM messages").fetchone()[0]
         except sqlite3.Error:
             return False
-        if fts_count != msg_count:
-            if fts_count:
-                # Start from an empty table; deleting every indexed
-                # row one by one can be as slow as refilling.
-                self.conn.execute("DROP TABLE messages_fts")
-                if not self._create_fts():
-                    return False
-            self._fts_rebuild_needed = True
-            print(f"全文検索インデックスを作り直しています"
-                  f"({msg_count} 通、バックグラウンド実行)",
-                  file=sys.stderr, flush=True)
-        else:
+        if fts_count == msg_count:
             self.fts_trigram = self._fts_trigram_capable
+            self._write_setting_external(
+                self.conn, "fts_index_ready", "1")
+            return True
+        # A partly filled index (an earlier refill was interrupted
+        # by shutdown) is resumed, not dropped: the refill inserts
+        # only the documents still missing, so progress survives
+        # restarts.  More documents than messages means orphans
+        # that cannot be removed selectively from an external
+        # index, so that case resets the table in the background.
+        if fts_count > msg_count:
+            self._fts_reset_needed = True
+        self._fts_rebuild_needed = True
+        self._write_setting_external(self.conn, "fts_index_ready", "0")
+        print(f"全文検索インデックスを作り直しています"
+              f"({msg_count} 通、バックグラウンド実行)",
+              file=sys.stderr, flush=True)
         return True
 
     def _rebuild_fts(self) -> None:
         conn = sqlite3.connect(str(self.db_path), timeout=30)
-        # Rowids present in the index.  For external content the
-        # table itself reads through to messages, so the docsize
-        # shadow is the only place that knows what is indexed.
-        indexed = ("SELECT id FROM messages_fts_docsize"
-                   if self._fts_external
-                   else "SELECT rowid FROM messages_fts")
+        conn.isolation_level = None
         try:
+            conn.execute("PRAGMA busy_timeout = 30000")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            if self._fts_reset_needed:
+                # Replacing the table can mean dropping gigabytes;
+                # that is exactly why it happens here and not during
+                # startup.  Until the new table exists, scans record
+                # their changes as dirty and search scans plainly.
+                def reset():
+                    conn.execute("DROP TABLE IF EXISTS messages_fts")
+                    conn.execute(
+                        "DROP TABLE IF EXISTS messages_fts_new")
+                    if not self._create_fts(conn=conn):
+                        raise sqlite3.Error(
+                            "全文検索インデックスを作成できませんでした")
+                self._run_background_write(conn, reset)
+                with self.lock:
+                    self._fts_reset_needed = False
+            # Documents already in the index, so a resumed refill
+            # only inserts what is still missing.  For external
+            # content the table itself reads through to messages,
+            # so the docsize shadow is the only place that knows
+            # what is indexed.
+            if self._fts_external:
+                missing = ("LEFT JOIN messages_fts_docsize d "
+                           "ON d.id = m.id WHERE d.id IS NULL")
+            else:
+                missing = ("LEFT JOIN messages_fts f "
+                           "ON f.rowid = m.id WHERE f.rowid IS NULL")
+            insert_missing = (
+                "INSERT INTO messages_fts"
+                "(rowid, subject, sender, recipients, body_text) "
+                "SELECT m.id, m.subject, m.sender, m.recipients, "
+                f"m.body_text FROM messages m {missing}")
             last_id = 0
             while True:
-                ids = [r[0] for r in conn.execute(
-                    "SELECT id FROM messages WHERE id > ? "
-                    "ORDER BY id LIMIT 1000", (last_id,))]
+                def refill_batch(start=last_id):
+                    ids = [r[0] for r in conn.execute(
+                        "SELECT id FROM messages WHERE id > ? "
+                        "ORDER BY id LIMIT 1000", (start,))]
+                    if ids:
+                        conn.execute(
+                            insert_missing
+                            + " AND m.id > ? AND m.id <= ?",
+                            (start, ids[-1]))
+                    return ids
+
+                ids = self._run_background_write(conn, refill_batch)
                 if not ids:
                     break
-                conn.execute(
-                    "INSERT INTO messages_fts"
-                    "(rowid, subject, sender, recipients, body_text) "
-                    "SELECT id, subject, sender, recipients, body_text "
-                    "FROM messages WHERE id > ? AND id <= ?",
-                    (last_id, ids[-1]))
-                conn.commit()
                 last_id = ids[-1]
                 if len(ids) < 1000:
                     break
             while True:
                 # Catch up mails scanned while refilling, plus any
                 # that arrived after their batch had passed.
-                conn.execute(
-                    "INSERT INTO messages_fts"
-                    "(rowid, subject, sender, recipients, body_text) "
-                    "SELECT id, subject, sender, recipients, body_text "
-                    f"FROM messages WHERE id NOT IN ({indexed})")
-                conn.commit()
+                self._run_background_write(
+                    conn, lambda: conn.execute(insert_missing))
                 with self.lock:
                     dirty = dict(self._fts_dirty)
                     self._fts_dirty.clear()
                     if not dirty:
+                        # Flip the flag under the lock so a scan
+                        # cannot slip a dirty entry in after the
+                        # check and before normal upserts resume.
                         self._fts_rebuilding = False
                         self.fts_trigram = self._fts_trigram_capable
                         self._search_cache.clear()
                         break
-                for message_id, old in dirty.items():
-                    if old is not None:
-                        # Remove the terms indexed from the old
-                        # values; a plain DELETE would read the
-                        # already-updated content row and miss them.
+
+                def apply_dirty(dirty=dirty):
+                    for message_id, old in dirty.items():
+                        if old is not None:
+                            # Remove the terms indexed from the old
+                            # values; a plain DELETE would read the
+                            # already-updated content row and miss
+                            # them.
+                            conn.execute(
+                                "INSERT INTO messages_fts(messages_fts, "
+                                "rowid, subject, sender, recipients, "
+                                "body_text) "
+                                "VALUES ('delete', ?, ?, ?, ?, ?)",
+                                (message_id, *old))
+                        else:
+                            conn.execute(
+                                "DELETE FROM messages_fts "
+                                "WHERE rowid = ?", (message_id,))
                         conn.execute(
-                            "INSERT INTO messages_fts(messages_fts, rowid, "
-                            "subject, sender, recipients, body_text) "
-                            "VALUES ('delete', ?, ?, ?, ?, ?)",
-                            (message_id, *old))
-                    else:
-                        conn.execute(
-                            "DELETE FROM messages_fts WHERE rowid = ?",
+                            "INSERT INTO messages_fts"
+                            "(rowid, subject, sender, recipients, "
+                            "body_text) "
+                            "SELECT id, subject, sender, recipients, "
+                            "body_text FROM messages WHERE id = ?",
                             (message_id,))
-                    conn.execute(
-                        "INSERT INTO messages_fts"
-                        "(rowid, subject, sender, recipients, body_text) "
-                        "SELECT id, subject, sender, recipients, body_text "
-                        "FROM messages WHERE id = ?", (message_id,))
-                conn.commit()
+
+                self._run_background_write(conn, apply_dirty)
+            # Record completion so later startups skip the count
+            # check and trust the index scans maintain.
+            self._run_background_write(
+                conn, lambda: self._write_setting_external(
+                    conn, "fts_index_ready", "1"))
+            self._sync_settings_cache({"fts_index_ready": "1"})
             print("全文検索インデックスの作り直しが終わりました",
                   file=sys.stderr, flush=True)
         except Exception:
@@ -2340,6 +2494,13 @@ class Store:
                     parsed = item.parsed if item.parsed is not None else parse_raw_mail(item.raw or b"")
                     identity, thread, content_hash = identity_and_thread(parsed)
                     with self.lock:
+                        if not self.conn.in_transaction:
+                            # Take the write lock before reading, so
+                            # a background migration/rebuild commit
+                            # in between cannot turn this batch's
+                            # first write into a snapshot-upgrade
+                            # failure (database is locked).
+                            self.conn.execute("BEGIN IMMEDIATE")
                         self.conn.execute("SAVEPOINT scan_item")
                         container = str(item.locator.get("path", ""))
                         locator_json = json.dumps(
@@ -2389,6 +2550,8 @@ class Store:
             self.conn.commit()
         missing = 0
         with self.lock:
+            if not self.conn.in_transaction:
+                self.conn.execute("BEGIN IMMEDIATE")
             # When anything failed to read (source gone, drive not
             # connected, one broken file), locations that were not
             # seen this time may simply be unread, not deleted.
