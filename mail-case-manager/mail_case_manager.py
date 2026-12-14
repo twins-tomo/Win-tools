@@ -56,7 +56,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.3"
+VERSION = "0.9.4"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -4918,6 +4918,25 @@ def attachment_disposition(name: str,
     return content_type or "application/octet-stream", "attachment"
 
 
+MAINTENANCE_EXIT_MESSAGE = (
+    "最適化の実行中は終了できません。完了後に終了してください。")
+
+# Registered by serve() so the tray exit callback created before
+# the server (and its App) exists can still refuse to exit while
+# database optimization is running.  The value is App.try_begin_shutdown.
+_exit_guard = {"try_begin": None}
+
+
+def try_begin_shutdown() -> bool:
+    """Claim shutdown unless optimization is running.
+
+    Before serve() registers an App there is no optimization to
+    protect (it can only start from the web UI), so exit proceeds.
+    """
+    check = _exit_guard.get("try_begin")
+    return True if check is None else bool(check())
+
+
 class App:
     def __init__(self, store: Store):
         self.store = store
@@ -4929,6 +4948,7 @@ class App:
         self.scan_lock = threading.Lock()
         self.maint_state = {"running": False, "message": "",
                             "elapsed": 0, "elapsed_text": "0秒"}
+        self._shutdown_requested = False
         self._auto_scan_last = time.monotonic()
         self._auto_scan_thread = None
         self._list_views = 0
@@ -5023,12 +5043,30 @@ class App:
         threading.Thread(target=run, daemon=True).start()
         return True
 
+    def maintenance_running(self) -> bool:
+        with self.scan_lock:
+            return bool(self.maint_state["running"])
+
+    def try_begin_shutdown(self) -> bool:
+        """Claim shutdown, refusing while optimization runs.
+
+        The claim and the maintenance flag share scan_lock with
+        start_maintenance, so optimization cannot slip in between
+        the check and the actual exit.
+        """
+        with self.scan_lock:
+            if self.maint_state["running"]:
+                return False
+            self._shutdown_requested = True
+            return True
+
     def start_maintenance(self) -> bool:
         """Run DB optimization in the background (it can take minutes
         on a large mailbox, and holds the store lock throughout, so
         scans and edits wait until it finishes)."""
         with self.scan_lock:
-            if self.maint_state["running"] or self.scan_state["running"]:
+            if (self.maint_state["running"] or self.scan_state["running"]
+                    or self._shutdown_requested):
                 return False
             self.maint_state = {"running": True,
                                 "message": "データベースを最適化中...",
@@ -6723,6 +6761,12 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
                 if not self.is_loopback_client():
                     self.send_html(self.page("エラー", "<div class='card'>この操作はこのPCからだけできます。</div>"), 403)
                     return
+                if not app.try_begin_shutdown():
+                    self.send_html(self.page(
+                        "終了できません",
+                        f"<div class='card'>{MAINTENANCE_EXIT_MESSAGE}"
+                        "</div>"))
+                    return
                 self.send_html(self.page(
                     "終了", "<div class='card'>Mail Case Manager を終了しました。"
                     "このタブは閉じてください。</div>"))
@@ -7019,6 +7063,7 @@ def serve(store: Store, port: int, open_browser: bool = False,
     serve_started = time.monotonic()
     set_timing_log_path(store.data_dir / "app.log")
     app = App(store)
+    _exit_guard["try_begin"] = app.try_begin_shutdown
     # Default-deny: listen on loopback only unless an external IP is
     # allow-listed; even then, non-listed IPs get 403 on every request.
     bind_host = "0.0.0.0" if store.has_external_allowed_ip() else "127.0.0.1"
@@ -7054,7 +7099,13 @@ def serve(store: Store, port: int, open_browser: bool = False,
         tray_balloon(APP_NAME,
                      f"起動しました。クリックで画面を開きます: {url}")
     elif use_tray and sys.platform == "win32":
-        threading.Thread(target=run_tray_icon, args=(url, server.shutdown),
+        def tray_exit():
+            if not app.try_begin_shutdown():
+                tray_balloon(APP_NAME, MAINTENANCE_EXIT_MESSAGE)
+                return
+            server.shutdown()
+
+        threading.Thread(target=run_tray_icon, args=(url, tray_exit),
                          daemon=True).start()
     if open_browser:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
@@ -7064,6 +7115,8 @@ def serve(store: Store, port: int, open_browser: bool = False,
     except KeyboardInterrupt:
         print("\n終了しました。")
     finally:
+        if _exit_guard.get("try_begin") == app.try_begin_shutdown:
+            _exit_guard["try_begin"] = None
         server.server_close()
         # Leave a fresh aggregate snapshot for the next launch.
         store._save_agg_snapshot()
@@ -7142,6 +7195,9 @@ def main(argv: list[str] | None = None) -> int:
                 pass
 
         def early_exit():
+            if not try_begin_shutdown():
+                tray_balloon(APP_NAME, MAINTENANCE_EXIT_MESSAGE)
+                return
             server = server_holder.get("server")
             if server is not None:
                 server.shutdown()
