@@ -56,7 +56,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.1"
+VERSION = "0.9.2"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -1838,6 +1838,15 @@ class Store:
         # aggregates instead of rescanning all cases.
         self._agg_cache: dict = {}
         self._agg_cache_changes = -1
+        # Aggregate keys currently being computed (by a page load or
+        # the prewarm thread), so a second request for the same
+        # aggregate waits for that result instead of running the
+        # same cold scan again and doubling the disk contention.
+        self._agg_inflight: dict = {}
+        # Bumped by small writes that adjust the cache in place,
+        # so an aggregate computed across such a write is not
+        # stored over the adjustment.
+        self._agg_generation = 0
         self._settings_cache: dict | None = None
         self._tag_rules_cache = None
         self.fts_trigram = False
@@ -1971,11 +1980,33 @@ class Store:
                     conn.execute("ROLLBACK")
                 if "locked" not in str(exc).lower():
                     raise
-                time.sleep(0.1)
+                # A foreground write is waiting for the same lock;
+                # back off long enough for it to get in first.
+                time.sleep(0.5)
             except Exception:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
                 raise
+
+    @staticmethod
+    def _adapt_batch(size: int, elapsed: float) -> int:
+        """Size the next background batch to a few hundred
+        milliseconds of work.  A fixed 1000-row batch held the
+        SQLite write lock for seconds to minutes on a cold
+        multi-GB database, starving foreground writes past
+        their busy_timeout."""
+        if elapsed > 0.5:
+            return max(10, size // 2)
+        if elapsed < 0.1:
+            return min(1000, size * 2)
+        return size
+
+    @staticmethod
+    def _background_yield(elapsed: float) -> None:
+        """Sleep half as long as the batch just took (capped), so
+        the foreground gets regular gaps to write in without
+        stretching the background work out too far."""
+        time.sleep(min(0.5, max(0.02, elapsed / 2)))
 
     def _background_wait(self) -> None:
         """Hold background work back briefly after startup.
@@ -2008,56 +2039,66 @@ class Store:
         conn.isolation_level = None
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA busy_timeout = 30000")
+            # Short busy_timeout: background work yields to
+            # foreground writes instead of queueing ahead of them.
+            conn.execute("PRAGMA busy_timeout = 2000")
             conn.execute("PRAGMA synchronous = NORMAL")
+            batch_size = 100
             while True:
-                def batch():
-                    rows = conn.execute(
-                        "SELECT id, snippet <> '' AS has_snippet, "
-                        "typeof(headers_json) = 'text' "
-                        "AS legacy_headers, "
-                        "CASE WHEN typeof(headers_json) = 'text' "
-                        "THEN headers_json END AS headers_json "
-                        "FROM messages WHERE id > ? "
-                        "ORDER BY id LIMIT 1000", (cursor,)).fetchall()
-                    if not rows:
+                started = time.monotonic()
+                # Read and decode outside the write transaction:
+                # holding the write lock through a thousand header
+                # decodes starved foreground writes for minutes.
+                rows = conn.execute(
+                    "SELECT id, snippet <> '' AS has_snippet, "
+                    "typeof(headers_json) = 'text' "
+                    "AS legacy_headers, "
+                    "CASE WHEN typeof(headers_json) = 'text' "
+                    "THEN headers_json END AS headers_json "
+                    "FROM messages WHERE id > ? "
+                    "ORDER BY id LIMIT ?", (cursor, batch_size)).fetchall()
+                if not rows:
+                    def finish():
                         self._write_setting_external(
                             conn, "storage_migration_done", "1")
                         self._write_setting_external(
                             conn, "storage_migration_cursor",
                             str(cursor))
-                        return None
-                    for row in rows:
-                        if row["legacy_headers"]:
-                            conn.execute(
-                                "UPDATE messages SET snippet = '', "
-                                "headers_json = ? WHERE id = ? "
-                                "AND typeof(headers_json) = 'text'",
-                                (encode_headers(decode_headers(
-                                    row["headers_json"])), row["id"]))
-                        elif row["has_snippet"]:
-                            conn.execute(
-                                "UPDATE messages SET snippet = '' "
-                                "WHERE id = ? AND snippet <> ''",
-                                (row["id"],))
-                    new_cursor = int(rows[-1]["id"])
-                    self._write_setting_external(
-                        conn, "storage_migration_cursor",
-                        str(new_cursor))
-                    return new_cursor
-
-                new_cursor = self._run_background_write(conn, batch)
-                if new_cursor is None:
+                    self._run_background_write(conn, finish)
                     self._sync_settings_cache({
                         "storage_migration_done": "1",
                         "storage_migration_cursor": str(cursor)})
                     break
+                updates = []
+                for row in rows:
+                    if row["legacy_headers"]:
+                        updates.append((
+                            "UPDATE messages SET snippet = '', "
+                            "headers_json = ? WHERE id = ? "
+                            "AND typeof(headers_json) = 'text'",
+                            (encode_headers(decode_headers(
+                                row["headers_json"])), row["id"])))
+                    elif row["has_snippet"]:
+                        updates.append((
+                            "UPDATE messages SET snippet = '' "
+                            "WHERE id = ? AND snippet <> ''",
+                            (row["id"],)))
+                new_cursor = int(rows[-1]["id"])
+
+                def batch(updates=updates, new_cursor=new_cursor):
+                    for sql, params in updates:
+                        conn.execute(sql, params)
+                    self._write_setting_external(
+                        conn, "storage_migration_cursor",
+                        str(new_cursor))
+
+                self._run_background_write(conn, batch)
                 cursor = new_cursor
                 self._sync_settings_cache(
                     {"storage_migration_cursor": str(cursor)})
-                # Yield the disk briefly so page loads stay snappy
-                # while a large mailbox migrates.
-                time.sleep(0.02)
+                elapsed = time.monotonic() - started
+                batch_size = self._adapt_batch(batch_size, elapsed)
+                self._background_yield(elapsed)
         except Exception:
             # A vanished data folder (shutdown racing the thread)
             # is not worth a traceback; anything else is.  The
@@ -2269,7 +2310,9 @@ class Store:
         conn = sqlite3.connect(str(self.db_path), timeout=30)
         conn.isolation_level = None
         try:
-            conn.execute("PRAGMA busy_timeout = 30000")
+            # Short busy_timeout: background work yields to
+            # foreground writes instead of queueing ahead of them.
+            conn.execute("PRAGMA busy_timeout = 2000")
             conn.execute("PRAGMA synchronous = NORMAL")
             if self._fts_reset_needed:
                 # Replacing the table can mean dropping gigabytes;
@@ -2303,27 +2346,29 @@ class Store:
                 "SELECT m.id, m.subject, m.sender, m.recipients, "
                 f"m.body_text FROM messages m {missing}")
             last_id = 0
+            batch_size = 100
             while True:
-                def refill_batch(start=last_id):
-                    ids = [r[0] for r in conn.execute(
-                        "SELECT id FROM messages WHERE id > ? "
-                        "ORDER BY id LIMIT 1000", (start,))]
-                    if ids:
-                        conn.execute(
-                            insert_missing
-                            + " AND m.id > ? AND m.id <= ?",
-                            (start, ids[-1]))
-                    return ids
-
-                ids = self._run_background_write(conn, refill_batch)
+                started = time.monotonic()
+                # Pick the id range outside the write transaction
+                # so the write lock is held only for the insert.
+                ids = [r[0] for r in conn.execute(
+                    "SELECT id FROM messages WHERE id > ? "
+                    "ORDER BY id LIMIT ?", (last_id, batch_size))]
                 if not ids:
                     break
+
+                def refill_batch(start=last_id, end=ids[-1]):
+                    conn.execute(
+                        insert_missing + " AND m.id > ? AND m.id <= ?",
+                        (start, end))
+
+                self._run_background_write(conn, refill_batch)
                 last_id = ids[-1]
-                if len(ids) < 1000:
+                if len(ids) < batch_size:
                     break
-                # Yield the disk briefly between batches so page
-                # loads are not starved by the refill.
-                time.sleep(0.02)
+                elapsed = time.monotonic() - started
+                batch_size = self._adapt_batch(batch_size, elapsed)
+                self._background_yield(elapsed)
             while True:
                 # Catch up mails scanned while refilling, plus any
                 # that arrived after their batch had passed.
@@ -2546,6 +2591,7 @@ class Store:
         found = new_messages = updated = 0
         seen_locations: set[tuple[int, str, str]] = set()
         started = now_iso()
+        batch_started = time.monotonic()
         try:
             iterator = scanner(source, errors, since=since)
             for item in iterator:
@@ -2582,9 +2628,16 @@ class Store:
                              locator_json, started))
                         self.conn.execute("RELEASE scan_item")
                         # Commit in batches: committing (and fsyncing)
-                        # per message dominates scan time.
-                        if found % 200 == 199:
+                        # per message dominates scan time.  Also cut
+                        # the batch by time: the write transaction
+                        # stays open across file reads and parsing
+                        # between items, and holding the write lock
+                        # through a slow stretch starves foreground
+                        # writes (badge clicks) past their timeout.
+                        if found % 200 == 199 or \
+                                time.monotonic() - batch_started > 0.5:
                             self.conn.commit()
+                            batch_started = time.monotonic()
                 except Exception as exc:
                     # One broken message must not abort the whole scan.
                     with self.lock:
@@ -2794,31 +2847,99 @@ class Store:
              parsed.body_text))
 
     # -- queries ------------------------------------------------------------
+    def _read_connection(self):
+        """A short-lived read connection for aggregate/list queries.
+
+        Running these on the store connection meant holding the
+        store lock for the whole cold scan, which blocked small
+        foreground writes (clearing a new-arrival badge) behind
+        it; and a write waiting on the database lock held the
+        store lock in turn, blocking the next page.  A separate
+        connection reads a WAL snapshot without either lock.
+        Background migration/refill write from other connections
+        and never move this connection's total_changes, so they
+        do not invalidate the aggregate cache either."""
+        conn = sqlite3.connect(str(self.db_path), timeout=30)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout = 30000")
+            conn.execute("PRAGMA cache_size = -131072")
+            conn.execute("PRAGMA mmap_size = 268435456")
+        except sqlite3.Error:
+            pass
+        return conn
+
     def _cached(self, key, compute):
-        """Aggregate cache; caller holds the lock.  Any write since
-        the entries were stored (total_changes moved) drops them."""
-        if self.conn.in_transaction:
-            # Mid-scan batch or another uncommitted write: the state
-            # may still roll back without total_changes moving, so
-            # do not store it.
-            return compute()
-        changes = self.conn.total_changes
-        if changes != self._agg_cache_changes:
-            self._agg_cache.clear()
-            self._agg_cache_changes = changes
-        if key not in self._agg_cache:
-            if len(self._agg_cache) > 64:
-                self._agg_cache.clear()
-            self._agg_cache[key] = compute()
-        return self._agg_cache[key]
+        """Aggregate cache.  compute(conn) runs on a read
+        connection without the store lock.  Any write through the
+        store connection since the entries were stored
+        (total_changes moved) drops them, except the small row
+        updates that adjust the cache in place (see
+        _note_small_write)."""
+        while True:
+            with self.lock:
+                changes = self.conn.total_changes
+                generation = self._agg_generation
+                if changes != self._agg_cache_changes:
+                    self._agg_cache.clear()
+                    self._agg_cache_changes = changes
+                if key in self._agg_cache:
+                    return self._agg_cache[key]
+                event = self._agg_inflight.get(key)
+                if event is None:
+                    event = threading.Event()
+                    self._agg_inflight[key] = event
+                    break
+            # Another thread (page load or prewarm) is computing
+            # this aggregate; wait for it instead of duplicating
+            # the cold scan.  The lock is not held while waiting.
+            event.wait(30)
+        try:
+            conn = self._read_connection()
+            try:
+                value = compute(conn)
+            finally:
+                conn.close()
+        except BaseException:
+            with self.lock:
+                self._agg_inflight.pop(key, None)
+                event.set()
+            raise
+        with self.lock:
+            self._agg_inflight.pop(key, None)
+            event.set()
+            if self.conn.total_changes == changes \
+                    and self._agg_generation == generation:
+                if len(self._agg_cache) > 64:
+                    self._agg_cache.clear()
+                self._agg_cache[key] = value
+            return value
+
+    def _note_small_write(self, adjust=None, drop=None) -> None:
+        """Keep the aggregate cache across a small row update.
+
+        The write went through the store connection, so
+        total_changes moved and _cached would drop every entry,
+        making the next list page recompute all aggregates --
+        tens of seconds on a cold multi-GB database after a
+        single badge click.  Instead, re-baseline the change
+        count, let adjust(cache) fix the entries the write
+        affects, and drop only the entries drop(key) selects.
+        Caller holds the lock."""
+        self._agg_generation += 1
+        self._agg_cache_changes = self.conn.total_changes
+        if adjust is not None:
+            adjust(self._agg_cache)
+        if drop is not None:
+            for key in [k for k in self._agg_cache if drop(k)]:
+                del self._agg_cache[key]
 
     def stats(self) -> dict:
-        with self.lock:
-            # Overdue depends on the calendar day, so the day is
-            # part of the key even when nothing was written.
-            return dict(self._cached(
-                ("stats", datetime.now().date().isoformat()),
-                self._stats_uncached))
+        # Overdue depends on the calendar day, so the day is
+        # part of the key even when nothing was written.
+        return dict(self._cached(
+            ("stats", datetime.now().date().isoformat()),
+            self._stats_uncached))
 
     def _stats_uncached(self, conn=None) -> dict:
         # conn: a prewarm thread's own connection; then the store
@@ -2864,8 +2985,6 @@ class Store:
     def _prewarm(self) -> None:
         _lower_thread_priority()
         try:
-            with self.lock:
-                changes = self.conn.total_changes
             today = datetime.now().date()
             date_from = (self.get_setting("default_date_from", "")
                          or previous_fiscal_year_start(today))
@@ -2877,50 +2996,18 @@ class Store:
                 page_size = 20
             if page_size not in PAGE_SIZES:
                 page_size = 20
-            conn = sqlite3.connect(str(self.db_path), timeout=30)
-            conn.row_factory = sqlite3.Row
-            try:
-                conn.execute("PRAGMA busy_timeout = 30000")
-                conn.execute("PRAGMA cache_size = -131072")
-                conn.execute("PRAGMA mmap_size = 268435456")
-                entries = {
-                    ("stats", today.isoformat()):
-                        self._stats_uncached(conn),
-                    ("count", "", "", 0, "", False, False, "all",
-                     False, date_from, date_to, ""):
-                        self._count_cases_uncached(
-                            "", "", 0, "", False, False, "all", False,
-                            date_from, date_to, "", conn=conn),
-                    ("all_tags",): self._all_tags_uncached(conn),
-                    ("tag_status_counts", tuple(top_tags)):
-                        self._tag_status_counts_uncached(top_tags,
-                                                         conn=conn),
-                }
-                # Also run the default first-page list query so its
-                # index and message pages are in the OS cache; the
-                # rows themselves are not cached.
-                built = self._list_cases_query(
-                    "", "", 0, "", False, False, page_size, 0, "",
-                    "all", False, date_from, date_to, "")
-                if built is not None:
-                    conn.execute(built[0], built[1]).fetchall()
-            finally:
-                conn.close()
-            with self.lock:
-                # Discard if anything was written through this
-                # store meanwhile (scan, status change, tagging):
-                # total_changes moves on any such write.  The
-                # background migration and index refill write from
-                # other connections but only touch snippet/headers
-                # and the FTS tables, which these aggregates do
-                # not read, so they do not invalidate the result.
-                if (self.conn.in_transaction
-                        or self.conn.total_changes != changes):
-                    return
-                if self._agg_cache_changes != changes:
-                    self._agg_cache.clear()
-                    self._agg_cache_changes = changes
-                self._agg_cache.update(entries)
+            # Go through _cached so a page opened while prewarming
+            # waits for these results instead of running the same
+            # cold scans a second time in parallel.
+            self.stats()
+            self.count_cases(date_from=date_from, date_to=date_to)
+            self.all_tags()
+            self.tag_status_counts(top_tags)
+            # Also run the default first-page list query so its
+            # index and message pages are in the OS cache; the
+            # rows themselves are not cached.
+            self.list_cases(limit=page_size, date_from=date_from,
+                            date_to=date_to)
         except Exception:
             # Prewarming is an optimization; the first page simply
             # computes the aggregates itself if this fails.
@@ -2982,14 +3069,13 @@ class Store:
                 + " AND ".join(conds) + ")")
             params.extend(dparams)
         if tag:
-            with self.lock:
-                # Count and list both build the condition; share the
-                # tagged-id scan between them (and across requests
-                # until something is written).
-                tagged = self._cached(("tag_ids", tag), lambda: [
-                    int(r[0]) for r in self.conn.execute(
-                        "SELECT id, tags FROM cases WHERE tags <> ''"
-                    ).fetchall() if tag in parse_tags(r[1])])
+            # Count and list both build the condition; share the
+            # tagged-id scan between them (and across requests
+            # until something is written).
+            tagged = self._cached(("tag_ids", tag), lambda conn: [
+                int(r[0]) for r in conn.execute(
+                    "SELECT id, tags FROM cases WHERE tags <> ''"
+                ).fetchall() if tag in parse_tags(r[1])])
             if not tagged:
                 return None, []
             clauses.append(
@@ -3169,10 +3255,10 @@ class Store:
         key = ("count", query, status, source_id, folder, only_new,
                only_missing, query_field, query_regex, date_from,
                date_to, tag)
-        with self.lock:
-            return self._cached(key, lambda: self._count_cases_uncached(
-                query, status, source_id, folder, only_new, only_missing,
-                query_field, query_regex, date_from, date_to, tag))
+        return self._cached(key, lambda conn: self._count_cases_uncached(
+            query, status, source_id, folder, only_new, only_missing,
+            query_field, query_regex, date_from, date_to, tag,
+            conn=conn))
 
     def _count_cases_uncached(self, query, status, source_id, folder,
                               only_new, only_missing, query_field,
@@ -3202,8 +3288,14 @@ class Store:
         if built is None:
             return []
         sql, params = built
-        with self.lock:
-            return self.conn.execute(sql, params).fetchall()
+        # Read on a separate connection: holding the store lock
+        # for the whole list query blocks small foreground writes
+        # behind a cold page load, and vice versa.
+        conn = self._read_connection()
+        try:
+            return conn.execute(sql, params).fetchall()
+        finally:
+            conn.close()
 
     def _list_cases_query(self, query, status, source_id, folder,
                           only_new, only_missing, limit, offset, sort,
@@ -3463,31 +3555,82 @@ class Store:
                         "SELECT key, value FROM settings")}
             return self._settings_cache.get(key, default)
 
+    def _write_small(self, sql: str, params, adjust=None,
+                     drop=None) -> int:
+        """One small foreground UPDATE, retrying while locked.
+
+        Background migration/refill batches hold the SQLite write
+        lock; with the store connection's 30-second busy_timeout
+        a badge click used to wait that long holding the store
+        lock (blocking every page behind it) and then fail.
+        Here each attempt waits at most a few seconds, the store
+        lock is released between attempts so pages keep loading,
+        and the aggregate cache is adjusted in place instead of
+        being dropped (see _note_small_write)."""
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                with self.lock:
+                    # If an earlier write already moved
+                    # total_changes past the cache, the entries are
+                    # stale for reasons this write does not know
+                    # about; re-baselining would preserve them.
+                    stale_before = (
+                        self.conn.total_changes
+                        != self._agg_cache_changes)
+                    self.conn.execute("PRAGMA busy_timeout = 3000")
+                    try:
+                        cur = self.conn.execute(sql, params)
+                        rowcount = cur.rowcount
+                        self.conn.commit()
+                    finally:
+                        self.conn.execute("PRAGMA busy_timeout = 30000")
+                    if stale_before:
+                        self._agg_cache.clear()
+                        self._agg_cache_changes = \
+                            self.conn.total_changes
+                    else:
+                        self._note_small_write(adjust, drop)
+                    return rowcount
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() \
+                        or time.monotonic() >= deadline:
+                    with self.lock:
+                        self.conn.rollback()
+                    raise
+                with self.lock:
+                    self.conn.rollback()
+                time.sleep(0.2)
+
     def set_setting(self, key: str, value: str) -> None:
+        self._write_small(
+            "INSERT INTO settings(key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value))
         with self.lock:
-            self.conn.execute(
-                "INSERT INTO settings(key, value) VALUES (?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (key, value))
-            self.conn.commit()
             if self._settings_cache is not None:
                 self._settings_cache[key] = value
 
     # -- bulk status updates ----------------------------------------------
     def clear_new_flag(self, case_id: int) -> None:
-        with self.lock, self.conn:
-            self.conn.execute(
-                "UPDATE cases SET new_flag = 0 WHERE id = ?", (case_id,))
+        cleared = self._write_small(
+            "UPDATE cases SET new_flag = 0 WHERE id = ? "
+            "AND new_flag = 1", (case_id,),
+            drop=lambda key: key[0] == "count" and key[5])
+        if cleared:
+            with self.lock:
+                for key, value in self._agg_cache.items():
+                    if key[0] == "stats" and isinstance(value, dict):
+                        value["new_cases"] = max(
+                            0, value.get("new_cases", 0) - cleared)
 
     def update_case_priority(self, case_id: int, priority: str) -> bool:
         if priority and priority not in PRIORITIES:
             return False
-        with self.lock:
-            cur = self.conn.execute(
-                "UPDATE cases SET priority = ?, updated_at = ? WHERE id = ?",
-                (priority, now_iso(), case_id))
-            self.conn.commit()
-            return cur.rowcount > 0
+        # Priority is not part of any cached aggregate.
+        return self._write_small(
+            "UPDATE cases SET priority = ?, updated_at = ? WHERE id = ?",
+            (priority, now_iso(), case_id)) > 0
 
     def update_case_due(self, case_id: int, due_date: str) -> bool:
         if due_date:
@@ -3495,24 +3638,24 @@ class Store:
                 datetime.strptime(due_date, "%Y-%m-%d")
             except ValueError:
                 return False
-        with self.lock:
-            cur = self.conn.execute(
-                "UPDATE cases SET due_date = ?, updated_at = ? WHERE id = ?",
-                (due_date or None, now_iso(), case_id))
-            self.conn.commit()
-            return cur.rowcount > 0
+        # Only the overdue figure in stats can change.
+        return self._write_small(
+            "UPDATE cases SET due_date = ?, updated_at = ? WHERE id = ?",
+            (due_date or None, now_iso(), case_id),
+            drop=lambda key: key[0] == "stats") > 0
 
     def bulk_update_status(self, case_ids: list[int], status: str) -> int:
         if status not in STATUSES or not case_ids:
             return 0
         placeholders = ",".join("?" * len(case_ids))
-        with self.lock:
-            cur = self.conn.execute(
-                f"UPDATE cases SET status = ?, new_flag = 0, updated_at = ? "
-                f"WHERE id IN ({placeholders})",
-                [status, now_iso(), *case_ids])
-            self.conn.commit()
-            return cur.rowcount
+        # Status feeds stats, filtered counts and per-tag status
+        # counts; tag lists themselves do not change.
+        return self._write_small(
+            f"UPDATE cases SET status = ?, new_flag = 0, updated_at = ? "
+            f"WHERE id IN ({placeholders})",
+            [status, now_iso(), *case_ids],
+            drop=lambda key: key[0] in ("stats", "count",
+                                         "tag_status_counts"))
 
     def bulk_update_status_by_date(self, status: str, date_from: str = "",
                                    date_to: str = "",
@@ -3656,9 +3799,8 @@ class Store:
     # -- tags -------------------------------------------------------------
     def all_tags(self) -> list[str]:
         """Every tag in use on a case or named by an auto-tag rule."""
-        with self.lock:
-            return list(self._cached(("all_tags",),
-                                     self._all_tags_uncached))
+        return list(self._cached(("all_tags",),
+                                 self._all_tags_uncached))
 
     def _all_tags_uncached(self, conn=None) -> list[str]:
         with self.lock if conn is None else contextlib.nullcontext():
@@ -3675,14 +3817,13 @@ class Store:
             return sorted(set(tags))
 
     def tag_counts(self) -> list[tuple[str, int]]:
-        with self.lock:
-            return list(self._cached(("tag_counts",),
-                                     self._tag_counts_uncached))
+        return list(self._cached(("tag_counts",),
+                                 self._tag_counts_uncached))
 
-    def _tag_counts_uncached(self) -> list[tuple[str, int]]:
+    def _tag_counts_uncached(self, conn=None) -> list[tuple[str, int]]:
         counts: dict[str, int] = {}
-        with self.lock:
-            for value, count in self.conn.execute(
+        with self.lock if conn is None else contextlib.nullcontext():
+            for value, count in (conn or self.conn).execute(
                     "SELECT tags, COUNT(*) FROM cases WHERE tags <> '' "
                     "GROUP BY tags"):
                 for tag in parse_tags(value):
@@ -3691,11 +3832,11 @@ class Store:
 
     def tag_status_counts(self, tags: list[str]) -> dict:
         """Per tag: (cases with status 未対応, all cases)."""
-        with self.lock:
-            cached = self._cached(
-                ("tag_status_counts", tuple(tags)),
-                lambda: self._tag_status_counts_uncached(tags))
-            return {tag: list(pair) for tag, pair in cached.items()}
+        cached = self._cached(
+            ("tag_status_counts", tuple(tags)),
+            lambda conn: self._tag_status_counts_uncached(tags,
+                                                          conn=conn))
+        return {tag: list(pair) for tag, pair in cached.items()}
 
     def _tag_status_counts_uncached(self, tags: list[str],
                                     conn=None) -> dict:
