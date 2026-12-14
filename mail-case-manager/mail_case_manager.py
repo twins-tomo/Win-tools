@@ -56,7 +56,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.8"
+VERSION = "0.9.9"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -1914,6 +1914,14 @@ def _lower_thread_priority() -> None:
         pass
 
 
+
+class BackgroundWorkRunning(ValueError):
+    """Optimization was refused because background work is running.
+
+    This is a wait-and-retry state, not a failure, so the UI
+    words it that way instead of reporting an optimization error.
+    """
+
 class Store:
     # Seconds background migration / index refill wait after
     # startup before touching the disk, so the first page load
@@ -2003,6 +2011,17 @@ class Store:
                                   else background_delay)
         self._background_wake = threading.Event()
         self._scan_active = 0
+        # Visible state of the background index refill / storage
+        # migration, shown on the sources page so the user can
+        # tell whether they are still running (optimization is
+        # refused meanwhile) and how far they have got.  Guarded
+        # by its own lock: the status must stay readable while
+        # optimization holds the store lock.
+        self._bg_lock = threading.Lock()
+        self._bg_status = {
+            "fts": {"state": "done", "done": 0, "total": 0},
+            "storage": {"state": "done", "done": 0, "total": 0},
+        }
         self.lock = threading.RLock()
         with self.lock:
             self.conn.executescript(SCHEMA)
@@ -2080,7 +2099,16 @@ class Store:
                     "storage_migration_cursor") or 0)
             except ValueError:
                 storage_cursor = 0
+        with self.lock:
+            try:
+                max_message_id = self.conn.execute(
+                    "SELECT COALESCE(MAX(id), 0) FROM messages"
+                ).fetchone()[0]
+            except sqlite3.Error:
+                max_message_id = 0
         if self._fts_rebuild_needed:
+            self._bg_set("fts", state="waiting", done=0,
+                         total=int(max_message_id))
             # Refilling the index can take a while with many mails.
             # Doing it here would delay the tray icon and the web UI
             # with no visible sign of life, so refill in the
@@ -2098,6 +2126,9 @@ class Store:
         # written by current versions are already in the new form,
         # so once the flag is set no legacy row can appear.
         if not storage_done:
+            self._bg_set("storage", state="waiting",
+                         done=int(storage_cursor),
+                         total=int(max_message_id))
             self._storage_migrating = True
             self._storage_thread = threading.Thread(
                 target=self._migrate_storage, args=(storage_cursor,),
@@ -2133,6 +2164,50 @@ class Store:
         with self.lock:
             if self._settings_cache is not None:
                 self._settings_cache.update(pairs)
+
+    def _bg_set(self, kind: str, **fields) -> None:
+        with self._bg_lock:
+            self._bg_status[kind].update(fields)
+
+    def background_status(self) -> dict:
+        """Snapshot of background refill/migration for the UI."""
+        with self._bg_lock:
+            items = {kind: dict(value)
+                     for kind, value in self._bg_status.items()}
+        labels = {"fts": "インデックス再構築",
+                  "storage": "データ移行"}
+        lines = []
+        running = False
+        for kind in ("fts", "storage"):
+            item = items[kind]
+            state = item["state"]
+            total = int(item.get("total") or 0)
+            done = min(int(item.get("done") or 0), total) if total else 0
+            percent = int(done * 100 / total) if total else None
+            item["percent"] = percent
+            if state in ("waiting", "running"):
+                running = True
+                if state == "waiting":
+                    detail = "開始待ちです"
+                elif self._scan_active:
+                    detail = "スキャン中は一時停止しています"
+                elif percent is not None:
+                    detail = f"実行中です ({percent}%、{fmt_num(done)} / {fmt_num(total)})"
+                else:
+                    detail = "実行中です"
+                lines.append(f"{labels[kind]}は{detail}。")
+            elif state == "error":
+                lines.append(
+                    f"{labels[kind]}はエラーで止まりました。"
+                    "次回起動時に続きから再開します。")
+            else:
+                lines.append(f"{labels[kind]}は完了しています。")
+        if running:
+            lines.append(
+                "終わるまで最適化は実行できません。"
+                "失敗ではありませんので、完了後に押してください。")
+        return {"running": running, "items": items,
+                "message": " ".join(lines)}
 
     def _wait_scan_idle(self) -> None:
         # Background migration/refill must not compete with a scan
@@ -2194,7 +2269,7 @@ class Store:
         stretching the background work out too far."""
         time.sleep(min(0.5, max(0.02, elapsed / 2)))
 
-    def _background_wait(self) -> None:
+    def _background_wait(self, kind: str = "") -> None:
         """Hold background work back briefly after startup.
 
         The first page load after launch reads cold index pages
@@ -2207,9 +2282,11 @@ class Store:
         _lower_thread_priority()
         if self._background_delay > 0:
             self._background_wake.wait(self._background_delay)
+        if kind:
+            self._bg_set(kind, state="running")
 
     def _migrate_storage(self, cursor: int = 0) -> None:
-        self._background_wait()
+        self._background_wait("storage")
         # Own connection: sharing one sqlite3 connection between
         # threads is not safe even with a lock around most uses.
         # The scan walks message ids once, in order, remembering
@@ -2254,6 +2331,7 @@ class Store:
                     self._sync_settings_cache({
                         "storage_migration_done": "1",
                         "storage_migration_cursor": str(cursor)})
+                    self._bg_set("storage", state="done", done=cursor)
                     break
                 updates = []
                 for row in rows:
@@ -2282,6 +2360,7 @@ class Store:
                 cursor = new_cursor
                 self._sync_settings_cache(
                     {"storage_migration_cursor": str(cursor)})
+                self._bg_set("storage", done=cursor)
                 elapsed = time.monotonic() - started
                 batch_size = self._adapt_batch(batch_size, elapsed)
                 self._background_yield(elapsed)
@@ -2291,6 +2370,7 @@ class Store:
             # saved cursor lets the next startup resume.
             if self.db_path.exists():
                 traceback.print_exc()
+            self._bg_set("storage", state="error")
         finally:
             conn.close()
             with self.lock:
@@ -2363,9 +2443,10 @@ class Store:
         """
         with self.lock:
             if self._fts_rebuilding or self._storage_migrating:
-                raise ValueError(
-                    "インデックス再構築または移行の実行中です。"
-                    "終わってから実行してください。")
+                raise BackgroundWorkRunning(
+                    "インデックス再構築またはデータ移行が終わるまで"
+                    "最適化は実行できません。失敗ではありませんので、"
+                    "完了後に押してください。")
             before = self.db_info()
             self.conn.commit()
             if self.fts:
@@ -2493,7 +2574,7 @@ class Store:
         return True
 
     def _rebuild_fts(self) -> None:
-        self._background_wait()
+        self._background_wait("fts")
         conn = sqlite3.connect(str(self.db_path), timeout=30)
         conn.isolation_level = None
         try:
@@ -2551,6 +2632,7 @@ class Store:
 
                 self._run_background_write(conn, refill_batch)
                 last_id = ids[-1]
+                self._bg_set("fts", done=last_id)
                 if len(ids) < batch_size:
                     break
                 elapsed = time.monotonic() - started
@@ -2605,10 +2687,12 @@ class Store:
                 conn, lambda: self._write_setting_external(
                     conn, "fts_index_ready", "1"))
             self._sync_settings_cache({"fts_index_ready": "1"})
+            self._bg_set("fts", state="done")
             print("全文検索インデックスの作り直しが終わりました",
                   file=sys.stderr, flush=True)
         except Exception:
             traceback.print_exc()
+            self._bg_set("fts", state="error")
             with self.lock:
                 self._fts_rebuilding = False
         finally:
@@ -5252,6 +5336,7 @@ class App:
                            "started_at": None, "updated_at": None}
         self.scan_lock = threading.Lock()
         self.maint_state = {"running": False, "message": "",
+                            "status": "idle", "started_at": None,
                             "elapsed": 0, "elapsed_text": "0秒"}
         self._shutdown_requested = False
         self._auto_scan_last = time.monotonic()
@@ -5376,12 +5461,26 @@ class App:
         """Run DB optimization in the background (it can take minutes
         on a large mailbox, and holds the store lock throughout, so
         scans and edits wait until it finishes)."""
+        if self.store.background_status()["running"]:
+            # Refused only because background work is still going:
+            # say so plainly instead of reporting a failure.
+            with self.scan_lock:
+                if not self.maint_state["running"]:
+                    self.maint_state = {
+                        "running": False, "status": "waiting",
+                        "message": "最適化はまだ実行できません。"
+                                   "インデックス再構築またはデータ移行の"
+                                   "完了後に押してください。",
+                        "started_at": None,
+                        "elapsed": 0, "elapsed_text": "0秒"}
+            return False
         with self.scan_lock:
             if (self.maint_state["running"] or self.scan_state["running"]
                     or self._shutdown_requested):
                 return False
-            self.maint_state = {"running": True,
+            self.maint_state = {"running": True, "status": "running",
                                 "message": "データベースを最適化中...",
+                                "started_at": time.time(),
                                 "elapsed": 0, "elapsed_text": "0秒"}
         started = time.time()
 
@@ -5392,11 +5491,17 @@ class App:
                 after = result["after"]["db_bytes"]
                 message = (f"最適化が終わりました: {fmt_bytes(before)} "
                            f"から {fmt_bytes(after)} になりました")
+                status = "done"
+            except BackgroundWorkRunning as exc:
+                message = str(exc)
+                status = "waiting"
             except Exception as exc:  # surfaced in the UI
                 message = f"最適化に失敗しました: {exc}"
+                status = "failed"
             with self.scan_lock:
                 self.maint_state = {
-                    "running": False, "message": message,
+                    "running": False, "status": status,
+                    "message": message, "started_at": None,
                     "elapsed": int(time.time() - started),
                     "elapsed_text": format_elapsed(
                         int(time.time() - started))}
@@ -5540,9 +5645,15 @@ def make_handler(app: App):
                 self.view_sources(params)
             elif path == "/access":
                 self.view_access(params)
-            elif path in ("/api/scan-status", "/api/maintenance-status"):
-                state = dict(app.scan_state if path == "/api/scan-status"
-                             else app.maint_state)
+            elif path in ("/api/scan-status", "/api/maintenance-status",
+                          "/api/background-status"):
+                if path == "/api/background-status":
+                    state = store.background_status()
+                elif path == "/api/scan-status":
+                    state = dict(app.scan_state)
+                else:
+                    state = dict(app.maint_state)
+                    state["background"] = store.background_status()
                 if state.get("running") and state.get("started_at"):
                     # Elapsed must keep moving even when one mail
                     # stalls the scan; it used to be recomputed
@@ -6615,17 +6726,25 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
                     "<br>内訳の大きい順: " + " / ".join(
                         f"{esc(name)} {fmt_bytes(size)}"
                         for name, size in info["breakdown"]))
-            maint_note = ""
-            if app.maint_state["message"]:
-                maint_note = (f"<div class='card' id='maint-note'>"
-                              f"{esc(app.maint_state['message'])}</div>")
+            bg_status = store.background_status()
+            bg_note = (f"<div class='card' id='bg-note'>背景処理: "
+                       f"{esc(bg_status['message'])}</div>")
+            maint_message = app.maint_state["message"]
+            if app.maint_state["running"]:
+                maint_message += ("(経過 "
+                                  + app.maint_state["elapsed_text"] + ")")
+            maint_note = (f"<div class='card' id='maint-note'>"
+                          f"{esc(maint_message)}</div>"
+                          if maint_message else
+                          "<div class='card' id='maint-note' "
+                          "style='display:none'></div>")
             maint_form = ""
             if self.is_loopback_client():
                 maint_form = f"""
 <form method="post" action="/maintenance/optimize" style="margin-top:8px"
  onsubmit="return confirm('データベースを最適化します。容量が大きい場合は数分かかり、その間スキャンや編集は待たされます。実行前に data フォルダのバックアップをおすすめします。よろしいですか?')">
  <input type="hidden" name="csrf" value="{app.csrf}">
- <button type="submit" class="sub">データベースを最適化</button>
+ <button type="submit" class="sub"{' disabled' if (bg_status['running'] or app.maint_state['running'] or app.scan_state['running']) else ''}>データベースを最適化</button>
  <details class="maint-help"><summary title="押す目安" aria-label="最適化ボタンを押す目安">ⓘ</summary>
  <div class="small">押す目安: 日常的に押すものではありません。
  次のようなときに押してください。
@@ -6654,7 +6773,7 @@ data フォルダごとのバックアップをおすすめします。</p>
 {maint_form}
 </div>"""
             content = f"""
-{msg_note}{scan_note}{maint_note}{maint_card}
+{msg_note}{scan_note}{bg_note}{maint_note}{maint_card}
 <div class="card"><h3 style="margin-top:0">定期クイックスキャン</h3>
 <form method="post" action="/settings/auto-quick-scan">
  <input type="hidden" name="csrf" value="{app.csrf}">
@@ -6698,26 +6817,33 @@ inbox/old のような相対パスならその場所と配下をスキャンし�
 {''.join(rows) if rows else '<tr><td colspan="5">ソースがありません。</td></tr>'}
 </table>
 <script>
-async function poll(){{
-  const r = await fetch('/api/scan-status'); const s = await r.json();
-  const note = document.getElementById('scan-note');
-  if (s.running) {{
-    if (note) note.textContent = s.message + '(経過 ' + (s.elapsed_text || s.elapsed + '秒') + ')';
-    setTimeout(poll, 1000);
-  }}
-  else if (s.message) {{ location.reload(); }}
+let prevScan = {'true' if app.scan_state['running'] else 'false'};
+let prevMaint = {'true' if app.maint_state['running'] else 'false'};
+let prevBg = {'true' if bg_status['running'] else 'false'};
+async function pollStatus(){{
+  try {{
+    const scan = await (await fetch('/api/scan-status')).json();
+    const maint = await (await fetch('/api/maintenance-status')).json();
+    const bg = maint.background || {{}};
+    const scanNote = document.getElementById('scan-note');
+    if (scanNote && scan.running) scanNote.textContent =
+      scan.message + '(経過 ' + (scan.elapsed_text || scan.elapsed + '秒') + ')';
+    const bgNote = document.getElementById('bg-note');
+    if (bgNote && bg.message) bgNote.textContent = '背景処理: ' + bg.message;
+    const maintNote = document.getElementById('maint-note');
+    if (maintNote && maint.message) {{
+      maintNote.style.display = '';
+      maintNote.textContent = maint.message + (maint.running ?
+        '(経過 ' + (maint.elapsed_text || maint.elapsed + '秒') + ')' : '');
+    }}
+    const finished = (prevScan && !scan.running) ||
+      (prevMaint && !maint.running) || (prevBg && !bg.running);
+    prevScan = scan.running; prevMaint = maint.running; prevBg = bg.running;
+    if (finished) {{ location.reload(); return; }}
+  }} catch (e) {{}}
+  setTimeout(pollStatus, 2000);
 }}
-if ({'true' if app.scan_state['running'] else 'false'}) poll();
-async function pollMaint(){{
-  const r = await fetch('/api/maintenance-status'); const s = await r.json();
-  const note = document.getElementById('maint-note');
-  if (s.running) {{
-    if (note) note.textContent = s.message;
-    setTimeout(pollMaint, 2000);
-  }}
-  else if (s.message) {{ location.reload(); }}
-}}
-if ({'true' if app.maint_state['running'] else 'false'}) pollMaint();
+pollStatus();
 </script>"""
             self.send_html(self.page("メールソース", content))
 
@@ -6839,8 +6965,15 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
                     self.send_html(self.page("エラー", "<div class='card'>この操作はこのPCからだけできます。</div>"), 403)
                     return
                 if not app.start_maintenance():
-                    self.redirect("/sources?msg=" + urllib.parse.quote(
-                        "スキャンまたは最適化の実行中です。終わってから実行してください"))
+                    if store.background_status()["running"]:
+                        note = ("最適化はまだ実行できません。"
+                                "インデックス再構築またはデータ移行の"
+                                "完了後に押してください。")
+                    else:
+                        note = ("スキャンまたは最適化の実行中です。"
+                                "終わってから実行してください")
+                    self.redirect("/sources?msg=" +
+                                  urllib.parse.quote(note))
                 else:
                     self.redirect("/sources")
             elif path == "/sources/add":
