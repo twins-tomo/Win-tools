@@ -2077,6 +2077,97 @@ class AdvancedSearchExactTest(unittest.TestCase):
             self.titles({"sender": "com", "body": "本文です"}), [])
 
 
+class ShutdownGuardTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = mcm.Store(Path(self.tmp.name) / "data")
+        self.app = mcm.App(self.store)
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+        def slow_optimize():
+            self.started.set()
+            self.release.wait(timeout=10)
+            return {"before": {"db_bytes": 100},
+                    "after": {"db_bytes": 90}}
+
+        self.store.optimize_db = slow_optimize
+
+    def tearDown(self):
+        self.release.set()
+        mcm._exit_guard["try_begin"] = None
+        self.store.conn.close()
+        self.tmp.cleanup()
+
+    def wait_maintenance_done(self):
+        for _ in range(100):
+            if not self.app.maintenance_running():
+                return
+            time.sleep(0.05)
+        self.fail("maintenance did not finish")
+
+    def test_shutdown_refused_while_optimizing(self):
+        self.assertTrue(self.app.start_maintenance())
+        self.assertTrue(self.started.wait(timeout=5))
+        # App-level claim (tray and web exit both go through it).
+        self.assertFalse(self.app.try_begin_shutdown())
+        # The module-level guard used by the early tray exit agrees.
+        mcm._exit_guard["try_begin"] = self.app.try_begin_shutdown
+        self.assertFalse(mcm.try_begin_shutdown())
+        self.release.set()
+        self.wait_maintenance_done()
+        # Once optimization finishes, exit proceeds normally.
+        self.assertTrue(mcm.try_begin_shutdown())
+        # And optimization cannot start once shutdown is claimed.
+        self.assertFalse(self.app.start_maintenance())
+
+    def test_web_shutdown_refused_while_optimizing(self):
+        shutdown_calls = []
+        self.app.server = types.SimpleNamespace(
+            shutdown=lambda: shutdown_calls.append(True))
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     mcm.make_handler(self.app))
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever,
+                                  daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        def post_shutdown():
+            conn = http.client.HTTPConnection("127.0.0.1", port,
+                                              timeout=10)
+            try:
+                body = urllib.parse.urlencode({"csrf": self.app.csrf})
+                conn.request(
+                    "POST", "/shutdown", body=body,
+                    headers={"Content-Type":
+                             "application/x-www-form-urlencoded"})
+                response = conn.getresponse()
+                return response.status, response.read().decode(
+                    "utf-8", "replace")
+            finally:
+                conn.close()
+
+        self.assertTrue(self.app.start_maintenance())
+        self.assertTrue(self.started.wait(timeout=5))
+        status, body = post_shutdown()
+        self.assertEqual(status, 200)
+        self.assertIn("最適化の実行中は終了できません", body)
+        self.assertEqual(shutdown_calls, [])
+
+        self.release.set()
+        self.wait_maintenance_done()
+        status, body = post_shutdown()
+        self.assertEqual(status, 200)
+        self.assertIn("終了しました", body)
+        for _ in range(100):
+            if shutdown_calls:
+                break
+            time.sleep(0.05)
+        self.assertEqual(shutdown_calls, [True])
+
+
 class TrayStateTest(unittest.TestCase):
     def tearDown(self):
         mcm._tray_state["set_ready"] = None
