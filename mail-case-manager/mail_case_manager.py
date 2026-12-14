@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import html
 import ipaddress
@@ -55,7 +56,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.0"
+VERSION = "0.9.1"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -1732,8 +1733,32 @@ def cond_inputs_html(values: dict | None = None) -> str:
           f"{case_mark}> 大文字小文字を区別</label>")
 
 
+def _lower_thread_priority() -> None:
+    """Run the calling background thread below normal priority.
+
+    Migration, index refill and aggregate prewarming compete with
+    the first page load for disk and CPU on a multi-GB mailbox;
+    on Windows, below-normal priority lets foreground page loads
+    win that contention.  No-op elsewhere."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        # THREAD_PRIORITY_BELOW_NORMAL = -1
+        kernel32.SetThreadPriority(kernel32.GetCurrentThread(), -1)
+    except Exception:
+        pass
+
+
 class Store:
-    def __init__(self, data_dir: Path):
+    # Seconds background migration / index refill wait after
+    # startup before touching the disk, so the first page load
+    # gets the disk to itself.  wait_*() cancels the wait.
+    BACKGROUND_DELAY = 30.0
+
+    def __init__(self, data_dir: Path,
+                 background_delay: float | None = None):
         self.data_dir = data_dir
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.data_dir / "mail_cases.sqlite3"
@@ -1749,6 +1774,14 @@ class Store:
             # checkpoints also run explicitly at scan end and exit.
             self.conn.execute("PRAGMA journal_size_limit = 8388608")
             self.conn.execute("PRAGMA busy_timeout = 30000")
+            # The default page cache (2MB) is tiny next to a
+            # multi-GB mailbox: the first list page after startup
+            # re-reads the case/message indexes from disk.  A
+            # larger cache plus mmap keeps those index pages
+            # resident across page loads.
+            self.conn.execute("PRAGMA cache_size = -131072")
+            self.conn.execute("PRAGMA mmap_size = 268435456")
+            self.conn.execute("PRAGMA temp_store = MEMORY")
         except sqlite3.Error:
             pass
         # Compiled-pattern cache: REGEXP/REGEXPI run once per row, so
@@ -1822,6 +1855,11 @@ class Store:
         self._fts_rebuild_thread: threading.Thread | None = None
         self._storage_migrating = False
         self._storage_thread: threading.Thread | None = None
+        self._prewarm_thread: threading.Thread | None = None
+        self._background_delay = (self.BACKGROUND_DELAY
+                                  if background_delay is None
+                                  else background_delay)
+        self._background_wake = threading.Event()
         self.lock = threading.RLock()
         with self.lock:
             self.conn.executescript(SCHEMA)
@@ -1939,7 +1977,22 @@ class Store:
                     conn.execute("ROLLBACK")
                 raise
 
+    def _background_wait(self) -> None:
+        """Hold background work back briefly after startup.
+
+        The first page load after launch reads cold index pages
+        from a multi-GB database; migration and index refill
+        starting at the same moment compete for the same disk
+        and can stretch that first page to minutes.  The delay
+        gives the foreground a head start; progress is saved, so
+        short sessions still advance the work once the delay
+        passes, and wait_*() skips the delay entirely."""
+        _lower_thread_priority()
+        if self._background_delay > 0:
+            self._background_wake.wait(self._background_delay)
+
     def _migrate_storage(self, cursor: int = 0) -> None:
+        self._background_wait()
         # Own connection: sharing one sqlite3 connection between
         # threads is not safe even with a lock around most uses.
         # The scan walks message ids once, in order, remembering
@@ -2004,7 +2057,7 @@ class Store:
                     {"storage_migration_cursor": str(cursor)})
                 # Yield the disk briefly so page loads stay snappy
                 # while a large mailbox migrates.
-                time.sleep(0.002)
+                time.sleep(0.02)
         except Exception:
             # A vanished data folder (shutdown racing the thread)
             # is not worth a traceback; anything else is.  The
@@ -2017,6 +2070,7 @@ class Store:
                 self._storage_migrating = False
 
     def wait_storage_migration(self, timeout: float | None = None) -> bool:
+        self._background_wake.set()
         thread = self._storage_thread
         if thread is not None:
             thread.join(timeout)
@@ -2211,6 +2265,7 @@ class Store:
         return True
 
     def _rebuild_fts(self) -> None:
+        self._background_wait()
         conn = sqlite3.connect(str(self.db_path), timeout=30)
         conn.isolation_level = None
         try:
@@ -2266,6 +2321,9 @@ class Store:
                 last_id = ids[-1]
                 if len(ids) < 1000:
                     break
+                # Yield the disk briefly between batches so page
+                # loads are not starved by the refill.
+                time.sleep(0.02)
             while True:
                 # Catch up mails scanned while refilling, plus any
                 # that arrived after their batch had passed.
@@ -2325,6 +2383,7 @@ class Store:
             conn.close()
 
     def wait_fts_rebuild(self, timeout: float | None = None) -> bool:
+        self._background_wake.set()
         thread = self._fts_rebuild_thread
         if thread is not None:
             thread.join(timeout)
@@ -2761,20 +2820,112 @@ class Store:
                 ("stats", datetime.now().date().isoformat()),
                 self._stats_uncached))
 
-    def _stats_uncached(self) -> dict:
-        with self.lock:
-            row = self.conn.execute(
+    def _stats_uncached(self, conn=None) -> dict:
+        # conn: a prewarm thread's own connection; then the store
+        # lock is not held while the aggregate scans.
+        with self.lock if conn is None else contextlib.nullcontext():
+            conn = conn or self.conn
+            row = conn.execute(
                 "SELECT COUNT(*) AS cases, "
                 "SUM(status != '完了') AS open_cases, "
                 "SUM(new_flag = 1) AS new_cases, "
                 "SUM(status != '完了' AND due_date IS NOT NULL "
                 "AND due_date < date('now', 'localtime')) AS overdue "
                 "FROM cases").fetchone()
-            messages = self.conn.execute(
+            messages = conn.execute(
                 "SELECT COUNT(*) FROM messages").fetchone()[0]
             return {"cases": row["cases"], "open_cases": row["open_cases"] or 0,
                     "new_cases": row["new_cases"] or 0,
                     "overdue": row["overdue"] or 0, "messages": messages}
+
+    def start_prewarm(self) -> None:
+        """Warm the first list page's aggregates in the background.
+
+        The aggregate cache starts empty every launch, so the
+        first page pays the cold count/stats/tag scans over a
+        multi-GB database (cold index pages included).  Computing
+        the default view's aggregates right after startup, on a
+        separate connection without the store lock, moves that
+        cost into the gap before the user opens the page and
+        pulls the index pages into the OS cache."""
+        if self._prewarm_thread is not None:
+            return
+        self._prewarm_thread = threading.Thread(
+            target=self._prewarm, daemon=True)
+        self._prewarm_thread.start()
+
+    def wait_prewarm(self, timeout: float | None = None) -> bool:
+        thread = self._prewarm_thread
+        if thread is not None:
+            thread.join(timeout)
+            return not thread.is_alive()
+        return True
+
+    def _prewarm(self) -> None:
+        _lower_thread_priority()
+        try:
+            with self.lock:
+                changes = self.conn.total_changes
+            today = datetime.now().date()
+            date_from = (self.get_setting("default_date_from", "")
+                         or previous_fiscal_year_start(today))
+            date_to = today.isoformat()
+            top_tags = parse_tags(self.get_setting("top_tags", ""))
+            try:
+                page_size = int(self.get_setting("page_size", "20"))
+            except ValueError:
+                page_size = 20
+            if page_size not in PAGE_SIZES:
+                page_size = 20
+            conn = sqlite3.connect(str(self.db_path), timeout=30)
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA busy_timeout = 30000")
+                conn.execute("PRAGMA cache_size = -131072")
+                conn.execute("PRAGMA mmap_size = 268435456")
+                entries = {
+                    ("stats", today.isoformat()):
+                        self._stats_uncached(conn),
+                    ("count", "", "", 0, "", False, False, "all",
+                     False, date_from, date_to, ""):
+                        self._count_cases_uncached(
+                            "", "", 0, "", False, False, "all", False,
+                            date_from, date_to, "", conn=conn),
+                    ("all_tags",): self._all_tags_uncached(conn),
+                    ("tag_status_counts", tuple(top_tags)):
+                        self._tag_status_counts_uncached(top_tags,
+                                                         conn=conn),
+                }
+                # Also run the default first-page list query so its
+                # index and message pages are in the OS cache; the
+                # rows themselves are not cached.
+                built = self._list_cases_query(
+                    "", "", 0, "", False, False, page_size, 0, "",
+                    "all", False, date_from, date_to, "")
+                if built is not None:
+                    conn.execute(built[0], built[1]).fetchall()
+            finally:
+                conn.close()
+            with self.lock:
+                # Discard if anything was written through this
+                # store meanwhile (scan, status change, tagging):
+                # total_changes moves on any such write.  The
+                # background migration and index refill write from
+                # other connections but only touch snippet/headers
+                # and the FTS tables, which these aggregates do
+                # not read, so they do not invalidate the result.
+                if (self.conn.in_transaction
+                        or self.conn.total_changes != changes):
+                    return
+                if self._agg_cache_changes != changes:
+                    self._agg_cache.clear()
+                    self._agg_cache_changes = changes
+                self._agg_cache.update(entries)
+        except Exception:
+            # Prewarming is an optimization; the first page simply
+            # computes the aggregates itself if this fails.
+            if self.db_path.exists():
+                traceback.print_exc()
 
     def _case_where(self, query: str, status: str, source_id: int,
                     folder: str, only_new: bool, only_missing: bool,
@@ -3025,15 +3176,16 @@ class Store:
 
     def _count_cases_uncached(self, query, status, source_id, folder,
                               only_new, only_missing, query_field,
-                              query_regex, date_from, date_to, tag) -> int:
+                              query_regex, date_from, date_to, tag,
+                              conn=None) -> int:
         where, params = self._case_where(query, status, source_id, folder,
                                          only_new, only_missing,
                                          query_field, query_regex,
                                          date_from, date_to, tag)
         if where is None:
             return 0
-        with self.lock:
-            return self.conn.execute(
+        with self.lock if conn is None else contextlib.nullcontext():
+            return (conn or self.conn).execute(
                 f"SELECT COUNT(*) FROM cases c {where}", params).fetchone()[0]
 
     def list_cases(self, query: str = "", status: str = "", source_id: int = 0,
@@ -3043,12 +3195,26 @@ class Store:
                    query_field: str = "all",
                    query_regex: bool = False, date_from: str = "",
                    date_to: str = "", tag: str = "") -> list[sqlite3.Row]:
+        built = self._list_cases_query(
+            query, status, source_id, folder, only_new, only_missing,
+            limit, offset, sort, query_field, query_regex,
+            date_from, date_to, tag)
+        if built is None:
+            return []
+        sql, params = built
+        with self.lock:
+            return self.conn.execute(sql, params).fetchall()
+
+    def _list_cases_query(self, query, status, source_id, folder,
+                          only_new, only_missing, limit, offset, sort,
+                          query_field, query_regex, date_from, date_to,
+                          tag):
         where, params = self._case_where(query, status, source_id, folder,
                                          only_new, only_missing,
                                          query_field, query_regex,
                                          date_from, date_to, tag)
         if where is None:
-            return []
+            return None
         if sort == "last_asc":
             order_by = "c.last_message_at ASC"
         elif sort == "last_desc":
@@ -3087,8 +3253,7 @@ class Store:
             ORDER BY {order_by}, c.id DESC
         """
         params.extend([limit, offset])
-        with self.lock:
-            return self.conn.execute(sql, params).fetchall()
+        return sql, params
 
     @staticmethod
     def _native_match_ok(term: str) -> bool:
@@ -3495,15 +3660,16 @@ class Store:
             return list(self._cached(("all_tags",),
                                      self._all_tags_uncached))
 
-    def _all_tags_uncached(self) -> list[str]:
-        with self.lock:
+    def _all_tags_uncached(self, conn=None) -> list[str]:
+        with self.lock if conn is None else contextlib.nullcontext():
+            conn = conn or self.conn
             tags: list[str] = []
             # Untagged cases are usually the majority; let SQL skip
             # them and collapse identical tag strings before parsing.
-            for (value,) in self.conn.execute(
+            for (value,) in conn.execute(
                     "SELECT DISTINCT tags FROM cases WHERE tags <> ''"):
                 tags.extend(parse_tags(value))
-            for (value,) in self.conn.execute(
+            for (value,) in conn.execute(
                     "SELECT DISTINCT tag FROM tag_rules WHERE tag <> ''"):
                 tags.extend(parse_tags(value))
             return sorted(set(tags))
@@ -3531,12 +3697,13 @@ class Store:
                 lambda: self._tag_status_counts_uncached(tags))
             return {tag: list(pair) for tag, pair in cached.items()}
 
-    def _tag_status_counts_uncached(self, tags: list[str]) -> dict:
+    def _tag_status_counts_uncached(self, tags: list[str],
+                                    conn=None) -> dict:
         result = {tag: [0, 0] for tag in tags}
         if not tags:
             return result
-        with self.lock:
-            for value, status, count in self.conn.execute(
+        with self.lock if conn is None else contextlib.nullcontext():
+            for value, status, count in (conn or self.conn).execute(
                     "SELECT tags, status, COUNT(*) FROM cases "
                     "WHERE tags <> '' GROUP BY tags, status"):
                 for tag in parse_tags(value):
@@ -6258,6 +6425,9 @@ def serve(store: Store, port: int, open_browser: bool = False,
     server = QuietHTTPServer((bind_host, port), make_handler(app))
     app.server = server
     app.start_auto_scan_thread()
+    # Warm the first list page's aggregates while the user is
+    # still reaching for the browser; see Store.start_prewarm.
+    store.start_prewarm()
     url = f"http://127.0.0.1:{port}/"
     print(f"{APP_NAME} {VERSION}: {url} (Ctrl+C で終了)")
     if bind_host == "0.0.0.0":
