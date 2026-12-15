@@ -1307,6 +1307,56 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertEqual(self.store.get_case(case["id"])["status"],
                          "対応中")
 
+        # Title-cell tag dropdown: markup carries the case id and
+        # current tags, the shared menu and known-tag list are on
+        # the page, and the endpoint saves the whole tag set.
+        self.store.bulk_update_tags([case["id"]], ["重要", "後で"])
+        status, _h, body = request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn('id="tag-menu"', body)
+        self.assertIn("class=\"tag-menu-list\"", body)
+        self.assertIn("class=\"tag-menu-input\"", body)
+        self.assertIn(f"data-case-id='{case['id']}'", body)
+        self.assertIn("data-tags='[&quot;重要&quot;, &quot;後で&quot;]'", body)
+        self.assertIn('const knownTags = ["後で", "重要"];', body)
+        self.assertIn("openTagMenu", body)
+        self.assertIn("空白部分のクリックでタグを編集", body)
+        # Without the CSRF token the tag change is refused.
+        form = urllib.parse.urlencode([("tag", "重要")])
+        status, _h, _b = request(
+            "POST", f"/cases/{case['id']}/tags", body=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 403)
+        self.assertEqual(
+            mcm.parse_tags(self.store.get_case(case["id"])["tags"]),
+            ["重要", "後で"])
+        # Checking and adding a new tag saves immediately and the
+        # saved set comes back as JSON.
+        form = urllib.parse.urlencode(
+            [("csrf", csrf), ("tag", "重要"), ("new_tags", "新規")])
+        status, headers, payload = request(
+            "POST", f"/cases/{case['id']}/tags", body=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 200)
+        self.assertIn("application/json", headers.get("Content-Type", ""))
+        self.assertEqual(json.loads(payload)["tags"], ["重要", "新規"])
+        self.assertEqual(
+            mcm.parse_tags(self.store.get_case(case["id"])["tags"]),
+            ["重要", "新規"])
+        self.assertIn("新規", self.store.all_tags())
+        # Unchecking everything clears the tags; an unknown case 404s.
+        form = urllib.parse.urlencode({"csrf": csrf})
+        status, _h, payload = request(
+            "POST", f"/cases/{case['id']}/tags", body=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(payload)["tags"], [])
+        self.assertEqual(self.store.get_case(case["id"])["tags"], "")
+        status, _h, _b = request(
+            "POST", "/cases/999999/tags", body=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 404)
+
         # PDF attachment is served inline with nosniff.
         status, headers, _b = request(
             "GET", f"/message/{message['id']}/attachment/0")
