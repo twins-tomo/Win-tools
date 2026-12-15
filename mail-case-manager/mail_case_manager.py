@@ -56,7 +56,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.12"
+VERSION = "0.9.13"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -7564,20 +7564,55 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
 # Windows system tray icon (ctypes only; no extra packages)
 # --------------------------------------------------------------------------
 
-_tray_balloon = {"show": None}
+_tray_balloon = {"show": None, "pending": [], "shown_at": 0.0}
+_tray_balloon_lock = threading.Lock()
 # "set_ready" is registered by run_tray_icon; "ready" remembers a
 # completion signal that arrived before the tray thread registered,
 # so the icon never stays in the starting state by accident.
 _tray_state = {"set_ready": None, "ready": False}
+# Windows can swallow a second balloon sent right after the first
+# one (the starting balloon), so the ready balloon waits until the
+# starting one has had time to be seen.
+TRAY_BALLOON_GAP_SECONDS = 5.0
 
 
-def tray_balloon(title: str, text: str) -> None:
-    show = _tray_balloon.get("show")
-    if show is not None:
-        try:
-            show(title, text)
-        except Exception:
-            pass
+def _show_tray_balloon_now(show, title: str, text: str) -> None:
+    with _tray_balloon_lock:
+        _tray_balloon["shown_at"] = time.monotonic()
+    try:
+        show(title, text)
+    except Exception:
+        pass
+
+
+def tray_balloon(title: str, text: str,
+                 wait_for_gap: bool = False) -> None:
+    with _tray_balloon_lock:
+        show = _tray_balloon.get("show")
+        if show is None:
+            # The tray thread has not registered yet; queue the
+            # balloon instead of dropping it. run_tray_icon flushes
+            # the queue as soon as it registers.
+            _tray_balloon["pending"].append((title, text))
+            return
+        gap = TRAY_BALLOON_GAP_SECONDS - (
+            time.monotonic() - _tray_balloon["shown_at"])
+    if wait_for_gap and gap > 0:
+        timer = threading.Timer(
+            gap, _show_tray_balloon_now, args=(show, title, text))
+        timer.daemon = True
+        timer.start()
+        return
+    _show_tray_balloon_now(show, title, text)
+
+
+def _register_tray_balloon(show) -> list:
+    """Register the balloon callback and return queued balloons."""
+    with _tray_balloon_lock:
+        _tray_balloon["show"] = show
+        pending = _tray_balloon["pending"]
+        _tray_balloon["pending"] = []
+        return pending
 
 
 def tray_set_ready() -> None:
@@ -7737,8 +7772,9 @@ def run_tray_icon(url: str, on_exit,
             state["nid"] = None
         if _tray_state.get("set_ready") is set_ready:
             _tray_state["set_ready"] = None
-        if _tray_balloon.get("show") is show_balloon:
-            _tray_balloon["show"] = None
+        with _tray_balloon_lock:
+            if _tray_balloon.get("show") is show_balloon:
+                _tray_balloon["show"] = None
 
     def wnd_proc(hwnd, msg, wparam, lparam):
         if msg == WM_TRAY:
@@ -7810,12 +7846,22 @@ def run_tray_icon(url: str, on_exit,
     if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
         return False
     log_timing("トレイ表示")
-    _tray_balloon["show"] = show_balloon
+    pending = _register_tray_balloon(show_balloon)
     _tray_state["set_ready"] = set_ready
     if _tray_state["ready"]:
         set_ready()
-    show_balloon(APP_NAME, initial_message
-                 or f"起動しました。クリックで画面を開きます: {url}")
+    if pending:
+        # Balloons queued before registration (for example the
+        # ready notice) replace the initial message, which would
+        # otherwise overwrite them with a stale starting notice.
+        for title, text in pending:
+            _show_tray_balloon_now(show_balloon, title, text)
+    elif _tray_state["ready"] or initial_message is None:
+        _show_tray_balloon_now(
+            show_balloon, APP_NAME,
+            f"起動しました。クリックで画面を開きます: {url}")
+    else:
+        _show_tray_balloon_now(show_balloon, APP_NAME, initial_message)
     msg = wintypes.MSG()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
         user32.TranslateMessage(ctypes.byref(msg))
@@ -7864,7 +7910,8 @@ def serve(store: Store, port: int, open_browser: bool = False,
     if tray_started:
         tray_set_ready()
         tray_balloon(APP_NAME,
-                     f"起動しました。クリックで画面を開きます: {url}")
+                     f"起動しました。クリックで画面を開きます: {url}",
+                     wait_for_gap=True)
     elif use_tray and sys.platform == "win32":
         def tray_exit():
             if not app.try_begin_shutdown():
