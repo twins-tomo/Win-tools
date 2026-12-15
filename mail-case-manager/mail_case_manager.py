@@ -56,7 +56,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.10"
+VERSION = "0.9.11"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -2301,12 +2301,19 @@ class Store:
             done = min(int(item.get("done") or 0), total) if total else 0
             percent = int(done * 100 / total) if total else None
             item["percent"] = percent
-            if state in ("waiting", "running"):
+            if state in ("waiting", "running", "finishing"):
                 running = True
                 if state == "waiting":
                     detail = "開始待ちです"
                 elif self._scan_active:
                     detail = "スキャン中は一時停止しています"
+                elif state == "finishing" or percent == 100:
+                    # Every row is processed but the catch-up and
+                    # completion record are still pending; saying
+                    # "実行中です (100%...)" left the user unsure
+                    # whether it had finished or stalled.
+                    detail = ("全件処理済みで仕上げ中です。"
+                              "まもなく完了します")
                 elif percent is not None:
                     detail = f"実行中です ({percent}%、{fmt_num(done)} / {fmt_num(total)})"
                 else:
@@ -2437,6 +2444,8 @@ class Store:
                     "FROM messages WHERE id > ? "
                     "ORDER BY id LIMIT ?", (cursor, batch_size)).fetchall()
                 if not rows:
+                    self._bg_set("storage", state="finishing",
+                                 done=cursor)
                     def finish():
                         self._write_setting_external(
                             conn, "storage_migration_done", "1")
@@ -2754,14 +2763,29 @@ class Store:
                 elapsed = time.monotonic() - started
                 batch_size = self._adapt_batch(batch_size, elapsed)
                 self._background_yield(elapsed)
+            self._bg_set("fts", state="finishing", done=last_id)
             while True:
                 # Catch up mails scanned while refilling, plus any
-                # that arrived after their batch had passed.
+                # that arrived after their batch had passed.  The
+                # batches above covered every id up to last_id and
+                # changes to those rows are tracked in _fts_dirty,
+                # so only newer ids need the missing check; the
+                # unbounded form re-scanned the whole messages
+                # table joined against the index at 100%, which
+                # on a large mailbox kept the display sitting at
+                # 100% for a long while after the refill itself
+                # was done.
                 self._run_background_write(
-                    conn, lambda: conn.execute(insert_missing))
+                    conn, lambda start=last_id: conn.execute(
+                        insert_missing + " AND m.id > ?", (start,)))
                 with self.lock:
-                    dirty = dict(self._fts_dirty)
-                    self._fts_dirty.clear()
+                    # Apply in chunks: a scan during the refill can
+                    # leave many dirty rows, and one unbounded
+                    # transaction would hold the write lock (and
+                    # the 100% display) for a long stretch.
+                    dirty = dict(list(self._fts_dirty.items())[:500])
+                    for message_id in dirty:
+                        del self._fts_dirty[message_id]
                     if not dirty:
                         # Flip the flag under the lock so a scan
                         # cannot slip a dirty entry in after the
@@ -2796,7 +2820,13 @@ class Store:
                             "body_text FROM messages WHERE id = ?",
                             (message_id,))
 
-                self._run_background_write(conn, apply_dirty)
+                try:
+                    self._run_background_write(conn, apply_dirty)
+                except Exception:
+                    with self.lock:
+                        for message_id, old in dirty.items():
+                            self._fts_dirty.setdefault(message_id, old)
+                    raise
             # Record completion so later startups skip the count
             # check and trust the index scans maintain.
             self._run_background_write(
