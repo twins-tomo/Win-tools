@@ -56,7 +56,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.11"
+VERSION = "0.9.12"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -2559,13 +2559,28 @@ class Store:
             "storage_migrating": self._storage_migrating,
         }
 
-    def optimize_db(self) -> dict:
+    def optimize_db(self, on_stage=None, on_heartbeat=None) -> dict:
         """Reclaim space: FTS optimize, VACUUM, WAL truncate.
 
-        VACUUM rewrites the whole database file, so on a multi-GB
-        mailbox this takes minutes and needs roughly the database
+        Both stages rewrite large parts of a multi-GB mailbox and
+        neither reports a percentage; on the real mailbox the whole
+        run took hours, not the minutes first estimated.  Report
+        the current stage through on_stage and liveness through
+        on_heartbeat (SQLite progress handler, which fires during
+        both stages), and log each stage's duration so a slow run
+        can be attributed afterwards.  Needs roughly the database
         size again in free disk space.  Returns before/after sizes.
         """
+        def stage(label):
+            if on_stage is not None:
+                on_stage(label)
+            return time.monotonic()
+
+        def heartbeat():
+            if on_heartbeat is not None:
+                on_heartbeat()
+            return 0
+
         with self.lock:
             if self._fts_rebuilding or self._storage_migrating:
                 raise BackgroundWorkRunning(
@@ -2574,12 +2589,22 @@ class Store:
                     "完了後に押してください。")
             before = self.db_info()
             self.conn.commit()
-            if self.fts:
-                self.conn.execute(
-                    "INSERT INTO messages_fts(messages_fts) "
-                    "VALUES ('optimize')")
-                self.conn.commit()
-            self.conn.execute("VACUUM")
+            self.conn.set_progress_handler(heartbeat, 10000)
+            try:
+                if self.fts:
+                    started = stage("検索インデックスを整理中")
+                    self.conn.execute(
+                        "INSERT INTO messages_fts(messages_fts) "
+                        "VALUES ('optimize')")
+                    self.conn.commit()
+                    log_timing("最適化: 検索インデックス整理完了",
+                               time.monotonic() - started)
+                started = stage("データベースファイルを書き直し中")
+                self.conn.execute("VACUUM")
+                log_timing("最適化: ファイル書き直し完了",
+                           time.monotonic() - started)
+            finally:
+                self.conn.set_progress_handler(None, 0)
             self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             self._agg_cache.clear()
             self._agg_cache_epoch.clear()
@@ -5714,7 +5739,7 @@ class App:
             return True
 
     def start_maintenance(self) -> bool:
-        """Run DB optimization in the background (it can take minutes
+        """Run DB optimization in the background (it can take hours
         on a large mailbox, and holds the store lock throughout, so
         scans and edits wait until it finishes)."""
         if self.store.background_status()["running"]:
@@ -5739,10 +5764,30 @@ class App:
                                 "started_at": time.time(),
                                 "elapsed": 0, "elapsed_text": "0秒"}
         started = time.time()
+        last_heartbeat = [0.0]
+
+        def on_stage(label):
+            with self.scan_lock:
+                if self.maint_state["running"]:
+                    self.maint_state["message"] = (
+                        f"データベースを最適化中: {label}...")
+                    self.maint_state["updated_at"] = time.time()
+
+        def on_heartbeat():
+            # Progress callbacks can fire very often; the screen
+            # only needs proof of life about once a second.
+            now = time.time()
+            if now - last_heartbeat[0] < 1:
+                return
+            last_heartbeat[0] = now
+            with self.scan_lock:
+                if self.maint_state["running"]:
+                    self.maint_state["updated_at"] = now
 
         def run():
             try:
-                result = self.store.optimize_db()
+                result = self.store.optimize_db(
+                    on_stage=on_stage, on_heartbeat=on_heartbeat)
                 before = result["before"]["db_bytes"]
                 after = result["after"]["db_bytes"]
                 message = (f"最適化が終わりました: {fmt_bytes(before)} "
@@ -6993,7 +7038,7 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
             if self.is_loopback_client():
                 maint_form = f"""
 <form method="post" action="/maintenance/optimize" style="margin-top:8px"
- onsubmit="return confirm('データベースを最適化します。容量が大きい場合は数分かかり、その間スキャンや編集は待たされます。実行前に data フォルダのバックアップをおすすめします。よろしいですか?')">
+ onsubmit="return confirm('データベースを最適化します。容量が大きい場合は数時間かかることがあり、その間スキャンや編集は待たされ、終了もできません。実行前に data フォルダのバックアップをおすすめします。よろしいですか?')">
  <input type="hidden" name="csrf" value="{app.csrf}">
  <button type="submit" class="sub"{' disabled' if (bg_status['running'] or app.maint_state['running'] or app.scan_state['running']) else ''}>データベースを最適化</button>
  <details class="maint-help"><summary title="押す目安" aria-label="最適化ボタンを押す目安">ⓘ</summary>
@@ -7017,7 +7062,7 @@ WALファイル {fmt_bytes(info['wal_bytes'])} /
 {breakdown_html}</p>
 <p class="small">最適化は全文検索インデックスの断片化を解消し、
 削除済みデータの残り領域を回収してファイル自体を小さくします。実行中はスキャンや編集が
-待たされ、容量が大きい場合は数分かかることがあります。
+待たされ、容量が大きい場合は数時間かかることがあります。実行中は現在の工程と、処理が進んでいるかどうかが表示されます。
 一時的にデータベースと同程度のディスクの空き容量が必要です。
 実行前と、バージョン更新直後の初回起動前には、
 data フォルダごとのバックアップをおすすめします。</p>
@@ -7084,8 +7129,15 @@ async function pollStatus(){{
     const maintNote = document.getElementById('maint-note');
     if (maintNote && maint.message) {{
       maintNote.style.display = '';
-      maintNote.textContent = maint.message + (maint.running ?
-        '(経過 ' + (maint.elapsed_text || maint.elapsed + '秒') + ')' : '');
+      let suffix = '';
+      if (maint.running) {{
+        suffix = '(経過 ' + (maint.elapsed_text || maint.elapsed + '秒');
+        if (maint.stale_seconds != null)
+          suffix += maint.stale_seconds <= 10 ? '、処理は進んでいます'
+            : '、処理の応答が' + maint.stale_seconds + '秒ありません';
+        suffix += ')';
+      }}
+      maintNote.textContent = maint.message + suffix;
     }}
     const finished = (prevScan && !scan.running) ||
       (prevMaint && !maint.running) || (prevBg && !bg.running);
