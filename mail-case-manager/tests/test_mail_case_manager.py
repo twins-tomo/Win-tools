@@ -2541,6 +2541,37 @@ class BackgroundStatusTest(unittest.TestCase):
                       status["message"])
         self.assertIn("データ移行は完了しています", status["message"])
 
+    def test_background_at_100_percent_says_finishing(self):
+        # All rows processed but catch-up/completion still pending:
+        # the display must not read as plain running at 100%.
+        self.store._bg_set("fts", state="running",
+                           done=220186, total=220186)
+        status = self.store.background_status()
+        self.assertTrue(status["running"])
+        self.assertIn("インデックス再構築は全件処理済みで仕上げ中です",
+                      status["message"])
+        self.assertNotIn("実行中です (100%", status["message"])
+        self.assertIn("失敗ではありません", status["message"])
+        code, _loc, body = self.request("GET", "/sources")
+        self.assertEqual(code, 200)
+        self.assertIn("全件処理済みで仕上げ中です", body)
+        self.assertIn("disabled>データベースを最適化", body)
+        # The explicit finishing state reads the same even before
+        # the counters reach the total.
+        self.store._bg_set("fts", state="done", done=220186)
+        self.store._bg_set("storage", state="finishing",
+                           done=10, total=200)
+        status = self.store.background_status()
+        self.assertTrue(status["running"])
+        self.assertIn("データ移行は全件処理済みで仕上げ中です",
+                      status["message"])
+        self.store._bg_set("storage", state="done", done=200)
+        status = self.store.background_status()
+        self.assertFalse(status["running"])
+        self.assertIn("インデックス再構築は完了しています",
+                      status["message"])
+        self.assertIn("データ移行は完了しています", status["message"])
+
     def test_optimize_refusal_is_waiting_not_failure(self):
         self.store._bg_set("storage", state="running", done=1, total=10)
         self.assertFalse(self.app.start_maintenance())
