@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import functools
 import hashlib
 import html
 import ipaddress
@@ -56,7 +57,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.14"
+VERSION = "0.9.15"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -69,6 +70,15 @@ def status_rank(value) -> int:
 def priority_rank(value) -> int:
     """Sort rank of a priority; blank/unknown sort after 低."""
     return PRIORITIES.index(value) if value in PRIORITIES else len(PRIORITIES)
+
+
+def display_priority(value) -> str:
+    """Priority as shown in the UI.
+
+    Priority cannot be set to none any more; a legacy blank (or
+    unknown) value is shown as 中 without rewriting the stored
+    value until the user actually changes or saves it."""
+    return value if value in PRIORITIES else "中"
 
 
 # --------------------------------------------------------------------------
@@ -152,16 +162,25 @@ def valid_accent(value: str) -> str:
     if re.fullmatch(r"[a-zA-Z]{3,24}", value):
         return value.lower()
     return DEFAULT_ACCENT
+@functools.lru_cache(maxsize=16384)
+def _parse_tags_cached(value: str) -> tuple:
+    parts = re.split(r"[,、;；]", value)
+    return tuple(dict.fromkeys(t.strip() for t in parts if t.strip()))
+
+
 def parse_tags(value) -> list[str]:
     """Split a tag string (comma / Japanese comma / semicolon separated)
-    or a list of such strings into a de-duplicated tag list."""
+    or a list of such strings into a de-duplicated tag list.
+
+    The split is cached: tag aggregate scans parse every distinct
+    tag string in the database, which dominated their cost on a
+    cache miss.  A fresh list is returned so callers may mutate it."""
     if isinstance(value, (list, tuple)):
         parts = []
         for item in value:
             parts.extend(parse_tags(item))
         return list(dict.fromkeys(parts))
-    parts = re.split(r"[,、;；]", value or "")
-    return list(dict.fromkeys(t.strip() for t in parts if t.strip()))
+    return list(_parse_tags_cached(value or ""))
 
 
 def format_tags(tags) -> str:
@@ -1904,8 +1923,9 @@ def cond_from_form(form: dict) -> dict:
     # before multi-term support, whose spaces are one phrase.
     cond["multi_terms"] = True
     for key, _label in COND_FIELDS + [("header_value", "")]:
+        mode = form.get(f"{key}_match")
         cond[f"{key}_match"] = (
-            "exact" if form.get(f"{key}_match") == "exact" else "partial")
+            mode if mode in ("exact", "exclude") else "partial")
         cond[f"{key}_terms_joiner"] = (
             "OR" if form.get(f"{key}_terms_joiner") == "OR" else "AND")
     return cond
@@ -1918,6 +1938,16 @@ def validate_cond(cond: dict) -> None:
     if not has_terms and not (cond.get("header_name")
                               and cond_terms(cond, "header_value")):
         raise ValueError("条件を1つ以上指定してください")
+    positive = any(
+        cond_terms(cond, key) and cond.get(f"{key}_match") != "exclude"
+        for key, _label in COND_FIELDS)
+    if cond.get("header_name") and cond_terms(cond, "header_value") \
+            and cond.get("header_value_match") != "exclude":
+        positive = True
+    if not positive:
+        raise ValueError(
+            "「含まれない」条件だけでは指定できません。"
+            "含まれる条件も指定してください")
     if cond.get("header_value") and not re.fullmatch(
             r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", cond.get("header_name") or ""):
         raise ValueError(f"ヘッダ名が不正です: {cond.get('header_name')}")
@@ -1937,7 +1967,9 @@ def _cond_field_summary(cond: dict, key: str, label: str) -> str:
         text = f"{label}: [{inner.join(terms)}]"
     else:
         text = f"{label}: {cond.get(key, '')}"
-    if not cond.get("regex") and cond.get(f"{key}_match") == "exact":
+    if cond.get(f"{key}_match") == "exclude":
+        text += " (含まれない)"
+    elif not cond.get("regex") and cond.get(f"{key}_match") == "exact":
         text += " (完全一致)"
     return text
 
@@ -1961,7 +1993,8 @@ def cond_match_select_html(values: dict, key: str) -> str:
     mode = values.get(f"{key}_match", "partial")
     options = "".join(
         f"<option value='{v}'{' selected' if mode == v else ''}>{label}</option>"
-        for v, label in (("partial", "部分一致"), ("exact", "完全一致")))
+        for v, label in (("partial", "部分一致"), ("exact", "完全一致"),
+                     ("exclude", "含まれない")))
     return f"<select name='{key}_match' title='一致方法'>{options}</select>"
 
 
@@ -2002,6 +2035,8 @@ def cond_inputs_html(values: dict | None = None) -> str:
           + "<br><span class='small'>各項目にスペース区切りで複数語を"
             "指定でき、項目ごとに全て一致かどれか一致かを選べます。"
             "スペースを含む語は二重引用符で囲んでください。"
+            "各項目では「含まれない」も選べますが、"
+            "「含まれない」だけの条件は指定できません。"
             "正規表現を使う場合は全体が一つのパターンになります。"
             "</span><br>"
           f"<label>条件の組み合わせ <select name='joiner'>"
@@ -3611,6 +3646,9 @@ class Store:
         self._agg_cache_changes = self.conn.total_changes
         if adjust is not None:
             adjust(self._agg_cache)
+        for key in [k for k in self._agg_cache if k[0] == "list"]:
+            del self._agg_cache[key]
+            self._agg_cache_epoch.pop(key, None)
         if drop is not None:
             for key in [k for k in self._agg_cache if drop(k)]:
                 del self._agg_cache[key]
@@ -3622,6 +3660,19 @@ class Store:
             if key in self._agg_cache_epoch:
                 self._agg_cache_epoch[key] = epoch
         self._schedule_agg_snapshot()
+
+    def _after_bulk_write(self, stale_before: bool, drop=None) -> None:
+        """Cache bookkeeping after a multi-row write.  Caller
+        holds the lock and has committed.  Like _write_small, but
+        for writes that loop over rows: only the aggregates the
+        write can affect are dropped, instead of every entry
+        (which made the next list page recompute all of them)."""
+        if stale_before:
+            self._agg_cache.clear()
+            self._agg_cache_epoch.clear()
+            self._agg_cache_changes = self.conn.total_changes
+        else:
+            self._note_small_write(drop=drop)
 
     # -- persisted aggregate snapshot --------------------------------------
     # The first list page after launch otherwise pays the cold
@@ -3662,9 +3713,9 @@ class Store:
                     elif key[0] == "count" and key[1:9] == (
                             "", "", 0, "", False, False, "all", False) \
                             and key[11] == "":
-                        snapshot["count"] = {"date_from": key[9],
-                                             "date_to": key[10],
-                                             "value": value}
+                        snapshot.setdefault("counts", []).append(
+                            {"date_from": key[9], "date_to": key[10],
+                             "value": value})
                     elif key[0] == "all_tags":
                         snapshot["all_tags"] = value
                     elif key[0] == "tag_status_counts":
@@ -3712,12 +3763,16 @@ class Store:
             if isinstance(stats, dict) and isinstance(
                     stats.get("value"), dict):
                 entries[("stats", stats.get("date", ""))] = stats["value"]
-            count = snapshot.get("count")
-            if isinstance(count, dict) and isinstance(
-                    count.get("value"), int):
-                entries[("count", "", "", 0, "", False, False, "all",
-                         False, count.get("date_from", ""),
-                         count.get("date_to", ""), "")] = count["value"]
+            counts = snapshot.get("counts")
+            if not isinstance(counts, list):
+                counts = [snapshot.get("count")]
+            for count in counts:
+                if isinstance(count, dict) and isinstance(
+                        count.get("value"), int):
+                    entries[("count", "", "", 0, "", False, False,
+                             "all", False, count.get("date_from", ""),
+                             count.get("date_to", ""),
+                             "")] = count["value"]
             if isinstance(snapshot.get("all_tags"), list):
                 entries[("all_tags",)] = snapshot["all_tags"]
             tsc = snapshot.get("tag_status_counts")
@@ -3794,7 +3849,6 @@ class Store:
             date_from = (self.get_setting("default_date_from", "")
                          or previous_fiscal_year_start(today))
             date_to = today.isoformat()
-            top_tags = parse_tags(self.get_setting("top_tags", ""))
             try:
                 page_size = int(self.get_setting("page_size", "20"))
             except ValueError:
@@ -3815,8 +3869,6 @@ class Store:
                 ("件数", lambda: self.count_cases(
                     date_from=date_from, date_to=date_to)),
                 ("タグ", lambda: self.all_tags()),
-                ("トップタグ", lambda: self.tag_status_counts(
-                    top_tags)),
                 # Also run the default first-page list query so
                 # its index and message pages are in the OS
                 # cache; the rows themselves are not cached.
@@ -3947,6 +3999,36 @@ class Store:
         def exact_mode(key: str) -> bool:
             return cond.get(f"{key}_match") == "exact"
 
+        def exclude_mode(key: str) -> bool:
+            return cond.get(f"{key}_match") == "exclude"
+
+        def negate(key: str, sql: str, params: list,
+                   terms: list[str], columns: list[str]):
+            """Field clause for an exclude (含まれない) condition.
+
+            The whole field clause is negated, so with 全て一致 it
+            means "not all of the terms are present" and with
+            どれか一致 "none of the terms is present", judged
+            within the one mail like every other condition.  When
+            every term is indexable the negation runs as an FTS
+            anti-join instead of a LIKE scan over every body, so
+            an exclude-only search does not read all mail text.
+            An exclude part never narrows FTS candidates: it is
+            verified against candidates from positive parts."""
+            if (columns and not use_regex and not case_sensitive
+                    and self.fts and self.fts_trigram
+                    and terms and all(indexable(t) for t in terms)):
+                groups = []
+                for term in terms:
+                    phrase = '"' + term.replace('"', '""') + '"'
+                    groups.append("(" + " OR ".join(
+                        f"{c} : {phrase}" for c in columns) + ")")
+                joiner = cond_terms_joiner(cond, key)
+                match_expr = f" {joiner} ".join(groups)
+                return ("m.id NOT IN (SELECT rowid FROM messages_fts "
+                        "WHERE messages_fts MATCH ?)", [match_expr])
+            return f"NOT ({sql})", params
+
         def expr(column: str, value: str, exact: bool = False):
             if use_regex:
                 try:
@@ -4031,10 +4113,16 @@ class Store:
                     "OR"))
             sql, params = combine(
                 term_clauses, cond_terms_joiner(cond, "keyword"))
-            fts_expr, covered = fts_narrowing(
-                "keyword", keyword_terms,
-                ["subject", "sender", "recipients", "body_text"])
-            parts.append((sql, params, fts_expr, covered))
+            if exclude_mode("keyword"):
+                sql, params = negate(
+                    "keyword", sql, params, keyword_terms,
+                    ["subject", "sender", "recipients", "body_text"])
+                parts.append((sql, params, None, False))
+            else:
+                fts_expr, covered = fts_narrowing(
+                    "keyword", keyword_terms,
+                    ["subject", "sender", "recipients", "body_text"])
+                parts.append((sql, params, fts_expr, covered))
         for key, column in field_map.items():
             terms = cond_terms(cond, key)
             if not terms:
@@ -4051,6 +4139,15 @@ class Store:
             sql, params = combine(
                 [expr(column, term, exact_mode(key)) for term in terms],
                 cond_terms_joiner(cond, key))
+            if exclude_mode(key):
+                fts_columns = ([{"body": "body_text"}.get(key, key)]
+                               if key in ("subject", "sender",
+                                          "recipients", "body")
+                               else [])
+                sql, params = negate(key, sql, params, terms,
+                                     fts_columns)
+                parts.append((sql, params, None, False))
+                continue
             fts_expr, covered = (None, False)
             if key in ("subject", "sender", "recipients", "body"):
                 fts_expr, covered = fts_narrowing(
@@ -4066,8 +4163,12 @@ class Store:
                     re.compile(header_terms[0])
                 except re.error as exc:
                     raise ValueError(f"正規表現が不正です: {exc}") from exc
+            header_sql = \
+                "HEADERMATCHTERMS(m.headers_json, ?, ?, ?, ?, ?, ?)"
+            if exclude_mode("header_value"):
+                header_sql = f"NOT ({header_sql})"
             parts.append((
-                "HEADERMATCHTERMS(m.headers_json, ?, ?, ?, ?, ?, ?)",
+                header_sql,
                 [header_name, json.dumps(header_terms, ensure_ascii=False),
                  cond_terms_joiner(cond, "header_value"),
                  1 if use_regex else 0,
@@ -4079,10 +4180,11 @@ class Store:
                 [expr("l.folder_path", term, exact_mode("folder"))
                  for term in folder_terms],
                 cond_terms_joiner(cond, "folder"))
-            parts.append((
-                "EXISTS (SELECT 1 FROM locations l "
-                f"WHERE l.message_id = m.id AND {inner})",
-                params, None, False))
+            folder_sql = ("EXISTS (SELECT 1 FROM locations l "
+                          f"WHERE l.message_id = m.id AND {inner})")
+            if exclude_mode("folder"):
+                folder_sql = f"NOT ({folder_sql})"
+            parts.append((folder_sql, params, None, False))
 
         joiner = "OR" if cond.get("joiner") == "OR" else "AND"
         extra_where: list[str] = []
@@ -4252,9 +4354,16 @@ class Store:
                                          date_from, date_to, tag)
         if where is None:
             return 0
+        # Without a status/tag/query filter the planner scans the
+        # thread_key index, whose order is unrelated to case_id,
+        # so the date EXISTS probes jump around the
+        # (case_id, date_iso) index; a rowid scan keeps them
+        # local and was faster cold on a large database.
+        indexed = "" if (status or tag or query) else " NOT INDEXED"
         with self.lock if conn is None else contextlib.nullcontext():
             return (conn or self.conn).execute(
-                f"SELECT COUNT(*) FROM cases c {where}", params).fetchone()[0]
+                f"SELECT COUNT(*) FROM cases c{indexed} {where}",
+                params).fetchone()[0]
 
     def list_cases(self, query: str = "", status: str = "", source_id: int = 0,
                    folder: str = "", only_new: bool = False,
@@ -4262,22 +4371,31 @@ class Store:
                    offset: int = 0, sort: str = "",
                    query_field: str = "all",
                    query_regex: bool = False, date_from: str = "",
-                   date_to: str = "", tag: str = "") -> list[sqlite3.Row]:
-        built = self._list_cases_query(
-            query, status, source_id, folder, only_new, only_missing,
-            limit, offset, sort, query_field, query_regex,
-            date_from, date_to, tag)
-        if built is None:
-            return []
-        sql, params = built
-        # Read on a separate connection: holding the store lock
-        # for the whole list query blocks small foreground writes
-        # behind a cold page load, and vice versa.
-        conn = self._read_connection()
-        try:
-            return conn.execute(sql, params).fetchall()
-        finally:
-            conn.close()
+                   date_to: str = "", tag: str = "") -> list[dict]:
+        # Cache the page rows like the aggregates: reloading the
+        # top page otherwise re-runs the whole list query (page
+        # selection plus per-case detail subqueries fetching
+        # bodies) against a multi-GB database every time, even
+        # though nothing changed.  Any write through the store
+        # connection drops the cache (total_changes), small row
+        # updates drop just the list entries (see
+        # _note_small_write), and during a scan the pre-scan page
+        # is served like the pre-scan aggregates.
+        key = ("list", query, status, source_id, folder, only_new,
+               only_missing, limit, offset, sort, query_field,
+               query_regex, date_from, date_to, tag)
+
+        def compute(conn):
+            built = self._list_cases_query(
+                query, status, source_id, folder, only_new,
+                only_missing, limit, offset, sort, query_field,
+                query_regex, date_from, date_to, tag)
+            if built is None:
+                return []
+            sql, params = built
+            return [dict(r) for r in conn.execute(sql, params)]
+
+        return list(self._cached(key, compute))
 
     def _list_cases_query(self, query, status, source_id, folder,
                           only_new, only_missing, limit, offset, sort,
@@ -4414,7 +4532,14 @@ class Store:
     def _search_message_ids_plain(self, query: str,
                                   columns: list[str],
                                   conn) -> tuple[list[int], bool]:
-        terms = [t for t in re.split(r"\s+", query) if t]
+        # A term prefixed with - excludes mail containing it in
+        # the searched field, judged within the one mail like the
+        # positive terms.  A lone - stays a literal term.
+        raw_terms = [t for t in re.split(r"\s+", query) if t]
+        terms = [t for t in raw_terms
+                 if not (t.startswith("-") and len(t) > 1)]
+        excluded = [t[1:] for t in raw_terms
+                    if t.startswith("-") and len(t) > 1]
 
         def exact_clause(term: str):
             if self._native_match_ok(term):
@@ -4428,15 +4553,59 @@ class Store:
                 f"PYCONTAINS({c}, ?, 0)" for c in columns) + ")",
                 [term] * len(columns))
 
+        def absence_clauses(neg_terms):
+            clauses, params = [], []
+            for term in neg_terms:
+                clause, sub_params = exact_clause(term)
+                clauses.append(f"NOT {clause}")
+                params.extend(sub_params)
+            return clauses, params
+
+        def indexable(term: str) -> bool:
+            return len(term) >= 3 and self._native_match_ok(term)
+
+        def fts_group(term: str) -> str:
+            phrase = '"' + term.replace('"', '""') + '"'
+            return "(" + " OR ".join(
+                f"{c} : {phrase}" for c in columns) + ")"
+
+        fts_ready = bool(self.fts and self.fts_trigram)
+        # Excluded terms that the index can answer are folded
+        # into the MATCH expression as a NOT, so no body is read
+        # to reject them; short excluded terms are verified
+        # exactly on the candidates instead.
+        neg_indexed = [t for t in excluded if indexable(t)] \
+            if fts_ready else []
+        neg_exact = [t for t in excluded if t not in neg_indexed]
+
+        if not terms:
+            # Exclusion only: newest mail not containing the
+            # excluded terms, capped like a positive search.
+            if neg_indexed and not neg_exact:
+                match_expr = " OR ".join(
+                    fts_group(t) for t in neg_indexed)
+                rows = conn.execute(
+                    "SELECT id FROM messages WHERE id NOT IN "
+                    "(SELECT rowid FROM messages_fts "
+                    "WHERE messages_fts MATCH ?) "
+                    "ORDER BY date_iso DESC, id DESC LIMIT 5000",
+                    (match_expr,)).fetchall()
+                return [int(r[0]) for r in rows], True
+            clauses, params = absence_clauses(excluded)
+            rows = conn.execute(
+                f"SELECT id FROM messages WHERE {' AND '.join(clauses)} "
+                "ORDER BY date_iso DESC, id DESC LIMIT 5000",
+                params).fetchall()
+            return [int(r[0]) for r in rows], False
+
         # The trigram index needs at least 3 characters per term, so
         # short terms (a 2-character Japanese word, say) cannot use
         # it; longer terms in the same query still narrow the
         # candidates.  Terms with non-ASCII cased letters cannot
         # use it either (the index folds ASCII case only).
-        covered = [t for t in terms
-                   if len(t) >= 3 and self._native_match_ok(t)]
+        covered = [t for t in terms if indexable(t)]
         uncovered = [t for t in terms if t not in covered]
-        if self.fts and self.fts_trigram and covered:
+        if fts_ready and covered:
             # Trust the completed index, as the advanced search
             # already does: a trigram phrase match is a substring
             # match (punctuation in an address included), so the
@@ -4449,7 +4618,12 @@ class Store:
             # mailbox.  Only the uncovered terms still need exact
             # verification, and an empty result is a true no-hit.
             match_expr = self._fts_match_expr(covered, columns)
-            if not uncovered:
+            if neg_indexed:
+                match_expr = ("(" + match_expr + ") NOT ("
+                              + " OR ".join(fts_group(t)
+                                            for t in neg_indexed)
+                              + ")")
+            if not uncovered and not neg_exact:
                 rows = conn.execute(
                     "SELECT rowid FROM messages_fts "
                     "WHERE messages_fts MATCH ? "
@@ -4461,6 +4635,9 @@ class Store:
                 clause, sub_params = exact_clause(term)
                 clauses.append(clause)
                 params.extend(sub_params)
+            neg_clauses, neg_params = absence_clauses(neg_exact)
+            clauses.extend(neg_clauses)
+            params.extend(neg_params)
             exact = " AND ".join(clauses)
             result: list[int] = []
             offset = 0
@@ -4492,6 +4669,9 @@ class Store:
             clause, sub_params = exact_clause(term)
             clauses.append(clause)
             params.extend(sub_params)
+        neg_clauses, neg_params = absence_clauses(excluded)
+        clauses.extend(neg_clauses)
+        params.extend(neg_params)
         rows = conn.execute(
             f"SELECT id FROM messages WHERE {' AND '.join(clauses)} "
             "ORDER BY date_iso DESC, id DESC LIMIT 5000",
@@ -4570,12 +4750,15 @@ class Store:
             status = "未対応"
         if priority not in PRIORITIES:
             priority = "中"
-        with self.lock:
-            self.conn.execute(
-                "UPDATE cases SET status = ?, priority = ?, due_date = ?, memo = ?, "
-                "tags = ?, new_flag = 0, updated_at = ? WHERE id = ?",
-                (status, priority, due_date or None, memo, format_tags(tags), now_iso(), case_id))
-            self.conn.commit()
+        self._write_small(
+            "UPDATE cases SET status = ?, priority = ?, due_date = ?, "
+            "memo = ?, tags = ?, new_flag = 0, updated_at = ? "
+            "WHERE id = ?",
+            (status, priority, due_date or None, memo,
+             format_tags(tags), now_iso(), case_id),
+            drop=lambda key: key[0] in (
+                "stats", "count", "all_tags", "tag_counts",
+                "tag_status_counts", "tag_ids"))
 
     # -- settings ---------------------------------------------------------
     def get_setting(self, key: str, default: str = "") -> str:
@@ -4638,6 +4821,8 @@ class Store:
                 time.sleep(0.2)
 
     def set_setting(self, key: str, value: str) -> None:
+        if self.get_setting(key, "\0missing") == value:
+            return
         self._write_small(
             "INSERT INTO settings(key, value) VALUES (?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -4660,7 +4845,8 @@ class Store:
                             0, value.get("new_cases", 0) - cleared)
 
     def update_case_priority(self, case_id: int, priority: str) -> bool:
-        if priority and priority not in PRIORITIES:
+        # Priority always has a value; blank (none) is not settable.
+        if priority not in PRIORITIES:
             return False
         # Priority is not part of any cached aggregate.
         return self._write_small(
@@ -4724,11 +4910,18 @@ class Store:
             clauses.append("status = ?")
             params.append(current_status)
         with self.lock:
+            stale_before = (self.conn.total_changes
+                            != self._agg_cache_changes)
             cur = self.conn.execute(
                 "UPDATE cases SET status = ?, new_flag = 0, updated_at = ? WHERE "
                 + " AND ".join(clauses),
                 [status, now_iso(), *params])
             self.conn.commit()
+            if cur.rowcount:
+                self._after_bulk_write(
+                    stale_before,
+                    drop=lambda key: key[0] in (
+                        "stats", "count", "tag_status_counts"))
             return cur.rowcount
 
     def count_missing_messages(self) -> int:
@@ -4912,25 +5105,43 @@ class Store:
         wanted = parse_tags(tags)
         if not case_ids or not wanted:
             return 0
-        changed = 0
-        with self.lock, self.conn:
-            for case_id in dict.fromkeys(case_ids):
-                row = self.conn.execute(
-                    "SELECT tags FROM cases WHERE id = ?", (case_id,)).fetchone()
-                if row is None:
-                    continue
-                current = parse_tags(row[0])
-                if remove:
-                    updated = [t for t in current if t not in wanted]
-                else:
-                    updated = current + [t for t in wanted if t not in current]
-                if updated != current:
-                    self.conn.execute(
-                        "UPDATE cases SET tags = ?, updated_at = ? WHERE id = ?",
-                        (format_tags(updated), now_iso(), case_id))
-                    changed += 1
+        with self.lock:
+            stale_before = (self.conn.total_changes
+                            != self._agg_cache_changes)
+            changed = 0
+            try:
+                for case_id in dict.fromkeys(case_ids):
+                    row = self.conn.execute(
+                        "SELECT tags FROM cases WHERE id = ?",
+                        (case_id,)).fetchone()
+                    if row is None:
+                        continue
+                    current = parse_tags(row[0])
+                    if remove:
+                        updated = [t for t in current
+                                   if t not in wanted]
+                    else:
+                        updated = current + [
+                            t for t in wanted if t not in current]
+                    if updated != current:
+                        self.conn.execute(
+                            "UPDATE cases SET tags = ?, "
+                            "updated_at = ? WHERE id = ?",
+                            (format_tags(updated), now_iso(), case_id))
+                        changed += 1
+            except Exception:
+                self.conn.rollback()
+                raise
             self.conn.commit()
-        return changed
+            if changed:
+                self._after_bulk_write(
+                    stale_before,
+                    drop=lambda key: key[0] in (
+                        "all_tags", "tag_counts", "tag_status_counts",
+                        "tag_ids")
+                    or (key[0] == "count" and len(key) > 11
+                        and key[11]))
+            return changed
 
     # -- auto-tag rules ---------------------------------------------------
     def list_tag_rules(self) -> list[sqlite3.Row]:
@@ -5048,9 +5259,15 @@ class Store:
                     else all(hits))
 
         results = []
+
+        def add(key: str, value: bool) -> None:
+            if cond.get(f"{key}_match") == "exclude":
+                value = not value
+            results.append(value)
+
         keyword_terms = cond_terms(cond, "keyword")
         if keyword_terms:
-            results.append(combine("keyword", [
+            add("keyword", combine("keyword", [
                 any(hit("keyword", term, values.get(field, ""))
                     for field in ("subject", "sender",
                                   "recipients", "body"))
@@ -5066,11 +5283,11 @@ class Store:
                 names = values.get("attachment_names")
                 if names is None:
                     names = [values.get("attachment", "")]
-                results.append(combine(key, [
+                add(key, combine(key, [
                     any(hit(key, term, name) for name in names)
                     for term in terms]))
                 continue
-            results.append(combine(key, [
+            add(key, combine(key, [
                 hit(key, term, values.get(key, "")) for term in terms]))
         if cond.get("header_name") and cond_terms(cond, "header_value"):
             wanted = cond["header_name"].lower()
@@ -5078,7 +5295,7 @@ class Store:
             # Terms are judged against one header value, as in
             # HEADERMATCHTERMS, not spread across same-name
             # headers.
-            results.append(any(
+            add("header_value", any(
                 str(name).lower() == wanted
                 and combine("header_value", [
                     hit("header_value", term, str(value))
@@ -5239,6 +5456,9 @@ class Store:
             memos = [target["memo"].strip()] if target["memo"].strip() else []
             status = target["status"] if target["status"] in STATUSES \
                 else STATUSES[0]
+            # Blank stays a sentinel while comparing, so a real
+            # 低 still wins over a legacy blank; the stored result
+            # is never blank (see display_priority below).
             priority = target["priority"] \
                 if target["priority"] in PRIORITIES else ""
             due_dates = [target["due_date"]] if target["due_date"] else []
@@ -5276,7 +5496,8 @@ class Store:
                 "UPDATE cases SET status = ?, priority = ?, due_date = ?, "
                 "memo = ?, tags = ?, new_flag = ?, last_message_at = ?, "
                 "updated_at = ? WHERE id = ?",
-                (status, priority, min(due_dates) if due_dates else None,
+                (status, display_priority(priority),
+                 min(due_dates) if due_dates else None,
                  "\n\n".join(memos), format_tags(tags), new_flag,
                  last_message_at or None, now_iso(), target["id"]))
             self._sync_case_title(int(target["id"]))
@@ -5365,8 +5586,8 @@ class Store:
                      or first["subject"] or case["title"],
                      case["status"] if case["status"] in STATUSES
                      else STATUSES[0],
-                     case["priority"] if case["priority"] in PRIORITIES
-                     else "", case["due_date"],
+                     display_priority(case["priority"]),
+                     case["due_date"],
                      case["tags"], now_iso(), now_iso(),
                      max((m["date_iso"] for m in group), default=None)))
                 new_id = int(cursor.lastrowid)
@@ -5424,7 +5645,9 @@ button.sub{background:#e8edf5;color:var(--accent)}
  box-shadow:0 4px 16px rgba(0,0,0,.18);font-size:13px;line-height:1.6}
 select.row-priority{padding:2px 4px;font-size:13px}
 input.row-due{padding:2px 4px;font-size:13px}
-.due-view{display:inline-block;min-width:92px;min-height:1.2em;cursor:pointer}
+.due-view{display:block;width:100%;min-height:1.2em;cursor:pointer}
+td.col-due{cursor:pointer}
+td.col-due:hover{background:#eef2f8}
 .due-view:hover{background:#eef2f8}
 button.due-clear{padding:2px 8px;font-size:12px;margin-left:4px}
 td.col-title{cursor:pointer}
@@ -6024,9 +6247,9 @@ def make_handler(app: App):
             cond = {key: params.get(key, "") for key, _ in fields}
             cond["multi_terms"] = True
             for key, _label in fields + [("header_value", "")]:
+                mode = params.get(f"{key}_match")
                 cond[f"{key}_match"] = (
-                    "exact" if params.get(f"{key}_match") == "exact"
-                    else "partial")
+                    mode if mode in ("exact", "exclude") else "partial")
                 cond[f"{key}_terms_joiner"] = (
                     "OR" if params.get(f"{key}_terms_joiner") == "OR"
                     else "AND")
@@ -6126,7 +6349,9 @@ def make_handler(app: App):
 複数語を指定でき、項目ごとに全て一致かどれか一致かを選べます。
 スペースを含む語は二重引用符で囲んでください。正規表現を使う場合は、
 全体が一つのパターンになり、完全一致・部分一致や複数語の指定より
-正規表現が優先されます。</p>
+正規表現が優先されます。各項目では「含まれない」も選べます。
+判定は1通のメールの中で行います。たとえば件名に請求を含み、
+本文に見積を含まないメール、という指定ができます。</p>
 {results_html}
 </div>
 """
@@ -6220,13 +6445,14 @@ def make_handler(app: App):
                             f">新着</button>")
                     return select
                 if key == "priority":
+                    shown_priority = display_priority(case["priority"])
                     options = "".join(
                         f"<option value='{esc(pr)}'"
-                        f"{' selected' if pr == case['priority'] else ''}>"
-                        f"{esc(pr)}</option>" for pr in [""] + PRIORITIES)
+                        f"{' selected' if pr == shown_priority else ''}>"
+                        f"{esc(pr)}</option>" for pr in PRIORITIES)
                     return (
                         f"<select name='row_priority_{case['id']}' "
-                        f"autocomplete='off' data-value='{esc(case['priority'])}' "
+                        f"autocomplete='off' data-value='{esc(shown_priority)}' "
                         f"class='row-priority row-field' "
                         f"onfocus=\"this.dataset.prev=this.value\" "
                         f"onchange=\"updateRowField(this, {case['id']}, 'priority')\""
@@ -6410,14 +6636,12 @@ def make_handler(app: App):
             msg = search_error or params.get("msg", "")
             msg_note = f"<div class='card'>{esc(msg)}</div>" if msg else ""
             top_tags = parse_tags(store.get_setting("top_tags", ""))
-            tags_started = time.monotonic()
-            top_tag_counts = store.tag_status_counts(top_tags)
-            tags_seconds += time.monotonic() - tags_started
+            # Tag name only; counting cases per top tag on every
+            # list page was one more aggregate scan to keep fresh.
             top_tag_chips = "".join(
                 f"<a class='badge top-tag' "
                 f"href='/?tag={urllib.parse.quote(tag)}'>"
-                f"{esc(tag)}: 未対応 {fmt_num(top_tag_counts[tag][0])} 件"
-                f" (全 {fmt_num(top_tag_counts[tag][1])} 件)</a> "
+                f"{esc(tag)}</a> "
                 for tag in top_tags)
             top_tags_html = (
                 f"<p style='margin:8px 0'>{top_tag_chips}</p>"
@@ -6428,10 +6652,10 @@ def make_handler(app: App):
 <details class="card" style="flex:1 1 420px;margin-bottom:8px;padding:8px 12px"{' open' if search_always or query or status or tag_filter or source_id or folder or only_new or only_missing else ''}><summary>検索</summary>
 <form class="filters" method="get" action="/">
  <select name="qfield">{field_options}</select>
- <input name="q" value="{esc(query)}" placeholder="検索語" size="32">
+ <input name="q" value="{esc(query)}" placeholder="検索語 (-語で除外)" size="32">
  <label><input type="checkbox" name="qregex" value="1"{' checked' if query_regex else ''}> 正規表現</label>
  <label>日付 <input type="date" name="date_from" value="{esc(date_from)}"> 以降 〜 <input type="date" name="date_to" value="{esc(date_to)}"> 以前</label>
- <span class="small">どちらか一方だけでも、両方空欄なら全範囲です</span>
+ <span class="small">日付は片方だけの指定でも構いません。両方空欄なら日付で絞り込みません</span>
  <select name="status">{status_options}</select>
  <select name="tag">{tag_filter_options}</select>
  <select name="source">{source_options}</select>
@@ -6530,7 +6754,7 @@ def make_handler(app: App):
  <select name="current_status">{current_status_options}</select>
  <label>→ <select name="status">{bulk_status_options}</select> に</label>
  <button type="submit" class="sub">一括変更</button>
- <p class="small">日付は「以降」「以前」のどちらか一方だけでも指定できます。</p>
+ <p class="small">日付は「以降」「以前」の片方だけの指定でも構いません。両方空欄なら日付で絞り込みません。</p>
 </form></div>
 <script>
 // Browsers may restore form values on reload/back, which can make a
@@ -6579,6 +6803,13 @@ async function clearDue(button, caseId){{
   input.value = '';
   await updateRowField(input, caseId, 'due');
 }}
+document.querySelectorAll('td.col-due').forEach(function(cell){{
+  cell.addEventListener('click', function(event){{
+    if (event.target.closest('.due-edit')) return;
+    const view = cell.querySelector('.due-view');
+    if (view && !view.hidden) editDue(view);
+  }});
+}});
 document.querySelectorAll('.due-edit').forEach(function(edit){{
   edit.addEventListener('focusout', function(event){{
     if (!edit.contains(event.relatedTarget)) {{
@@ -6852,7 +7083,16 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
                     f"タグ集計 {tags_seconds:.3f}秒 / "
                     f"HTML生成 {html_seconds:.3f}秒")
             else:
-                log_timing(f"一覧表示 {view_no}回目", total_seconds)
+                # Breakdown on every view, not only the first: a
+                # slow reload otherwise leaves no clue which part
+                # (count, list query, tags, HTML) took the time.
+                log_timing(
+                    f"一覧表示 {view_no}回目", total_seconds,
+                    f"件数取得 {count_seconds:.3f}秒 / "
+                    f"統計 {stats_seconds:.3f}秒 / "
+                    f"一覧取得 {list_seconds:.3f}秒 / "
+                    f"タグ集計 {tags_seconds:.3f}秒 / "
+                    f"HTML生成 {html_seconds:.3f}秒")
             self.send_html(body)
 
         def view_case(self, case_id: int, params: dict | None = None):
@@ -7006,7 +7246,7 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
                 f"<option{' selected' if s == case['status'] else ''}>{s}</option>"
                 for s in STATUSES)
             priority_options = "".join(
-                f"<option{' selected' if p == case['priority'] else ''}>{p}</option>"
+                f"<option{' selected' if p == display_priority(case['priority']) else ''}>{p}</option>"
                 for p in PRIORITIES)
             current_tags = parse_tags(case["tags"])
             tag_checks = " ".join(
@@ -7086,6 +7326,9 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
                 for t in dict.fromkeys(r["tag"] for r in rules)) or \
                 "<span class='small'>条件がまだありません</span>"
             top_tags = parse_tags(store.get_setting("top_tags", ""))
+            top_tag_select_options = "".join(
+                f"<option value='{esc(t)}'>{esc(t)}</option>"
+                for t in store.all_tags())
             top_tag_checks = " ".join(
                 f"<label><input type='checkbox' name='top_tag' "
                 f"value='{esc(t)}'{' checked' if t in top_tags else ''}> "
@@ -7097,10 +7340,12 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
             content = f"""
 {msg_note}
 <div class="card"><h3 style="margin-top:0">トップページに表示するタグ</h3>
-<p class="small">選んだタグを案件一覧の上部に、未対応案件数と一緒に表示します。</p>
+<p class="small">選んだタグを案件一覧の上部にタグ名だけ表示します。</p>
 <form method="post" action="/tags/top">
  <input type="hidden" name="csrf" value="{app.csrf}">
  {top_tag_checks}
+ <label>ドロップダウンから追加 <select name="top_tag_select">
+ <option value="">選択しない</option>{top_tag_select_options}</select></label>
  <label>追加 <input name="top_tags_new" placeholder="カンマ区切りで複数可" size="24"></label>
  <button type="submit" class="sub">保存</button>
 </form></div>
@@ -7643,8 +7888,9 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
                 else:
                     self.redirect(f"/case/{merged_id}")
             elif path == "/tags/top":
-                chosen = multi.get("top_tag", []) + parse_tags(
-                    form.get("top_tags_new", ""))
+                chosen = (multi.get("top_tag", [])
+                          + parse_tags(form.get("top_tag_select", ""))
+                          + parse_tags(form.get("top_tags_new", "")))
                 store.set_setting("top_tags", format_tags(
                     list(dict.fromkeys(chosen))))
                 self.redirect("/tags?msg=" + urllib.parse.quote(
