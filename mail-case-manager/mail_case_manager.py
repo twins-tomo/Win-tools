@@ -57,7 +57,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.16"
+VERSION = "0.9.17"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -1714,6 +1714,7 @@ CREATE INDEX IF NOT EXISTS idx_locations_message ON locations(message_id, presen
 CREATE INDEX IF NOT EXISTS idx_messages_date ON messages(date_iso);
 CREATE INDEX IF NOT EXISTS idx_messages_case_date ON messages(case_id, date_iso);
 CREATE INDEX IF NOT EXISTS idx_cases_order ON cases(new_flag DESC, last_message_at DESC);
+CREATE INDEX IF NOT EXISTS idx_cases_last ON cases(last_message_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_cases_status ON cases(status, last_message_at DESC);
 CREATE INDEX IF NOT EXISTS idx_cases_list_order ON cases(
     new_flag DESC,
@@ -3526,6 +3527,14 @@ class Store:
             return 0
 
         conn.create_function("ATTACHMENTEXACT", 3, attachment_exact)
+        # Exact tag membership: tags are stored as one separated
+        # string, and a LIKE would also match a longer tag that
+        # merely contains the wanted name.  parse_tags is cached
+        # per distinct tag string, so scanning cases stays cheap.
+        conn.create_function(
+            "HASTAG", 2,
+            lambda tags, tag: 1 if tag in parse_tags(tags) else 0,
+            deterministic=True)
 
     def _clear_search_cache(self) -> None:
         # The generation lets a top search that computed outside
@@ -3712,7 +3721,7 @@ class Store:
                                              "value": value}
                     elif key[0] == "count" and key[1:9] == (
                             "", "", 0, "", False, False, "all", False) \
-                            and key[11] == "":
+                            and key[11] == "" and key[12] == "has":
                         snapshot.setdefault("counts", []).append(
                             {"date_from": key[9], "date_to": key[10],
                              "value": value})
@@ -3772,7 +3781,7 @@ class Store:
                     entries[("count", "", "", 0, "", False, False,
                              "all", False, count.get("date_from", ""),
                              count.get("date_to", ""),
-                             "")] = count["value"]
+                             "", "has")] = count["value"]
             if isinstance(snapshot.get("all_tags"), list):
                 entries[("all_tags",)] = snapshot["all_tags"]
             tsc = snapshot.get("tag_status_counts")
@@ -3905,7 +3914,7 @@ class Store:
                     folder: str, only_new: bool, only_missing: bool,
                     query_field: str = "all", query_regex: bool = False,
                     date_from: str = "", date_to: str = "",
-                    tag: str = ""):
+                    tag: str = "", tag_mode: str = "has"):
         clauses: list[str] = []
         params: list = []
         if status:
@@ -3955,7 +3964,13 @@ class Store:
                 "EXISTS (SELECT 1 FROM messages m WHERE m.case_id = c.id AND "
                 + " AND ".join(conds) + ")")
             params.extend(dparams)
-        if tag:
+        if tag and tag_mode == "not":
+            # Cases without the tag are the majority, so an id
+            # list would be huge; test membership per case
+            # instead (parse_tags is cached per tag string).
+            clauses.append("NOT HASTAG(c.tags, ?)")
+            params.append(tag)
+        elif tag:
             # Count and list both build the condition; share the
             # tagged-id scan between them (and across requests
             # until something is written).
@@ -3982,7 +3997,9 @@ class Store:
     def search_cases(self, cond: dict, limit: int = 500):
         """Advanced search. cond keys: keyword, subject, sender, recipients,
         body, attachment, folder, date_from, date_to, status,
-        has_attachment, only_new, only_missing, joiner ('AND'/'OR'),
+        tag with tag_mode ('has' default, or 'not' for cases
+        without that tag), has_attachment, only_new,
+        only_missing, joiner ('AND'/'OR'),
         regex (bool), case_sensitive (bool), per-field match
         modes '<field>_match' / 'header_value_match' ('partial'
         default, or 'exact'; regex takes precedence over the mode),
@@ -4187,25 +4204,43 @@ class Store:
             parts.append((folder_sql, params, None, False))
 
         joiner = "OR" if cond.get("joiner") == "OR" else "AND"
-        extra_where: list[str] = []
-        extra_params: list = []
+        # Case-level conditions (status, new flag, tag) do not
+        # narrow which mails count as matches; message-level
+        # ones (date, attachment, missing) do.  Keeping them
+        # apart lets the no-text-condition path below drive
+        # from cases and count matching mails per picked case.
+        case_where: list[str] = []
+        case_params: list = []
+        msg_where: list[str] = []
+        msg_params: list = []
         if cond.get("date_from"):
-            extra_where.append("m.date_iso >= ?")
-            extra_params.append(cond["date_from"])
+            msg_where.append("m.date_iso >= ?")
+            msg_params.append(cond["date_from"])
         if cond.get("date_to"):
-            extra_where.append("m.date_iso < date(?, '+1 day')")
-            extra_params.append(cond["date_to"])
+            msg_where.append("m.date_iso < date(?, '+1 day')")
+            msg_params.append(cond["date_to"])
         if cond.get("status"):
-            extra_where.append("c.status = ?")
-            extra_params.append(cond["status"])
+            case_where.append("c.status = ?")
+            case_params.append(cond["status"])
+        if cond.get("tag"):
+            # Exact tag membership, has or has-not.  The
+            # uncorrelated subquery is materialized once
+            # instead of testing HASTAG for every joined mail.
+            neg = "NOT " if cond.get("tag_mode") == "not" else ""
+            case_where.append(
+                f"c.id {neg}IN (SELECT id FROM cases "
+                "WHERE HASTAG(tags, ?))")
+            case_params.append(cond["tag"])
         if cond.get("has_attachment"):
-            extra_where.append("m.attachments_json != '[]'")
+            msg_where.append("m.attachments_json != '[]'")
         if cond.get("only_new"):
-            extra_where.append("c.new_flag = 1")
+            case_where.append("c.new_flag = 1")
         if cond.get("only_missing"):
-            extra_where.append(
+            msg_where.append(
                 "NOT EXISTS (SELECT 1 FROM locations l "
                 "WHERE l.message_id = m.id AND l.present = 1)")
+        extra_where = case_where + msg_where
+        extra_params = case_params + msg_params
 
         # With AND joining, every indexable condition narrows the
         # candidates through the trigram index at once (sender AND
@@ -4256,9 +4291,44 @@ class Store:
                    + join)
             if clauses:
                 sql += " WHERE " + " AND ".join(clauses)
-            sql += (" GROUP BY c.id ORDER BY c.last_message_at DESC "
-                    "LIMIT ?")
+            sql += (" GROUP BY c.id ORDER BY c.last_message_at DESC, "
+                    "c.id DESC LIMIT ?")
             picked = conn.execute(sql, params + [limit]).fetchall()
+            return finish(conn, picked)
+
+        def run_case_driven(conn):
+            """No text condition: drive from cases in
+            last-message order and stop at the limit.
+
+            The joined form scanned every mail in the date
+            range through the date index, grouped all of them
+            by case in a temp B-tree, then sorted every group
+            before the LIMIT could apply; on a multi-GB
+            mailbox with most mail before the end date that
+            took minutes, while the top page (EXISTS per case,
+            page-sized) answered at once.  Here each scanned
+            case costs one (case_id, date_iso) index probe,
+            and the match count is computed only for the
+            picked cases."""
+            msg_cond = (" AND " + " AND ".join(msg_where)
+                        if msg_where else "")
+            clauses = list(case_where)
+            clauses.append(
+                "EXISTS (SELECT 1 FROM messages m "
+                "WHERE m.case_id = c.id" + msg_cond + ")")
+            sql = ("SELECT c.id AS cid, "
+                   "(SELECT COUNT(*) FROM messages m "
+                   "WHERE m.case_id = c.id" + msg_cond + ") "
+                   "AS match_count FROM cases c WHERE "
+                   + " AND ".join(clauses)
+                   + " ORDER BY c.last_message_at DESC, c.id DESC "
+                     "LIMIT ?")
+            picked = conn.execute(
+                sql, msg_params + case_params + msg_params
+                + [limit]).fetchall()
+            return finish(conn, picked)
+
+        def finish(conn, picked):
             if not picked:
                 return []
             ids = [int(r["cid"]) for r in picked]
@@ -4307,6 +4377,8 @@ class Store:
                 count = conn.execute(
                     "SELECT COUNT(*) FROM cand").fetchone()[0]
                 rows = run(conn, True) if count else []
+            elif not parts:
+                rows = run_case_driven(conn)
             else:
                 rows = run(conn, False)
             # No exact-scan fallback when the index yields
@@ -4331,27 +4403,28 @@ class Store:
                     folder: str = "", only_new: bool = False,
                     only_missing: bool = False, query_field: str = "all",
                     query_regex: bool = False, date_from: str = "",
-                    date_to: str = "", tag: str = "") -> int:
+                    date_to: str = "", tag: str = "",
+                    tag_mode: str = "has") -> int:
         # The count scans every case against the conditions (the
         # default date range alone makes it an EXISTS per case),
         # while the list itself stops after one page.  Cache it
         # until the next write; see _cached.
         key = ("count", query, status, source_id, folder, only_new,
                only_missing, query_field, query_regex, date_from,
-               date_to, tag)
+               date_to, tag, tag_mode)
         return self._cached(key, lambda conn: self._count_cases_uncached(
             query, status, source_id, folder, only_new, only_missing,
             query_field, query_regex, date_from, date_to, tag,
-            conn=conn))
+            tag_mode, conn=conn))
 
     def _count_cases_uncached(self, query, status, source_id, folder,
                               only_new, only_missing, query_field,
                               query_regex, date_from, date_to, tag,
-                              conn=None) -> int:
+                              tag_mode="has", conn=None) -> int:
         where, params = self._case_where(query, status, source_id, folder,
                                          only_new, only_missing,
                                          query_field, query_regex,
-                                         date_from, date_to, tag)
+                                         date_from, date_to, tag, tag_mode)
         if where is None:
             return 0
         # Without a status/tag/query filter the planner scans the
@@ -4359,7 +4432,11 @@ class Store:
         # so the date EXISTS probes jump around the
         # (case_id, date_iso) index; a rowid scan keeps them
         # local and was faster cold on a large database.
-        indexed = "" if (status or tag or query) else " NOT INDEXED"
+        # A tag-not filter matches most cases, so it counts
+        # like no tag filter: a rowid scan, not an index walk.
+        indexed = ("" if (status or query
+                          or (tag and tag_mode != "not"))
+                   else " NOT INDEXED")
         with self.lock if conn is None else contextlib.nullcontext():
             return (conn or self.conn).execute(
                 f"SELECT COUNT(*) FROM cases c{indexed} {where}",
@@ -4371,7 +4448,8 @@ class Store:
                    offset: int = 0, sort: str = "",
                    query_field: str = "all",
                    query_regex: bool = False, date_from: str = "",
-                   date_to: str = "", tag: str = "") -> list[dict]:
+                   date_to: str = "", tag: str = "",
+                   tag_mode: str = "has") -> list[dict]:
         # Cache the page rows like the aggregates: reloading the
         # top page otherwise re-runs the whole list query (page
         # selection plus per-case detail subqueries fetching
@@ -4383,13 +4461,13 @@ class Store:
         # is served like the pre-scan aggregates.
         key = ("list", query, status, source_id, folder, only_new,
                only_missing, limit, offset, sort, query_field,
-               query_regex, date_from, date_to, tag)
+               query_regex, date_from, date_to, tag, tag_mode)
 
         def compute(conn):
             built = self._list_cases_query(
                 query, status, source_id, folder, only_new,
                 only_missing, limit, offset, sort, query_field,
-                query_regex, date_from, date_to, tag)
+                query_regex, date_from, date_to, tag, tag_mode)
             if built is None:
                 return []
             sql, params = built
@@ -4400,11 +4478,11 @@ class Store:
     def _list_cases_query(self, query, status, source_id, folder,
                           only_new, only_missing, limit, offset, sort,
                           query_field, query_regex, date_from, date_to,
-                          tag):
+                          tag, tag_mode="has"):
         where, params = self._case_where(query, status, source_id, folder,
                                          only_new, only_missing,
                                          query_field, query_regex,
-                                         date_from, date_to, tag)
+                                         date_from, date_to, tag, tag_mode)
         if where is None:
             return None
         if sort == "last_asc":
@@ -6323,6 +6401,9 @@ def make_handler(app: App):
                 "date_from": params.get("date_from", ""),
                 "date_to": params.get("date_to", ""),
                 "status": params.get("status", ""),
+                "tag": params.get("tag", ""),
+                "tag_mode": ("not" if params.get("tag_mode") == "not"
+                             else "has"),
                 "has_attachment": params.get("has_attachment") == "1",
                 "only_new": params.get("only_new") == "1",
                 "only_missing": params.get("only_missing") == "1",
@@ -6374,6 +6455,16 @@ def make_handler(app: App):
                 return (f"<label><input type='checkbox' name='{key}' "
                         f"value='1'{mark}> {label}</label>")
 
+            tag_options = "<option value=''>タグ問わず</option>" + "".join(
+                f"<option value='{esc(t)}'"
+                f"{' selected' if cond['tag'] == t else ''}>{esc(t)}</option>"
+                for t in store.all_tags())
+            tag_mode_options = "".join(
+                f"<option value='{v}'"
+                f"{' selected' if cond['tag_mode'] == v else ''}>"
+                f"{label}</option>"
+                for v, label in (("has", "付いている"),
+                                 ("not", "付いていない")))
             status_options = "<option value=''>すべてのステータス</option>" + "".join(
                 f"<option{' selected' if cond['status'] == s else ''}>{s}</option>"
                 for s in STATUSES)
@@ -6399,7 +6490,9 @@ def make_handler(app: App):
 </datalist></p>
 <p><label>日付 <input type="date" name="date_from" value="{esc(cond['date_from'])}">
  〜 <input type="date" name="date_to" value="{esc(cond['date_to'])}"></label>
- <label>ステータス <select name="status">{status_options}</select></label></p>
+ <label>ステータス <select name="status">{status_options}</select></label>
+ <label>タグ <select name="tag">{tag_options}</select></label>
+ <select name="tag_mode" title="タグの有無">{tag_mode_options}</select></p>
 <p>{check('has_attachment', '添付ありのみ')} {check('only_new', '新着ありのみ')}
  {check('only_missing', '原本なしのみ')}</p>
 <p><label>条件の組み合わせ <select name="joiner">{joiner_options}</select></label>
@@ -6408,7 +6501,8 @@ def make_handler(app: App):
  <a href="/search">条件をクリア</a> <a href="/">案件一覧へ戻る</a></p>
 </form>
 <p class="small">正規表現は Python 形式です。例: 件名に「請求|見積」、差出人に「@example\\.com$」。
-日付・ステータス・チェック項目は、組み合わせ設定にかかわらず常に AND です。
+日付・ステータス・タグ・チェック項目は、組み合わせ設定にかかわらず常に AND です。
+タグは「付いていない」を選ぶと、そのタグが付いていない案件だけを検索できます。
 各条件ごとに部分一致か完全一致かを選べます。各項目にスペース区切りで
 複数語を指定でき、項目ごとに全て一致かどれか一致かを選べます。
 スペースを含む語は二重引用符で囲んでください。正規表現を使う場合は、
@@ -6446,6 +6540,8 @@ def make_handler(app: App):
             only_new = params.get("new") == "1"
             only_missing = params.get("missing") == "1"
             tag_filter = params.get("tag", "")
+            tag_mode = ("not" if params.get("tag_mode") == "not"
+                        else "has")
             # Page size / columns persist in settings; query params override.
             try:
                 page_size = int(params.get("page_size")
@@ -6462,7 +6558,8 @@ def make_handler(app: App):
             count_started = time.monotonic()
             total = (0 if search_error else store.count_cases(
                 query, status, source_id, folder, only_new, only_missing,
-                query_field, query_regex, date_from, date_to, tag_filter))
+                query_field, query_regex, date_from, date_to, tag_filter,
+                tag_mode))
             count_seconds = time.monotonic() - count_started
             pages = max(1, (total + page_size - 1) // page_size)
             try:
@@ -6481,7 +6578,7 @@ def make_handler(app: App):
                 limit=page_size, offset=(page_no - 1) * page_size,
                 sort=sort, query_field=query_field,
                 query_regex=query_regex, date_from=date_from,
-                date_to=date_to, tag=tag_filter))
+                date_to=date_to, tag=tag_filter, tag_mode=tag_mode))
             list_seconds = time.monotonic() - list_started
             html_started = time.monotonic()
             sources = store.list_sources()
@@ -6636,6 +6733,11 @@ def make_handler(app: App):
                 f"<option value='{esc(t)}'"
                 f"{' selected' if t == tag_filter else ''}>{esc(t)}</option>"
                 for t in all_tags)
+            tag_mode_options = "".join(
+                f"<option value='{v}'"
+                f"{' selected' if tag_mode == v else ''}>{label}</option>"
+                for v, label in (("has", "付いている"),
+                                 ("not", "付いていない")))
             bulk_tag_options = "<option value=''>既存タグから選択</option>" + "".join(
                 f"<option value='{esc(t)}'>{esc(t)}</option>" for t in all_tags)
             # One shared tag menu for every row; the known tags ride
@@ -6722,6 +6824,7 @@ def make_handler(app: App):
  <span class="small">日付は片方だけの指定でも構いません。両方空欄なら日付で絞り込みません</span>
  <select name="status">{status_options}</select>
  <select name="tag">{tag_filter_options}</select>
+ <select name="tag_mode" title="タグの有無">{tag_mode_options}</select>
  <select name="source">{source_options}</select>
  <input name="folder" value="{esc(folder)}" placeholder="フォルダ名" size="16">
  <label><input type="checkbox" name="new" value="1"{' checked' if only_new else ''}> 新着あり</label>
