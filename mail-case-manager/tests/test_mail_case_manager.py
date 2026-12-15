@@ -1676,7 +1676,15 @@ class StorageReductionTest(unittest.TestCase):
             info = store.db_info()
             self.assertGreater(info["db_bytes"], 0)
             self.assertIn("freelist_bytes", info)
-            result = store.optimize_db()
+            stages = []
+            beats = []
+            result = store.optimize_db(
+                on_stage=stages.append,
+                on_heartbeat=lambda: beats.append(1))
+            self.assertEqual(
+                stages,
+                ["検索インデックスを整理中",
+                 "データベースファイルを書き直し中"])
             self.assertEqual(result["after"]["freelist_pages"], 0)
             self.assertEqual(len(store.list_cases(
                 "請求金額", query_field="body")), 1)
@@ -2351,7 +2359,7 @@ class ShutdownGuardTest(unittest.TestCase):
         self.started = threading.Event()
         self.release = threading.Event()
 
-        def slow_optimize():
+        def slow_optimize(**_kwargs):
             self.started.set()
             self.release.wait(timeout=10)
             return {"before": {"db_bytes": 100},
@@ -2597,7 +2605,7 @@ class BackgroundStatusTest(unittest.TestCase):
         started = threading.Event()
         release = threading.Event()
 
-        def slow_optimize():
+        def slow_optimize(**_kwargs):
             started.set()
             release.wait(timeout=10)
             return {"before": {"db_bytes": 100},
