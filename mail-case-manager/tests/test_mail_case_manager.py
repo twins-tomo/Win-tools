@@ -534,6 +534,62 @@ class MailCaseManagerTest(unittest.TestCase):
         rows = self.store.list_cases()
         self.assertEqual(rows[0]["title"], "古い案件")
 
+    def test_tag_not_filter_and_date_only_advanced_search(self):
+        mailbox = self.root / "sylpheed"
+        inbox = mailbox / "inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "1").write_bytes(make_mail(
+            "g1@example.jp", "古い請求", "本文",
+            date="Mon, 3 Mar 2025 10:00:00 +0900"))
+        (inbox / "2").write_bytes(make_mail(
+            "g2@example.jp", "古い相談", "本文",
+            date="Tue, 4 Mar 2025 10:00:00 +0900"))
+        (inbox / "3").write_bytes(make_mail(
+            "g3@example.jp", "新しい請求", "本文",
+            date="Mon, 7 Apr 2025 10:00:00 +0900"))
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        by_title = {c["title"]: c for c in self.store.list_cases()}
+        self.store.update_case(by_title["古い請求"]["id"], "未対応",
+                               "中", "", "", "請求")
+        # A longer tag containing the name is not the tag itself.
+        self.store.update_case(by_title["新しい請求"]["id"], "完了",
+                               "中", "", "", "請求書")
+        # Advanced search: tag has / has-not.
+        rows = self.store.search_cases({"tag": "請求"})
+        self.assertEqual([r["title"] for r in rows], ["古い請求"])
+        rows = self.store.search_cases(
+            {"tag": "請求", "tag_mode": "not"})
+        self.assertEqual({r["title"] for r in rows},
+                         {"古い相談", "新しい請求"})
+        # Tag has-not combined with a text condition.
+        rows = self.store.search_cases(
+            {"subject": "請求", "tag": "請求", "tag_mode": "not"})
+        self.assertEqual([r["title"] for r in rows], ["新しい請求"])
+        # Top page: tag has-not in count and list.
+        self.assertEqual(
+            self.store.count_cases(tag="請求", tag_mode="not"), 2)
+        self.assertEqual(
+            {c["title"] for c in self.store.list_cases(
+                tag="請求", tag_mode="not")},
+            {"古い相談", "新しい請求"})
+        self.assertEqual(self.store.count_cases(tag="請求"), 1)
+        # Date-only advanced search agrees with the top page and
+        # counts only the mails inside the range.
+        rows = self.store.search_cases({"date_to": "2025-03-31"})
+        self.assertEqual([r["title"] for r in rows],
+                         ["古い相談", "古い請求"])
+        self.assertEqual([r["match_count"] for r in rows], [1, 1])
+        top = self.store.list_cases(
+            date_from="", date_to="2025-03-31", sort="last_desc")
+        self.assertEqual({c["title"] for c in top},
+                         {r["title"] for r in rows})
+        # No condition and status-only take the same path.
+        self.assertEqual(len(self.store.search_cases({})), 3)
+        rows = self.store.search_cases({"status": "完了"})
+        self.assertEqual([r["title"] for r in rows], ["新しい請求"])
+        self.assertEqual(rows[0]["match_count"], 1)
+
     def test_quick_scan_only_new_files(self):
         import os, time
         mailbox = self.root / "sylpheed"
@@ -1343,6 +1399,16 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertIn("class='col-sender'", body)
         self.assertIn('class="cases"', body)
         csrf = re.search(r'name="csrf" value="([0-9a-f]+)"', body).group(1)
+        # Tag has / has-not selection on the top page and in
+        # advanced search; a date-only advanced search runs.
+        self.assertIn('name="tag_mode"', body)
+        self.assertIn("付いていない", body)
+        status, _h, body = request(
+            "GET", "/search?run=1&date_to=2027-03-31"
+                   "&tag=%E8%AB%8B%E6%B1%82&tag_mode=not")
+        self.assertEqual(status, 200)
+        self.assertIn('name="tag_mode"', body)
+        self.assertIn("HTTP依頼", body)
 
         # DNS rebinding: foreign Host, or right host on a wrong port.
         status, _h, _b = request(
@@ -2101,7 +2167,7 @@ class PrewarmTest(unittest.TestCase):
             date_from = mcm.previous_fiscal_year_start(today)
             keys = {("stats", today.isoformat()),
                     ("count", "", "", 0, "", False, False, "all",
-                     False, date_from, today.isoformat(), ""),
+                     False, date_from, today.isoformat(), "", "has"),
                     ("all_tags",)}
             self.assertTrue(keys <= set(store._agg_cache))
             self.assertEqual(store.stats()["messages"], 1)
