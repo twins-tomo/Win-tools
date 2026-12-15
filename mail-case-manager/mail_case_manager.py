@@ -57,7 +57,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.15"
+VERSION = "0.9.16"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -5396,6 +5396,20 @@ class Store:
                 self.bulk_update_status(case_ids, set_status)
         return len(changed_cases)
 
+    def _condition_case_rows(self, cond: dict, date_from: str = "",
+                             date_to: str = "", status: str = ""):
+        """Cases matching an advanced-search-style condition.
+
+        Shared by the condition-based bulk operations (tag removal
+        and new-flag clearing), so their validation -- including
+        refusing an exclude-only condition -- stays identical."""
+        validate_cond(cond)
+        full = dict(cond)
+        full.update({"date_from": date_from, "date_to": date_to,
+                     "status": status, "has_attachment": False,
+                     "only_new": False, "only_missing": False})
+        return self.search_cases(full, limit=100000)
+
     def remove_tags_by_condition(self, cond: dict, tags=None,
                                  date_from: str = "", date_to: str = "",
                                  status: str = "") -> int:
@@ -5404,12 +5418,8 @@ class Store:
         With tags given, only those tags are removed (and only where
         present); without, every tag on matching cases is removed.
         Returns how many cases changed."""
-        validate_cond(cond)
-        full = dict(cond)
-        full.update({"date_from": date_from, "date_to": date_to,
-                     "status": status, "has_attachment": False,
-                     "only_new": False, "only_missing": False})
-        rows = self.search_cases(full, limit=100000)
+        rows = self._condition_case_rows(cond, date_from, date_to,
+                                         status)
         case_ids = [int(r["id"]) for r in rows]
         wanted = parse_tags(tags) if tags else []
         if wanted:
@@ -5427,6 +5437,60 @@ class Store:
                     changed += 1
             self.conn.commit()
         return changed
+
+    def count_new_flag_by_condition(self, cond: dict,
+                                    date_from: str = "",
+                                    date_to: str = "",
+                                    status: str = "") -> dict:
+        """How many cases match, and how many of them are new.
+
+        Shown before clearing new flags in bulk, so the user can
+        see the target count instead of executing blind."""
+        rows = self._condition_case_rows(cond, date_from, date_to,
+                                         status)
+        return {"matched": len(rows),
+                "new_cases": sum(1 for r in rows if r["new_flag"])}
+
+    def clear_new_flag_by_condition(self, cond: dict,
+                                    date_from: str = "",
+                                    date_to: str = "",
+                                    status: str = "") -> int:
+        """Clear the new flag on cases matching a condition.
+
+        Returns how many cases had the flag cleared.  The usual
+        per-case rules (badge click, case save, status change)
+        are unchanged; this is the same clearing done in bulk."""
+        rows = self._condition_case_rows(cond, date_from, date_to,
+                                         status)
+        case_ids = [int(r["id"]) for r in rows if r["new_flag"]]
+        if not case_ids:
+            return 0
+        with self.lock:
+            stale_before = (self.conn.total_changes
+                            != self._agg_cache_changes)
+            changed = 0
+            try:
+                for start in range(0, len(case_ids), 500):
+                    chunk = case_ids[start:start + 500]
+                    placeholders = ",".join("?" * len(chunk))
+                    cur = self.conn.execute(
+                        "UPDATE cases SET new_flag = 0 "
+                        f"WHERE id IN ({placeholders}) "
+                        "AND new_flag = 1", chunk)
+                    changed += cur.rowcount
+            except Exception:
+                self.conn.rollback()
+                raise
+            self.conn.commit()
+            if changed:
+                # Stats carry the new-case count and the only-new
+                # filtered count changes; other aggregates (tag
+                # tallies, unfiltered counts) do not.
+                self._after_bulk_write(
+                    stale_before,
+                    drop=lambda key: key[0] == "stats"
+                    or (key[0] == "count" and len(key) > 5 and key[5]))
+            return changed
 
     # -- manual merge -------------------------------------------------------
     def merge_cases(self, case_ids: list[int]) -> int | None:
@@ -7397,6 +7461,17 @@ if ({'true' if app.scan_state['running'] else 'false'}) pollScan();
  <p><label>削除するタグ <input name="remove_tags" list="known-tags"
  placeholder="空欄ならすべてのタグ" size="28"></label>
  <button type="submit" class="sub">タグを一括削除</button></p>
+</form></div>
+<div class="card"><h3 style="margin-top:0">条件に合う案件の新着マークを一括削除</h3>
+<p class="small">条件に合う案件の新着マークをまとめて消します。
+まず対象件数を確認してから実行できます。元に戻せません。</p>
+<form method="post" action="/cases/clear-new-by-condition/preview">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ <p>{cond_inputs_html()}</p>
+ <p><label>メール日付 <input type="date" name="date_from"> 〜
+ <input type="date" name="date_to"></label>
+ <label>ステータス <select name="status">{status_options}</select></label></p>
+ <p><button type="submit" class="sub">対象件数を確認</button></p>
 </form></div>"""
             self.send_html(self.page("タグ", content))
 
@@ -7931,6 +8006,58 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
                         f"{fmt_num(changed)} 件の案件からタグを削除しました"))
                 except ValueError as exc:
                     self.redirect("/tags?msg=" + urllib.parse.quote(str(exc)))
+            elif path == "/cases/clear-new-by-condition/preview":
+                cond = cond_from_form(form)
+                try:
+                    counts = store.count_new_flag_by_condition(
+                        cond, date_from=form.get("date_from", ""),
+                        date_to=form.get("date_to", ""),
+                        status=form.get("status", ""))
+                except ValueError as exc:
+                    self.redirect("/tags?msg=" + urllib.parse.quote(
+                        str(exc)))
+                    return
+                hidden = "".join(
+                    f"<input type='hidden' name='{esc(name)}' "
+                    f"value=\"{esc(value)}\">"
+                    for name, value in form.items()
+                    if name != "csrf")
+                summary = esc(cond_summary(cond))
+                if form.get("date_from") or form.get("date_to"):
+                    summary += esc(
+                        f" / メール日付 {form.get('date_from', '')}"
+                        f" 〜 {form.get('date_to', '')}")
+                if form.get("status"):
+                    summary += esc(
+                        f" / ステータス {form['status']}")
+                content = f"""
+<div class="card"><h3 style="margin-top:0">新着マークの一括削除の確認</h3>
+<p>条件: {summary}</p>
+<p>条件に合う案件は {fmt_num(counts['matched'])} 件で、
+そのうち新着マークが付いているのは {fmt_num(counts['new_cases'])} 件です。</p>
+<p class="small">実行すると、この {fmt_num(counts['new_cases'])} 件の
+新着マークを消します。元に戻せません。</p>
+<form method="post" action="/cases/clear-new-by-condition"
+ onsubmit="return confirm('新着マークを一括削除します。元に戻せません。よろしいですか?')">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ {hidden}
+ <button type="submit" class="sub">新着マークを一括削除</button>
+ <a href="/tags">やめる</a>
+</form></div>"""
+                self.send_html(self.page("新着マークの一括削除", content))
+            elif path == "/cases/clear-new-by-condition":
+                try:
+                    changed = store.clear_new_flag_by_condition(
+                        cond_from_form(form),
+                        date_from=form.get("date_from", ""),
+                        date_to=form.get("date_to", ""),
+                        status=form.get("status", ""))
+                    self.redirect("/tags?msg=" + urllib.parse.quote(
+                        f"{fmt_num(changed)} 件の案件の"
+                        "新着マークを削除しました"))
+                except ValueError as exc:
+                    self.redirect("/tags?msg=" + urllib.parse.quote(
+                        str(exc)))
             elif path == "/cases/bulk-status-by-date":
                 if not (form.get("date_from") or form.get("date_to")):
                     self.redirect("/?msg=" + urllib.parse.quote(
