@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Mail Case Manager 用の同梱Python（公式埋め込み版）をセットアップ／自動更新します。
+    Mail Case Manager 用の同梱Python(公式埋め込み版)をセットアップ／自動更新します。
 
 .DESCRIPTION
     python.org の公式埋め込み版Python (embeddable package) をダウンロードし、
@@ -9,14 +9,14 @@
 
     MailCaseManager.bat は起動のたびにこのスクリプトを -CheckUpdate 付きで呼び、
     1日1回だけ 3.13 系の最新パッチ版を確認して、新しければ自動で入れ替えます
-    （追加済みの site-packages は引き継ぎます。旧フォルダは python.backup へ退避）。
+    (追加済みの site-packages は引き継ぎます。旧フォルダは python.backup へ退避)。
     オフライン等で確認できない場合は、今の同梱Pythonのまま起動を続けます。
 
-    ダウンロード物は python.exe の Authenticode 署名（Python Software Foundation）
+    ダウンロード物は python.exe の Authenticode 署名(Python Software Foundation)
     を検証してから使います。固定版フォールバック時は SHA256 も検証します。
 
 .PARAMETER CheckUpdate
-    同梱Pythonがあれば、1日1回だけ更新確認を行います（無ければ新規セットアップ）。
+    同梱Pythonがあれば、1日1回だけ更新確認を行います(無ければ新規セットアップ)。
 
 .PARAMETER WithOutlookPst
     Outlook の PST/OST 読み取り用に pip と libpff-python-windows、
@@ -36,7 +36,7 @@ $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $Series = '3.13'
-# 一覧取得に失敗したときの固定フォールバック（2026-12-08 に実物で確認）
+# 一覧取得に失敗したときの固定フォールバック(2026-12-08 に実物で確認)
 $FallbackVersion = '3.13.17'
 $FallbackSha256 = '9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38'
 
@@ -99,11 +99,11 @@ function Install-Python {
     $Signature = Get-AuthenticodeSignature $StagedExe
     if ($Signature.Status -ne 'Valid' -or $Signature.SignerCertificate.Subject -notmatch 'Python Software Foundation') {
         Remove-Item $StagingDir -Recurse -Force -ErrorAction SilentlyContinue
-        throw "python.exe の署名検証に失敗しました（Status: $($Signature.Status)）。更新を中止しました。"
+        throw "python.exe の署名検証に失敗しました(Status: $($Signature.Status))。更新を中止しました。"
     }
     Write-Host '署名検証OK'
 
-    # site-packages を使えるようにする（任意ライブラリ追加用）
+    # site-packages を使えるようにする(任意ライブラリ追加用)
     $PthFile = Get-ChildItem $StagingDir -Filter 'python*._pth' | Select-Object -First 1
     if ($PthFile) {
         $Content = Get-Content $PthFile.FullName -Raw
@@ -112,7 +112,7 @@ function Install-Python {
     }
     New-Item -ItemType Directory -Force -Path (Join-Path $StagingDir 'Lib\site-packages') | Out-Null
 
-    # 既存の site-packages（pip や Outlook用ライブラリ）を引き継ぐ
+    # 既存の site-packages(pip や Outlook用ライブラリ)を引き継ぐ
     $OldSitePackages = Join-Path $PythonDir 'Lib\site-packages'
     if (Test-Path $OldSitePackages) {
         Copy-Item (Join-Path $OldSitePackages '*') (Join-Path $StagingDir 'Lib\site-packages') -Recurse -Force -ErrorAction SilentlyContinue
@@ -147,17 +147,21 @@ if ($Current -and -not $Force -and -not $CheckUpdate -and -not $WithOutlookPst) 
     if ($Due) {
         try {
             $Latest = Get-LatestVersion
-            Set-Content -Path $StampFile -Value (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') -Encoding ASCII
             if ($Latest -and [version]$Latest -gt $Current) {
                 Write-Host "同梱Pythonを $Current から $Latest へ更新します。"
                 Install-Python -Version $Latest
-            } else {
+            } elseif ($Latest) {
                 Write-Host "同梱Pythonは最新です: $Current"
+            } else {
+                throw '最新版一覧を取得できませんでした'
             }
+            # 確認できたときだけスタンプを書く。先に書くと、
+            # 失敗しても24時間再試行されなくなる。
+            Set-Content -Path $StampFile -Value (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') -Encoding ASCII
         } catch {
-            # オフライン等では今の同梱Pythonのまま続行する
-            Write-Host "更新確認ができませんでした（$($_.Exception.Message)）。現在の同梱Python $Current で続行します。"
-            Set-Content -Path $StampFile -Value (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') -Encoding ASCII -ErrorAction SilentlyContinue
+            # オフライン等では今の同梱Pythonのまま続行する。
+            # スタンプは書かないので次回起動時に再試行する。
+            Write-Host "更新確認ができませんでした($($_.Exception.Message))。現在の同梱Python $Current で続行し、次回起動時に再試行します。"
         }
     }
 } else {
@@ -166,13 +170,15 @@ if ($Current -and -not $Force -and -not $CheckUpdate -and -not $WithOutlookPst) 
     try { $Latest = Get-LatestVersion } catch { }
     if ($Latest) {
         Install-Python -Version $Latest
+        Set-Content -Path $StampFile -Value (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') -Encoding ASCII -ErrorAction SilentlyContinue
     } elseif (-not $Current) {
         Write-Host "最新版一覧を取得できないため、固定版 $FallbackVersion を使います。"
         Install-Python -Version $FallbackVersion -ExpectedSha256 $FallbackSha256
+        Set-Content -Path $StampFile -Value (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') -Encoding ASCII -ErrorAction SilentlyContinue
     } else {
-        Write-Host "最新版一覧を取得できません。現在の同梱Python $Current のままにします。"
+        # 確認できていないのでスタンプは書かず、次回再試行する
+        Write-Host "最新版一覧を取得できません。現在の同梱Python $Current のままにし、次回起動時に再試行します。"
     }
-    Set-Content -Path $StampFile -Value (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') -Encoding ASCII -ErrorAction SilentlyContinue
 }
 
 & $PythonExe -c "import sqlite3, sys; print('Python', sys.version.split()[0], '/ sqlite', sqlite3.sqlite_version)"
