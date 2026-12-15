@@ -56,7 +56,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.13"
+VERSION = "0.9.14"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -4679,6 +4679,21 @@ class Store:
             (due_date or None, now_iso(), case_id),
             drop=lambda key: key[0] == "stats") > 0
 
+    def update_case_tags(self, case_id: int, tags) -> list[str] | None:
+        """Replace one case's tags (list-page tag dropdown).
+
+        Returns the saved tag list, or None when the case does not
+        exist.  The new-arrival flag is left alone, as with bulk
+        tagging: tagging is not reading."""
+        wanted = parse_tags(tags)
+        changed = self._write_small(
+            "UPDATE cases SET tags = ?, updated_at = ? WHERE id = ?",
+            (format_tags(wanted), now_iso(), case_id),
+            drop=lambda key: key[0] in ("all_tags", "tag_counts",
+                                         "tag_status_counts", "tag_ids")
+            or (key[0] == "count" and len(key) > 11 and key[11]))
+        return wanted if changed else None
+
     def bulk_update_status(self, case_ids: list[int], status: str) -> int:
         if status not in STATUSES or not case_ids:
             return 0
@@ -5412,6 +5427,17 @@ input.row-due{padding:2px 4px;font-size:13px}
 .due-view{display:inline-block;min-width:92px;min-height:1.2em;cursor:pointer}
 .due-view:hover{background:#eef2f8}
 button.due-clear{padding:2px 8px;font-size:12px;margin-left:4px}
+td.col-title{cursor:pointer}
+td.col-title:hover{background:#eef2f8}
+.tag-menu{position:absolute;z-index:30;background:#fff;border:1px solid #b9c4d6;
+ border-radius:6px;box-shadow:0 4px 16px rgba(0,0,0,.18);padding:10px 12px;
+ min-width:220px;max-width:min(320px,90vw)}
+.tag-menu .tag-menu-list{max-height:240px;overflow:auto;margin-bottom:8px}
+.tag-menu label{display:block;padding:3px 2px;cursor:pointer}
+.tag-menu label:hover{background:#eef2f8}
+.tag-menu .tag-menu-new{display:flex;gap:6px}
+.tag-menu .tag-menu-new input{flex:1;min-width:0;padding:4px 6px;font-size:13px}
+.tag-menu .tag-menu-new button{padding:4px 10px;font-size:13px}
 form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
 label{font-size:13px;color:#3c4657}
 td.date,th.date{white-space:nowrap;min-width:115px}
@@ -6264,17 +6290,23 @@ def make_handler(app: App):
                     for key in columns)
                 row_class = " class='done'" if case["status"] == "完了" else ""
                 shown_title, title_tip = case_title(case, title_mode)
+                case_tags = parse_tags(case["tags"])
                 tag_badges = " ".join(
                     f"<a class='badge' href='/?tag={urllib.parse.quote(t)}'>"
-                    f"{esc(t)}</a>" for t in parse_tags(case["tags"]))
+                    f"{esc(t)}</a>" for t in case_tags)
+                tags_json = esc(json.dumps(case_tags, ensure_ascii=False))
                 rows.append(
                     f"<tr{row_class}><td><input type='checkbox' name='case_id' "
                     f"value='{case['id']}'></td>"
-                    f"<td class='col-title'><a href='/case/{case['id']}{date_q}' "
+                    f"<td class='col-title' data-case-id='{case['id']}' "
+                    f"data-tags='{tags_json}' "
+                    f"title='空白部分のクリックでタグを編集'>"
+                    f"<a href='/case/{case['id']}{date_q}' "
                     f"title='{esc(title_tip)}'><strong>"
                     f"{esc(shown_title)}</strong></a>"
+                    f"<span class='tag-badges'>"
                     + (f"<br>{tag_badges}" if tag_badges else "")
-                    + f"</td>{tds}</tr>")
+                    + f"</span></td>{tds}</tr>")
             def header_cell(key):
                 if key == "due":
                     return f"<th class='date col-due'>{LIST_COLUMNS[key]}</th>"
@@ -6316,6 +6348,10 @@ def make_handler(app: App):
                 for t in all_tags)
             bulk_tag_options = "<option value=''>既存タグから選択</option>" + "".join(
                 f"<option value='{esc(t)}'>{esc(t)}</option>" for t in all_tags)
+            # One shared tag menu for every row; the known tags ride
+            # along once instead of as checkboxes in each row.
+            all_tags_json = json.dumps(
+                all_tags, ensure_ascii=False).replace("</", "<\\/")
             current_status_options = "<option value=''>現在のステータス問わず</option>" + "".join(
                 f"<option value='{s}'>現在「{s}」のみ</option>" for s in STATUSES)
 
@@ -6476,6 +6512,14 @@ def make_handler(app: App):
 {''.join(rows) if rows else f'<tr><td colspan="{colspan}">案件がありません。メールソースを追加してスキャンしてください。</td></tr>'}
 </table>
 </form>
+<div id="tag-menu" class="tag-menu" hidden>
+ <div class="small" style="margin-bottom:6px">タグを付ける (チェックで保存)</div>
+ <div class="tag-menu-list"></div>
+ <div class="tag-menu-new">
+  <input type="text" class="tag-menu-input" placeholder="新しいタグ" autocomplete="off">
+  <button type="button" class="sub tag-menu-add">追加</button>
+ </div>
+</div>
 <p>{pager}</p>
 <div class="card"><h3 style="margin-top:0">日付でステータスを一括変更</h3>
 <form method="post" action="/cases/bulk-status-by-date"
@@ -6599,6 +6643,170 @@ async function clearNewBadge(button, caseId){{
     alert('新着表示を消せませんでした');
   }}
 }}
+// Clicking the blank part of a title cell opens a tag dropdown for
+// that case, like clicking the due date edits it.  The subject and
+// tag links inside the cell keep navigating as before.
+const knownTags = {all_tags_json};
+const tagMenu = document.getElementById('tag-menu');
+let tagMenuCell = null;
+let tagMenuSaving = false;
+function closeTagMenu(){{
+  tagMenu.hidden = true;
+  tagMenuCell = null;
+}}
+function renderTagMenuList(){{
+  const current = JSON.parse(tagMenuCell.dataset.tags || '[]');
+  const names = knownTags.slice();
+  current.forEach(function(tag){{
+    if (!names.includes(tag)) names.push(tag);
+  }});
+  const list = tagMenu.querySelector('.tag-menu-list');
+  const scroll = list.scrollTop;
+  list.textContent = '';
+  if (!names.length) {{
+    const note = document.createElement('div');
+    note.className = 'small';
+    note.textContent = '既存のタグはまだありません';
+    list.appendChild(note);
+  }}
+  names.forEach(function(tag){{
+    const label = document.createElement('label');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.value = tag;
+    box.checked = current.includes(tag);
+    box.addEventListener('change', function(){{ saveTagMenu(box); }});
+    label.appendChild(box);
+    label.appendChild(document.createTextNode(' ' + tag));
+    list.appendChild(label);
+  }});
+  list.scrollTop = scroll;
+}}
+function renderTagBadges(cell, tags){{
+  cell.dataset.tags = JSON.stringify(tags);
+  const holder = cell.querySelector('.tag-badges');
+  holder.textContent = '';
+  if (tags.length) {{
+    holder.appendChild(document.createElement('br'));
+    tags.forEach(function(tag, index){{
+      if (index) holder.appendChild(document.createTextNode(' '));
+      const link = document.createElement('a');
+      link.className = 'badge';
+      link.href = '/?tag=' + encodeURIComponent(tag);
+      link.textContent = tag;
+      holder.appendChild(link);
+    }});
+  }}
+  const row = cell.closest('tr');
+  const tagsCell = row ? row.querySelector('td.col-tags') : null;
+  if (tagsCell) tagsCell.textContent = tags.join(', ');
+}}
+async function saveTagMenu(changedBox){{
+  if (!tagMenuCell || tagMenuSaving) return;
+  const cell = tagMenuCell;
+  const desired = Array.from(
+    tagMenu.querySelectorAll('.tag-menu-list input:checked')
+  ).map(function(box){{ return box.value; }});
+  const body = new URLSearchParams();
+  body.set('csrf',
+    document.querySelector('input[name=csrf]').value);
+  desired.forEach(function(tag){{ body.append('tag', tag); }});
+  tagMenuSaving = true;
+  tagMenu.querySelectorAll('input, button').forEach(function(el){{
+    el.disabled = true;
+  }});
+  try {{
+    const response = await fetch(
+      '/cases/' + cell.dataset.caseId + '/tags',
+      {{method: 'POST', body: body}});
+    if (!response.ok) throw new Error(response.status);
+    const saved = (await response.json()).tags || [];
+    saved.forEach(function(tag){{
+      if (!knownTags.includes(tag)) knownTags.push(tag);
+    }});
+    knownTags.sort();
+    renderTagBadges(cell, saved);
+    if (tagMenuCell === cell) renderTagMenuList();
+  }} catch (e) {{
+    if (changedBox) changedBox.checked = !changedBox.checked;
+    if (tagMenuCell === cell) renderTagMenuList();
+    alert('タグの変更に失敗しました');
+  }} finally {{
+    tagMenuSaving = false;
+    tagMenu.querySelectorAll('input, button').forEach(function(el){{
+      el.disabled = false;
+    }});
+  }}
+}}
+async function addTagFromMenu(){{
+  if (!tagMenuCell || tagMenuSaving) return;
+  const input = tagMenu.querySelector('.tag-menu-input');
+  const added = input.value.split(/[,、;；]/)
+    .map(function(tag){{ return tag.trim(); }})
+    .filter(function(tag){{ return tag; }});
+  if (!added.length) return;
+  const current = JSON.parse(tagMenuCell.dataset.tags || '[]');
+  added.forEach(function(tag){{
+    if (!current.includes(tag)) current.push(tag);
+    if (!knownTags.includes(tag)) knownTags.push(tag);
+  }});
+  knownTags.sort();
+  renderTagMenuList();
+  tagMenu.querySelectorAll('.tag-menu-list input').forEach(
+    function(box){{ box.checked = current.includes(box.value); }});
+  await saveTagMenu(null);
+  if (JSON.parse(tagMenuCell.dataset.tags || '[]')
+        .some(function(tag){{ return added.includes(tag); }})) {{
+    input.value = '';
+  }}
+  input.focus();
+}}
+function openTagMenu(cell){{
+  if (tagMenuCell === cell && !tagMenu.hidden) {{
+    closeTagMenu();
+    return;
+  }}
+  tagMenuCell = cell;
+  tagMenu.querySelector('.tag-menu-input').value = '';
+  renderTagMenuList();
+  tagMenu.hidden = false;
+  const rect = cell.getBoundingClientRect();
+  const width = tagMenu.offsetWidth;
+  tagMenu.style.left = Math.max(8, Math.min(
+    rect.left + window.scrollX,
+    window.scrollX + document.documentElement.clientWidth - width - 8
+  )) + 'px';
+  const height = tagMenu.offsetHeight;
+  tagMenu.style.top = (rect.bottom + height + 8 > window.innerHeight
+      && rect.top > height
+    ? rect.top + window.scrollY - height - 4
+    : rect.bottom + window.scrollY + 4) + 'px';
+}}
+document.querySelectorAll('td.col-title').forEach(function(cell){{
+  cell.addEventListener('click', function(event){{
+    if (event.target.closest(
+        'a, button, input, select, textarea, label')) return;
+    openTagMenu(cell);
+  }});
+}});
+tagMenu.querySelector('.tag-menu-add').addEventListener(
+  'click', addTagFromMenu);
+tagMenu.querySelector('.tag-menu-input').addEventListener(
+  'keydown', function(event){{
+    if (event.key === 'Enter') {{
+      event.preventDefault();
+      addTagFromMenu();
+    }}
+  }});
+document.addEventListener('click', function(event){{
+  if (tagMenu.hidden) return;
+  if (tagMenu.contains(event.target)) return;
+  if (event.target.closest('td.col-title')) return;
+  closeTagMenu();
+}});
+document.addEventListener('keydown', function(event){{
+  if (event.key === 'Escape') closeTagMenu();
+}});
 async function pollScan(){{
   try {{
     const r = await fetch('/api/scan-status'); const s = await r.json();
@@ -7369,6 +7577,22 @@ CIDR表記(例: 192.168.1.0/24)も使えます。追加・削除のうち、外�
             elif re.fullmatch(r"/cases/\d+/clear-new", path):
                 store.clear_new_flag(int(path.split("/")[2]))
                 self.send_html("ok")
+            elif re.fullmatch(r"/cases/\d+/tags", path):
+                case_id = int(path.split("/")[2])
+                saved = store.update_case_tags(
+                    case_id,
+                    multi.get("tag", []) + [form.get("new_tags", "")])
+                if saved is None:
+                    self.send_html("not found", status=404)
+                else:
+                    data = json.dumps({"tags": saved},
+                                      ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header(
+                        "Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
             elif re.fullmatch(r"/cases/\d+/status", path):
                 case_id = int(path.split("/")[2])
                 store.bulk_update_status(
