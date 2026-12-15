@@ -2635,6 +2635,9 @@ class TrayStateTest(unittest.TestCase):
     def tearDown(self):
         mcm._tray_state["set_ready"] = None
         mcm._tray_state["ready"] = False
+        mcm._tray_balloon["show"] = None
+        mcm._tray_balloon["pending"] = []
+        mcm._tray_balloon["shown_at"] = 0.0
 
     def test_tray_set_ready_without_tray_is_noop(self):
         mcm.tray_set_ready()  # no tray registered: must not raise
@@ -2651,6 +2654,34 @@ class TrayStateTest(unittest.TestCase):
             raise RuntimeError("tray gone")
         mcm._tray_state["set_ready"] = boom
         mcm.tray_set_ready()  # must not raise
+
+    def test_tray_balloon_before_registration_is_queued(self):
+        mcm.tray_balloon("Mail Case Manager", "起動しました")
+        shown = []
+        pending = mcm._register_tray_balloon(
+            lambda title, text: shown.append((title, text)))
+        self.assertEqual(pending,
+                         [("Mail Case Manager", "起動しました")])
+        self.assertEqual(mcm._tray_balloon["pending"], [])
+
+    def test_ready_balloon_waits_for_gap_after_starting(self):
+        shown = []
+        mcm._register_tray_balloon(
+            lambda title, text: shown.append(text))
+        mcm.tray_balloon("Mail Case Manager", "起動中です")
+        old_gap = mcm.TRAY_BALLOON_GAP_SECONDS
+        mcm.TRAY_BALLOON_GAP_SECONDS = 0.2
+        try:
+            mcm.tray_balloon("Mail Case Manager", "起動しました",
+                             wait_for_gap=True)
+            self.assertEqual(shown, ["起動中です"])
+            for _ in range(100):
+                if len(shown) == 2:
+                    break
+                time.sleep(0.05)
+        finally:
+            mcm.TRAY_BALLOON_GAP_SECONDS = old_gap
+        self.assertEqual(shown, ["起動中です", "起動しました"])
 
 
 class ScanStallTest(unittest.TestCase):
