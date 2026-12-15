@@ -1037,6 +1037,51 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertEqual(self.store.count_cases(tag="重要"), 0)
         self.assertEqual(self.store.all_tags(), [])
 
+    def test_clear_new_flag_by_condition(self):
+        mailbox, _inbox = self._mailbox_with([
+            make_mail("a1@example.jp", "請求書 1月分", "本文A"),
+            make_mail("b1@example.jp", "請求書 2月分", "本文B"),
+            make_mail("c1@example.jp", "見積書", "本文C"),
+        ])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        cases = {c["title"]: c for c in self.store.list_cases()}
+        with self.store.lock:
+            for title in ("請求書 1月分", "見積書"):
+                self.store.conn.execute(
+                    "UPDATE cases SET new_flag = 1 WHERE id = ?",
+                    (cases[title]["id"],))
+            self.store.conn.commit()
+        cond = mcm.cond_from_form({"subject": "請求書"})
+        # Preview counts: both invoices match, one of them is new.
+        self.assertEqual(
+            self.store.count_new_flag_by_condition(cond),
+            {"matched": 2, "new_cases": 1})
+        # Warm the aggregates so the cache refresh is exercised.
+        self.assertEqual(self.store.stats()["new_cases"], 2)
+        self.assertEqual(self.store.count_cases(only_new=True), 2)
+        changed = self.store.clear_new_flag_by_condition(cond)
+        self.assertEqual(changed, 1)
+        cases = {c["title"]: c for c in self.store.list_cases()}
+        self.assertEqual(cases["請求書 1月分"]["new_flag"], 0)
+        # A case outside the condition keeps its flag.
+        self.assertEqual(cases["見積書"]["new_flag"], 1)
+        self.assertEqual(self.store.stats()["new_cases"], 1)
+        self.assertEqual(self.store.count_cases(only_new=True), 1)
+        # Clearing again changes nothing.
+        self.assertEqual(
+            self.store.clear_new_flag_by_condition(cond), 0)
+        # Same limits as tag removal: no condition, and an
+        # exclude-only condition, are both refused.
+        with self.assertRaises(ValueError):
+            self.store.count_new_flag_by_condition(
+                mcm.cond_from_form({}))
+        with self.assertRaises(ValueError):
+            self.store.clear_new_flag_by_condition(
+                mcm.cond_from_form(
+                    {"subject": "請求書",
+                     "subject_match": "exclude"}))
+
     def test_date_range_boundaries_and_settings_cache(self):
         mailbox, _inbox = self._mailbox_with([
             # 2026-12-07 01:00 UTC.
@@ -1419,6 +1464,46 @@ class MailCaseManagerTest(unittest.TestCase):
             headers={"Content-Type": "application/x-www-form-urlencoded"})
         self.assertEqual(status, 303)
         self.assertEqual(self.store.get_setting("top_tags"), "新規")
+
+        # New-flag bulk clearing sits next to tag bulk removal:
+        # preview shows matched and new counts without clearing,
+        # then the execute step clears and reports the count.
+        self.assertIn("条件に合う案件の新着マークを一括削除", body)
+        self.assertIn("/cases/clear-new-by-condition/preview", body)
+        with self.store.lock:
+            self.store.conn.execute(
+                "UPDATE cases SET new_flag = 1 WHERE id = ?",
+                (case["id"],))
+            self.store.conn.commit()
+        form = urllib.parse.urlencode(
+            {"csrf": csrf, "subject": "HTTP依頼"})
+        status, _h, body = request(
+            "POST", "/cases/clear-new-by-condition/preview", body=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 200)
+        self.assertIn("条件に合う案件は 1 件", body)
+        self.assertIn("新着マークが付いているのは 1 件", body)
+        self.assertEqual(
+            self.store.get_case(case["id"])["new_flag"], 1)
+        status, headers, _b = request(
+            "POST", "/cases/clear-new-by-condition", body=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 303)
+        self.assertIn(
+            urllib.parse.quote("1 件の案件の新着マークを削除しました"),
+            headers.get("Location", ""))
+        self.assertEqual(
+            self.store.get_case(case["id"])["new_flag"], 0)
+        # An exclude-only condition is refused like tag removal.
+        form = urllib.parse.urlencode(
+            {"csrf": csrf, "subject": "HTTP依頼",
+             "subject_match": "exclude"})
+        status, headers, _b = request(
+            "POST", "/cases/clear-new-by-condition/preview", body=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 303)
+        self.assertIn(urllib.parse.quote("含まれない"),
+                      headers.get("Location", ""))
 
         # PDF attachment is served inline with nosniff.
         status, headers, _b = request(
