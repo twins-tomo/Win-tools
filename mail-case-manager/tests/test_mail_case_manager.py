@@ -1105,14 +1105,36 @@ class MailCaseManagerTest(unittest.TestCase):
         source = self.add("sylpheed", mailbox)
         self.store.scan_source(source)
         cases = sorted(self.store.list_cases(), key=lambda c: c["id"])
-        # Blank priority is settable from the list page.
-        self.assertTrue(
+        # Blank priority can no longer be set; a legacy blank row
+        # (written directly here) still merges without crashing.
+        self.assertFalse(
             self.store.update_case_priority(cases[0]["id"], ""))
+        with self.store.lock:
+            self.store.conn.execute(
+                "UPDATE cases SET priority = '' WHERE id = ?",
+                (cases[0]["id"],))
+            self.store.conn.commit()
         self.assertTrue(
             self.store.update_case_priority(cases[1]["id"], "低"))
         merged_id = self.store.merge_cases([c["id"] for c in cases])
         self.assertEqual(self.store.get_case(merged_id)["priority"], "低")
         self.assertEqual(len(self.store.case_messages(merged_id)), 2)
+
+    def test_list_page_cached_until_write(self):
+        mailbox, _inbox = self._mailbox_with([
+            make_mail("c1@example.jp", "依頼C", "本文C"),
+        ])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        first = self.store.list_cases()
+        self.assertEqual(len(first), 1)
+        self.assertTrue(any(k[0] == "list"
+                            for k in self.store._agg_cache))
+        # A small row update drops the cached page, so the next
+        # list shows the new priority instead of the stale row.
+        self.assertTrue(
+            self.store.update_case_priority(first[0]["id"], "高"))
+        self.assertEqual(self.store.list_cases()[0]["priority"], "高")
 
     def test_merge_failure_rolls_back(self):
         mailbox, _inbox = self._mailbox_with([
@@ -1356,6 +1378,47 @@ class MailCaseManagerTest(unittest.TestCase):
             "POST", "/cases/999999/tags", body=form,
             headers={"Content-Type": "application/x-www-form-urlencoded"})
         self.assertEqual(status, 404)
+
+        # Priority has no blank option; a legacy blank priority is
+        # shown as 中.  The whole due cell is clickable, the date
+        # note is plain, and top tags show the tag name only.
+        with self.store.lock:
+            self.store.conn.execute(
+                "UPDATE cases SET priority = '' WHERE id = ?",
+                (case["id"],))
+            self.store.conn.commit()
+        self.store.set_setting("top_tags", "重要")
+        status, _h, body = request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertNotIn(
+            "row-priority row-field' onfocus=\"this.dataset.prev="
+            "this.value\" onchange=\"updateRowField(this, "
+            f"{case['id']}, 'priority')\"><option value=''>", body)
+        self.assertIn("data-value='中'", body)
+        self.assertIn("<option value='中' selected>中</option>", body)
+        self.assertIn("td.col-due{cursor:pointer}", body)
+        self.assertIn("querySelectorAll('td.col-due')", body)
+        self.assertIn("日付は片方だけの指定でも構いません。"
+                      "両方空欄なら日付で絞り込みません", body)
+        self.assertNotIn("どちらか一方だけでも", body)
+        self.assertIn("class='badge top-tag'", body)
+        self.assertNotIn("未対応 1 件", body)
+        self.assertIn("placeholder=\"検索語 (-語で除外)\"", body)
+        # Tags page offers a dropdown for top tags as well as the
+        # checkboxes and the new-tag input, and saving through the
+        # dropdown adds the tag.
+        status, _h, body = request("GET", "/tags")
+        self.assertEqual(status, 200)
+        self.assertIn('name="top_tag_select"', body)
+        self.assertIn("ドロップダウンから追加", body)
+        self.assertIn("タグ名だけ表示します", body)
+        form = urllib.parse.urlencode(
+            {"csrf": csrf, "top_tag_select": "新規"})
+        status, _h, _b = request(
+            "POST", "/tags/top", body=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 303)
+        self.assertEqual(self.store.get_setting("top_tags"), "新規")
 
         # PDF attachment is served inline with nosniff.
         status, headers, _b = request(
@@ -1954,8 +2017,7 @@ class PrewarmTest(unittest.TestCase):
             keys = {("stats", today.isoformat()),
                     ("count", "", "", 0, "", False, False, "all",
                      False, date_from, today.isoformat(), ""),
-                    ("all_tags",),
-                    ("tag_status_counts", ("仕事",))}
+                    ("all_tags",)}
             self.assertTrue(keys <= set(store._agg_cache))
             self.assertEqual(store.stats()["messages"], 1)
             self.assertEqual(store.count_cases(
@@ -2399,6 +2461,87 @@ class AdvancedSearchExactTest(unittest.TestCase):
         self.assertTrue(self.store._cond_matches(legacy, values, []))
         values["subject"] = "1月分 請求書"
         self.assertFalse(self.store._cond_matches(legacy, values, []))
+
+
+class ExcludeSearchTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        mailbox = self.root / "sylpheed"
+        inbox = mailbox / "inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "1").write_bytes(make_mail(
+            "x1@example.jp", "請求書の送付", "請求金額は100円です",
+            date="Mon, 7 Dec 2026 10:00:00 +0900"))
+        (inbox / "2").write_bytes(make_mail(
+            "x2@example.jp", "請求書と見積書", "見積金額は200円です",
+            date="Tue, 8 Dec 2026 10:00:00 +0900"))
+        (inbox / "3").write_bytes(make_mail(
+            "x3@example.jp", "会議の案内", "来週の会議です",
+            date="Wed, 9 Dec 2026 10:00:00 +0900"))
+        self.store = mcm.Store(self.root / "data", background_delay=0)
+        source = self.store.get_source(self.store.add_source(
+            "sylpheed", "sylpheed", str(mailbox)))
+        self.store.scan_source(source)
+
+    def tearDown(self):
+        self.store.conn.close()
+        self.tmp.cleanup()
+
+    def titles(self, cond):
+        return sorted(r["title"] for r in self.store.search_cases(cond))
+
+    def test_advanced_exclude_field(self):
+        # Subject contains 請求書, body does not contain 見積.
+        self.assertEqual(
+            self.titles({"subject": "請求書",
+                         "body": "見積", "body_match": "exclude"}),
+            ["請求書の送付"])
+        # Exclude alone is allowed in advanced search.
+        self.assertEqual(
+            self.titles({"subject": "請求書",
+                         "subject_match": "exclude"}),
+            ["会議の案内"])
+
+    def test_advanced_exclude_multi_term(self):
+        # どれか一致 + 含まれない: neither term may be present.
+        self.assertEqual(
+            self.titles({"keyword": "請求書",
+                         "body": "見積 会議",
+                         "body_match": "exclude",
+                         "body_terms_joiner": "OR",
+                         "multi_terms": True}),
+            ["請求書の送付"])
+
+    def test_exclude_only_rule_is_refused(self):
+        with self.assertRaises(ValueError):
+            mcm.validate_cond({"body": "見積",
+                               "body_match": "exclude"})
+        # With a positive condition it is accepted, and the rule
+        # matcher mirrors the search semantics.
+        cond = {"subject": "請求書", "body": "見積",
+                "body_match": "exclude", "joiner": "AND"}
+        mcm.validate_cond(cond)
+        values = {"subject": "請求書の送付", "sender": "",
+                  "recipients": "", "body": "請求金額は100円です"}
+        self.assertTrue(
+            mcm.Store._cond_matches(cond, values, []))
+        values["body"] = "見積金額は200円です"
+        self.assertFalse(
+            mcm.Store._cond_matches(cond, values, []))
+        self.assertIn("含まれない", mcm.cond_summary(cond))
+
+    def test_top_search_minus_term(self):
+        rows = self.store.list_cases(query="請求書 -見積書")
+        self.assertEqual([r["title"] for r in rows], ["請求書の送付"])
+        self.assertEqual(
+            self.store.count_cases(query="請求書 -見積書"), 1)
+        # Short excluded term is verified exactly.
+        rows = self.store.list_cases(query="請求 -見積")
+        self.assertEqual([r["title"] for r in rows], ["請求書の送付"])
+        # Exclusion only: newest mail without the term.
+        rows = self.store.list_cases(query="-請求書")
+        self.assertEqual([r["title"] for r in rows], ["会議の案内"])
 
 
 class ShutdownGuardTest(unittest.TestCase):
