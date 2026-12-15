@@ -348,8 +348,11 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertGreater(changed, 0)
         remaining = self.store.count_cases(status="未対応")
         self.assertEqual(remaining, 25 - 3 - changed)
-        # No date given -> no-op.
-        self.assertEqual(self.store.bulk_update_status_by_date("完了"), 0)
+        # No date given -> every case (the screen shows the
+        # target count before executing).
+        self.assertEqual(
+            self.store.bulk_update_status_by_date("完了"), 25)
+        self.assertEqual(self.store.count_cases(status="未対応"), 0)
         # Settings persist.
         self.store.set_setting("page_size", "50")
         self.assertEqual(self.store.get_setting("page_size"), "50")
@@ -609,7 +612,11 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertEqual(result["missing_locations"], 0)
 
     def test_failed_scan_does_not_advance_quick_scan_basis(self):
+        # Registered while present, then disconnected: adding
+        # a nonexistent path is refused up front now.
+        (self.root / "missing-mailbox").mkdir()
         source = self.add("sylpheed", self.root / "missing-mailbox")
+        (self.root / "missing-mailbox").rmdir()
         result = self.store.scan_source(source)
         self.assertTrue(result["errors"])
         self.assertIsNone(self.store.get_source(source.id).last_scan_at)
@@ -641,7 +648,9 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertIn("未実施", html)
 
     def test_errored_scan_record_shows_error(self):
+        (self.root / "missing-mailbox").mkdir()
         source = self.add("sylpheed", self.root / "missing-mailbox")
+        (self.root / "missing-mailbox").rmdir()
         result = self.store.scan_source(source, quick=True)
         self.assertTrue(result["errors"])
         source = self.store.get_source(source.id)
@@ -1112,7 +1121,7 @@ class MailCaseManagerTest(unittest.TestCase):
         # Preview counts: both invoices match, one of them is new.
         self.assertEqual(
             self.store.count_new_flag_by_condition(cond),
-            {"matched": 2, "new_cases": 1})
+            {"matched": 2, "new_cases": 1, "truncated": False})
         # Warm the aggregates so the cache refresh is exercised.
         self.assertEqual(self.store.stats()["new_cases"], 2)
         self.assertEqual(self.store.count_cases(only_new=True), 2)
@@ -1138,6 +1147,68 @@ class MailCaseManagerTest(unittest.TestCase):
                     {"subject": "請求書",
                      "subject_match": "exclude"}))
 
+    def test_to_cc_condition_and_period_bulk(self):
+        mailbox, _inbox = self._mailbox_with([
+            # Latest mail in 2025-03, To is the target.
+            make_mail("p1@example.jp", "旧案件", "本文",
+                      date="Mon, 10 Mar 2025 10:00:00 +0900",
+                      to="target@example.jp",
+                      cc="other@example.jp"),
+            # Target only in Cc.
+            make_mail("p2@example.jp", "Cc案件", "本文",
+                      date="Tue, 11 Mar 2025 10:00:00 +0900",
+                      to="other@example.jp",
+                      cc="target@example.jp"),
+            # Mail in the period but a newer latest mail after
+            # it: period operations must not include this case.
+            make_mail("p3@example.jp", "継続案件", "本文",
+                      date="Wed, 12 Mar 2025 10:00:00 +0900",
+                      to="target@example.jp"),
+            make_mail("p4@example.jp", "Re: 継続案件", "本文",
+                      references=["p3@example.jp"],
+                      date="Mon, 7 Apr 2025 10:00:00 +0900",
+                      to="target@example.jp"),
+        ])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        # A To condition matches To only, not Cc, even though
+        # FTS narrowing goes through the combined recipients
+        # column; the date limit applies to the matching mail.
+        cond = mcm.cond_from_form({"to": "target@example.jp"})
+        self.assertEqual(
+            self.store.count_new_flag_by_condition(
+                cond, date_to="2025-03-31"),
+            {"matched": 2, "new_cases": 1, "truncated": False})
+        cond = mcm.cond_from_form({"cc": "target@example.jp"})
+        self.assertEqual(
+            self.store.count_new_flag_by_condition(
+                cond, date_to="2025-03-31")["matched"], 1)
+        # Period counts use the latest message date: the
+        # continuing case is outside, both dates empty is all.
+        with self.store.lock:
+            self.store.conn.execute(
+                "UPDATE cases SET new_flag = 1")
+            self.store.conn.commit()
+        self.assertEqual(
+            self.store.count_cases_by_period(
+                "", "2025-03-31", "", "完了"),
+            {"matched": 2, "new_cases": 2, "status_cases": 2})
+        self.assertEqual(
+            self.store.count_cases_by_period("", "", "", "完了"),
+            {"matched": 3, "new_cases": 3, "status_cases": 3})
+        # Clearing new flags by period touches only the period.
+        self.assertEqual(
+            self.store.clear_new_flag_by_period("", "2025-03-31"), 2)
+        self.assertEqual(self.store.stats()["new_cases"], 1)
+        # Completing by period likewise, and also clears new.
+        self.assertEqual(
+            self.store.bulk_update_status_by_date(
+                "完了", date_to="2025-03-31"), 2)
+        self.assertEqual(
+            self.store.count_cases(status="完了"), 2)
+        self.assertEqual(
+            self.store.count_cases(status="未対応"), 1)
+
     def test_date_range_boundaries_and_settings_cache(self):
         mailbox, _inbox = self._mailbox_with([
             # 2026-12-07 01:00 UTC.
@@ -1146,17 +1217,33 @@ class MailCaseManagerTest(unittest.TestCase):
         ])
         source = self.add("sylpheed", mailbox)
         self.store.scan_source(source)
-        # A day of slack on both ends, as before.
+        # Local calendar date, no slack: the mail's local day
+        # matches, the days around it do not, in count, list,
+        # advanced search, and period bulk alike.
+        from datetime import timedelta
+        message = self.store.case_messages(
+            self.store.list_cases()[0]["id"])[0]
+        local_day = datetime.fromisoformat(
+            message["date_iso"]).astimezone().date()
+        day = local_day.isoformat()
+        before = (local_day - timedelta(days=1)).isoformat()
+        after = (local_day + timedelta(days=1)).isoformat()
         self.assertEqual(self.store.count_cases(
-            date_from="2026-12-08", date_to="2026-12-08"), 1)
+            date_from=day, date_to=day), 1)
         self.assertEqual(self.store.count_cases(
-            date_from="2026-12-09"), 0)
+            date_from=after), 0)
         self.assertEqual(self.store.count_cases(
-            date_to="2026-12-05"), 0)
-        self.assertEqual(self.store.count_cases(
-            date_to="2026-12-06"), 1)
+            date_to=before), 0)
         self.assertEqual(len(self.store.list_cases(
-            date_from="2026-12-08", date_to="2026-12-08")), 1)
+            date_from=day, date_to=day)), 1)
+        self.assertEqual(len(self.store.search_cases(
+            {"date_from": day, "date_to": day})), 1)
+        self.assertEqual(self.store.search_cases(
+            {"date_from": after}), [])
+        self.assertEqual(
+            self.store.count_cases_by_period(day, day)["matched"], 1)
+        self.assertEqual(
+            self.store.count_cases_by_period(after, "")["matched"], 0)
         # Unparseable bounds match nothing, as before.
         self.assertEqual(self.store.count_cases(date_from="x"), 0)
         self.assertEqual(self.store.list_cases(date_from="x"), [])
@@ -1564,12 +1651,45 @@ class MailCaseManagerTest(unittest.TestCase):
         form = urllib.parse.urlencode(
             {"csrf": csrf, "subject": "HTTP依頼",
              "subject_match": "exclude"})
-        status, headers, _b = request(
+        status, headers, body = request(
             "POST", "/cases/clear-new-by-condition/preview", body=form,
             headers={"Content-Type": "application/x-www-form-urlencoded"})
+        # The error re-renders the tags page with the typed
+        # condition intact instead of redirecting it away.
+        self.assertEqual(status, 200)
+        self.assertIn("含まれない", body)
+        self.assertIn('value="HTTP依頼"', body)
+
+        # Period bulk operations: the top page card leads to a
+        # count preview, and both executing forms are offered
+        # there.  Both dates empty means every case.
+        status, _h, body = request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("期間で一括操作", body)
+        self.assertIn("/cases/bulk-by-period/preview", body)
+        self.assertIn("最新メール日が期間内の案件が対象です", body)
+        with self.store.lock:
+            self.store.conn.execute(
+                "UPDATE cases SET new_flag = 1 WHERE id = ?",
+                (case["id"],))
+            self.store.conn.commit()
+        form = urllib.parse.urlencode(
+            {"csrf": csrf, "status": "完了"})
+        status, _h, body = request(
+            "POST", "/cases/bulk-by-period/preview", body=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 200)
+        self.assertIn("対象の案件は 1 件です", body)
+        self.assertIn("新着マークが", body)
+        self.assertIn("/cases/clear-new-by-period", body)
+        self.assertEqual(
+            self.store.get_case(case["id"])["new_flag"], 1)
+        status, headers, _b = request(
+            "POST", "/cases/clear-new-by-period", body=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
         self.assertEqual(status, 303)
-        self.assertIn(urllib.parse.quote("含まれない"),
-                      headers.get("Location", ""))
+        self.assertEqual(
+            self.store.get_case(case["id"])["new_flag"], 0)
 
         # PDF attachment is served inline with nosniff.
         status, headers, _b = request(
@@ -2816,7 +2936,8 @@ class ShutdownGuardTest(unittest.TestCase):
                 conn.close()
 
         busy_msg = urllib.parse.quote(
-            "スキャンまたは最適化の実行中です。終わってから実行してください")
+            "スキャン、最適化、または一括操作の実行中です。"
+            "終わってから実行してください")
         # While a scan is running, both buttons report busy instead of
         # silently returning.
         self.app.scan_state["running"] = True
@@ -3084,22 +3205,36 @@ class ScanStallTest(unittest.TestCase):
 
     def test_background_write_pauses_during_scan(self):
         self.store._scan_active = 1
-        conn = sqlite3.connect(str(self.store.db_path))
-        conn.isolation_level = None
         done = []
-        thread = threading.Thread(
-            target=lambda: done.append(self.store._run_background_write(
-                conn, lambda: conn.execute(
-                    "UPDATE settings SET value = value "
-                    "WHERE key = 'accent'"))),
-            daemon=True)
+        errors = []
+
+        def run():
+            # The connection must be created in the thread
+            # that uses it.  Creating it in the main thread
+            # made this test pass while the worker died with
+            # a ProgrammingError that nobody asserted on.
+            conn = sqlite3.connect(str(self.store.db_path))
+            conn.isolation_level = None
+            try:
+                done.append(self.store._run_background_write(
+                    conn, lambda: conn.execute(
+                        "UPDATE settings SET value = value "
+                        "WHERE key = 'accent'")))
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                conn.close()
+
+        thread = threading.Thread(target=run, daemon=True)
         thread.start()
         time.sleep(0.7)
         self.assertEqual(done, [])
+        self.assertEqual(errors, [])
         self.store._scan_active = 0
         thread.join(timeout=10)
         self.assertFalse(thread.is_alive())
-        conn.close()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(done), 1)
 
     def test_scan_status_elapsed_keeps_moving(self):
         app = mcm.App(self.store)
@@ -3132,6 +3267,1916 @@ class ScanStallTest(unittest.TestCase):
         text = mcm._decode_iso2022_lenient(body)
         self.assertEqual(len(text), 200000)
         self.assertLess(time.monotonic() - started, 2.0)
+
+
+
+class PriorityOneFixTest(unittest.TestCase):
+    """Source/folder filter shape, unreadable-scan safety,
+    scan/optimization exclusivity, original verification, and
+    regex safety."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = mcm.Store(self.root / "data")
+
+    def tearDown(self):
+        self.store.conn.close()
+        self.tmp.cleanup()
+
+    def add(self, type_, path, name=""):
+        source_id = self.store.add_source(name or type_, type_, str(path))
+        return self.store.get_source(source_id)
+
+    def mailbox_with(self, name, mails):
+        inbox = self.root / name / "inbox"
+        inbox.mkdir(parents=True)
+        for i, (mid, subject, body) in enumerate(mails, 1):
+            (inbox / str(i)).write_bytes(make_mail(mid, subject, body))
+        return self.root / name
+
+    def test_source_and_folder_filter_nested_exists(self):
+        box_a = self.mailbox_with("a", [("a1@example.jp", "案件A", "本文A")])
+        box_b = self.mailbox_with("b", [("b1@example.jp", "案件B", "本文B")])
+        source_a = self.add("sylpheed", box_a, "A")
+        source_b = self.add("sylpheed", box_b, "B")
+        self.store.scan_source(source_a)
+        self.store.scan_source(source_b)
+        self.assertEqual(self.store.count_cases(source_id=source_a.id), 1)
+        self.assertEqual(
+            [c["title"] for c in self.store.list_cases(
+                source_id=source_b.id)], ["案件B"])
+        self.assertEqual(self.store.count_cases(folder="inbox"), 2)
+        self.assertEqual(self.store.count_cases(folder="ない"), 0)
+        # The join form was quadratic in cases x source locations;
+        # both filters stay pinned to the nested EXISTS form.
+        for kwargs in ({"source_id": source_a.id}, {"folder": "inbox"}):
+            where, _params, _trunc = self.store._case_where(
+                "", "", kwargs.get("source_id", 0),
+                kwargs.get("folder", ""), False, False)
+            self.assertIn("EXISTS (SELECT 1 FROM messages m "
+                          "WHERE m.case_id = c.id AND EXISTS", where)
+            self.assertNotIn("JOIN locations", where)
+        # A location judged missing no longer counts for its source.
+        (box_a / "inbox" / "1").unlink()
+        self.store.scan_source(source_a)
+        self.assertEqual(self.store.count_cases(source_id=source_a.id), 0)
+        self.assertEqual(self.store.count_cases(only_missing=True), 1)
+
+    def test_unreadable_subfolder_stops_missing_judgement(self):
+        box = self.mailbox_with("a", [("a1@example.jp", "案件A", "本文A")])
+        source = self.add("sylpheed", box)
+        self.store.scan_source(source)
+        real_walk = mcm.os.walk
+
+        def broken_walk(root, onerror=None):
+            # A subdirectory that cannot be listed: os.walk
+            # reports it through onerror and skips its contents.
+            if onerror is not None:
+                onerror(PermissionError(
+                    13, "Permission denied", str(box / "inbox")))
+            yield str(root), [], []
+
+        mcm.os.walk = broken_walk
+        try:
+            result = self.store.scan_source(source)
+        finally:
+            mcm.os.walk = real_walk
+        self.assertTrue(result["errors"])
+        self.assertEqual(result["missing_locations"], 0)
+        self.assertEqual(self.store.count_cases(only_missing=True), 0)
+        recorded = self.store.get_source(source.id)
+        self.assertIn("エラー", recorded.last_full_scan_result)
+        self.assertIn("欠落判定は行っていません",
+                      recorded.last_full_scan_result)
+
+    def test_empty_message_file_is_an_error_not_missing(self):
+        box = self.mailbox_with("a", [("a1@example.jp", "案件A", "本文A")])
+        source = self.add("sylpheed", box)
+        self.store.scan_source(source)
+        (box / "inbox" / "1").unlink()
+        (box / "inbox" / "2").write_bytes(b"")
+        result = self.store.scan_source(source)
+        self.assertTrue(any("空のファイル" in e
+                            for e in result["errors"]))
+        self.assertEqual(result["missing_locations"], 0)
+        self.assertEqual(self.store.count_cases(only_missing=True), 0)
+
+    def test_becky_missing_attachment_is_an_error(self):
+        inbox = self.root / "becky" / "work.mb" / "!!!!Inbox"
+        inbox.mkdir(parents=True)
+        message = "\r\n".join([
+            "From: Sender <sender@example.jp>",
+            "To: me@example.jp",
+            "Subject: Becky依頼",
+            "Date: Mon, 7 Dec 2026 10:00:00 +0900",
+            "Message-ID: <becky1@example.jp>",
+            'Content-Type: multipart/mixed; boundary="B"',
+            "",
+            "--B",
+            "Content-Type: text/plain; charset=utf-8",
+            "",
+            "本文です",
+            "--B",
+            'Content-Type: text/plain; name="file1.txt"',
+            "Content-Transfer-Encoding: base64",
+            "",
+            "X-Becky-Include: file1.txt",
+            "--B--",
+            ".",
+            "",
+        ])
+        (inbox / "abc.bmf").write_bytes(message.encode("utf-8"))
+        source = self.add("becky", self.root / "becky")
+        result = self.store.scan_source(source)
+        self.assertEqual(result["found"], 1)
+        self.assertTrue(any("添付ファイルを読めません" in e
+                            for e in result["errors"]))
+
+    def test_becky_truncated_segment_is_an_error(self):
+        inbox = self.root / "becky" / "work.mb" / "!!!!Inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "abc.bmf").write_bytes(
+            b"From: Sender <sender@example.jp>\r\n"
+            b"Subject: truncated\r\n"
+            b"Message-ID: <t1@example.jp>\r\n"
+            b"\r\n"
+            b"body without terminator\r\n")
+        source = self.add("becky", self.root / "becky")
+        result = self.store.scan_source(source)
+        self.assertEqual(result["found"], 0)
+        self.assertTrue(any("終端のないメール" in e
+                            for e in result["errors"]))
+
+    def test_thunderbird_non_mail_file_is_a_warning(self):
+        local = self.root / "tb" / "Mail" / "Local Folders"
+        local.mkdir(parents=True)
+        (local / "Inbox").write_bytes(
+            b"From - Mon Dec  7 10:00:00 2026\n"
+            + make_mail("tb1@example.jp", "案件", "本文"))
+        source = self.add("thunderbird", self.root / "tb")
+        self.store.scan_source(source)
+        # The mail goes away and a non-mail profile/cache file
+        # appears: the file is a warning in the scan result,
+        # and the missing judgement still runs.
+        (local / "Inbox").unlink()
+        (local / "cacheentry").write_bytes(b"junkjunkjunk")
+        result = self.store.scan_source(source)
+        self.assertEqual(result["errors"], [])
+        self.assertTrue(any("メールではないファイル" in w
+                            for w in result["warnings"]))
+        self.assertEqual(result["missing_locations"], 1)
+        self.assertEqual(self.store.count_cases(only_missing=True), 1)
+        recorded = self.store.get_source(source.id)
+        self.assertIn("警告", recorded.last_full_scan_result)
+        self.assertIn("メールではないファイル",
+                      recorded.last_full_scan_result)
+        self.assertNotIn("欠落判定は行っていません",
+                         recorded.last_full_scan_result)
+
+    def test_non_mail_file_in_maildir_is_a_warning(self):
+        cur = self.root / "tb" / "Mail" / "Local Folders" / "cur"
+        cur.mkdir(parents=True)
+        (cur / "cacheentry").write_bytes(b"\x00\x01binary")
+        source = self.add("thunderbird", self.root / "tb")
+        result = self.store.scan_source(source)
+        self.assertEqual(result["errors"], [])
+        self.assertTrue(any("メールではないファイル" in w
+                            for w in result["warnings"]))
+
+    def test_destructive_ops_refused_while_scanning(self):
+        box = self.mailbox_with("a", [("a1@example.jp", "案件A", "本文A"),
+                                      ("a2@example.jp", "案件B", "本文B")])
+        source = self.add("sylpheed", box)
+        self.store.scan_source(source)
+        case_ids = [int(c["id"]) for c in self.store.list_cases()]
+        cond = {"body": "本文", "multi_terms": True}
+        for busy in ("scan", "optimize"):
+            if busy == "scan":
+                self.store._scan_active = 1
+            else:
+                self.store._optimizing = True
+            try:
+                for call in (
+                        lambda: self.store.delete_missing_messages(),
+                        lambda: self.store.merge_cases(case_ids),
+                        lambda: self.store.split_case(case_ids[0]),
+                        lambda: self.store.delete_source(source.id),
+                        lambda: self.store.update_source(
+                            source.id, "x", str(box)),
+                        lambda: self.store.set_source_exclude_dirs(
+                            source.id, "trash"),
+                        lambda: self.store.remove_tags_by_condition(cond),
+                        lambda: self.store.clear_new_flag_by_condition(cond),
+                        lambda: self.store.apply_tag_rules_to_existing(),
+                        lambda: self.store.bulk_update_status_by_date(
+                            "完了"),
+                        lambda: self.store.clear_new_flag_by_period()):
+                    with self.assertRaises(mcm.BusyOperationError):
+                        call()
+            finally:
+                self.store._scan_active = 0
+                self.store._optimizing = False
+        # Nothing was deleted or merged by the refused calls.
+        self.assertEqual(self.store.count_cases(), 2)
+        self.assertIsNotNone(self.store.get_source(source.id))
+
+    def test_destructive_op_stops_automatic_scan(self):
+        box = self.mailbox_with("a", [("a1@example.jp", "案件A", "本文A")])
+        source = self.add("sylpheed", box)
+        self.store.scan_source(source)
+        basis = self.store.get_source(source.id).last_scan_at
+        (box / "inbox" / "2").write_bytes(
+            make_mail("a2@example.jp", "案件B", "本文B"))
+        app = mcm.App(self.store)
+        app._auto_scan_last = 0.0
+        entered = threading.Event()
+        release = threading.Event()
+        real_count = mcm.count_source_messages
+
+        def blocking_count(src, since=None):
+            entered.set()
+            release.wait(10)
+            return real_count(src, since=since)
+
+        mcm.count_source_messages = blocking_count
+        try:
+            self.assertTrue(app.start_scan(quick=True, automatic=True))
+            self.assertTrue(entered.wait(10))
+            outcome = {}
+
+            def operate():
+                try:
+                    outcome["result"] = \
+                        self.store.delete_missing_messages()
+                except BaseException as exc:  # reported below
+                    outcome["error"] = exc
+
+            worker = threading.Thread(target=operate)
+            worker.start()
+            # The operation reserves its claim and asks the
+            # automatic scan to stop, then waits for it.
+            deadline = time.time() + 10
+            while not self.store.exclusive_running():
+                self.assertLess(time.time(), deadline)
+                time.sleep(0.01)
+            self.assertTrue(worker.is_alive())
+            release.set()
+            worker.join(10)
+        finally:
+            release.set()
+            mcm.count_source_messages = real_count
+        self.assertFalse(worker.is_alive())
+        self.assertNotIn("error", outcome)
+        self.assertEqual(outcome["result"], (0, 0))
+        # The stopped scan imported nothing new, did not advance
+        # the quick-scan basis, and is reported as stopped, not
+        # as a failure.  The next periodic scan is a full
+        # interval after the stop.
+        self.assertEqual(self.store.count_cases(), 1)
+        recorded = self.store.get_source(source.id)
+        self.assertEqual(recorded.last_scan_at, basis)
+        self.assertIn("中止しました", recorded.last_quick_scan_result)
+        deadline = time.time() + 10
+        while app.scan_state["running"]:
+            self.assertLess(time.time(), deadline)
+            time.sleep(0.01)
+        self.assertTrue(app.scan_state["ok"])
+        self.assertIn("中止しました", app.scan_state["message"])
+        self.assertGreater(app._auto_scan_last, 0.0)
+
+    def test_destructive_op_refused_during_manual_scan_session(self):
+        session = self.store.begin_scan_session(automatic=False)
+        try:
+            with self.assertRaises(mcm.BusyOperationError):
+                self.store.delete_missing_messages()
+            self.assertFalse(session["cancel"].is_set())
+        finally:
+            self.store.end_scan_session(session)
+
+    def test_scan_and_optimize_refused_during_bulk_op(self):
+        box = self.mailbox_with("a", [("a1@example.jp", "案件A", "本文A")])
+        source = self.add("sylpheed", box)
+        with self.store._exclusive_operation():
+            with self.assertRaises(mcm.BusyOperationError):
+                self.store.scan_source(source)
+            with self.assertRaises(mcm.BackgroundWorkRunning):
+                self.store.optimize_db()
+
+    def test_busy_refusal_message_over_http(self):
+        box = self.mailbox_with("a", [("a1@example.jp", "案件A", "本文A")])
+        source = self.add("sylpheed", box)
+        self.store.scan_source(source)
+        app = mcm.App(self.store)
+        app.scan_state["running"] = True
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     mcm.make_handler(app))
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever,
+                         daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            body = urllib.parse.urlencode({"csrf": app.csrf})
+            conn.request(
+                "POST", "/messages/delete-missing", body=body,
+                headers={"Content-Type":
+                         "application/x-www-form-urlencoded"})
+            response = conn.getresponse()
+            response.read()
+            location = response.getheader("Location") or ""
+        finally:
+            conn.close()
+        self.assertEqual(response.status, 303)
+        self.assertIn(urllib.parse.quote("スキャン中はこの操作を"
+                                         "実行できません"), location)
+        self.assertEqual(self.store.count_cases(), 1)
+
+    def test_busy_refusal_not_applied_to_automatic_scan_over_http(self):
+        box = self.mailbox_with("a", [("a1@example.jp", "案件A", "本文A")])
+        source = self.add("sylpheed", box)
+        self.store.scan_source(source)
+        app = mcm.App(self.store)
+        # An automatic scan is running at the app layer; the
+        # operation is let through to the store, which stops
+        # the scan first (no store session here, so it simply
+        # proceeds).
+        app.scan_state["running"] = True
+        app.scan_state["automatic"] = True
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     mcm.make_handler(app))
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever,
+                         daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            body = urllib.parse.urlencode({"csrf": app.csrf})
+            conn.request(
+                "POST", "/messages/delete-missing", body=body,
+                headers={"Content-Type":
+                         "application/x-www-form-urlencoded"})
+            response = conn.getresponse()
+            response.read()
+            location = response.getheader("Location") or ""
+        finally:
+            conn.close()
+        self.assertEqual(response.status, 303)
+        self.assertNotIn(urllib.parse.quote("スキャン中はこの操作を"
+                                            "実行できません"), location)
+        self.assertEqual(self.store.count_cases(), 1)
+
+    def attachment_mail(self, mid, subject, body, payload):
+        boundary = "BOUNDARY"
+        return "\r\n".join([
+            "From: Sender <sender@example.jp>",
+            "To: me@example.jp",
+            f"Subject: {subject}",
+            "Date: Mon, 7 Dec 2026 10:00:00 +0900",
+            f"Message-ID: <{mid}>",
+            f'Content-Type: multipart/mixed; boundary="{boundary}"',
+            "",
+            f"--{boundary}",
+            "Content-Type: text/plain; charset=utf-8",
+            "",
+            body,
+            f"--{boundary}",
+            'Content-Type: text/plain; name="file.txt"',
+            "Content-Transfer-Encoding: base64",
+            'Content-Disposition: attachment; filename="file.txt"',
+            "",
+            base64.b64encode(payload).decode(),
+            f"--{boundary}--",
+            "",
+        ]).encode("utf-8")
+
+    def test_shifted_original_is_not_shown(self):
+        inbox = self.root / "a" / "inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "1").write_bytes(self.attachment_mail(
+            "a1@example.jp", "案件A", "本来の本文", "本来の添付".encode()))
+        source = self.add("sylpheed", self.root / "a")
+        self.store.scan_source(source)
+        case = self.store.list_cases()[0]
+        message = self.store.case_messages(int(case["id"]))[0]
+        message_id = int(message["id"])
+        self.assertEqual(
+            self.store.original_status(message_id)["status"], "matched")
+        # The file number is reused by a different mail.
+        (inbox / "1").write_bytes(self.attachment_mail(
+            "zz@example.jp", "別の案件", "別メールの本文",
+            "別メールの添付".encode()))
+        self.assertEqual(
+            self.store.original_status(message_id)["status"], "mismatch")
+        stored = dict(self.store.get_message(message_id))
+        locations = self.store.message_locations(message_id)
+        locator = json.loads(locations[0]["locator_json"])
+        self.assertIsNone(mcm.read_original_attachment(
+            locator, 0, stored=stored))
+        app = mcm.App(self.store)
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     mcm.make_handler(app))
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever,
+                         daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        def get(path):
+            conn = http.client.HTTPConnection("127.0.0.1", port,
+                                              timeout=10)
+            try:
+                conn.request("GET", path)
+                response = conn.getresponse()
+                return response.status, response.read().decode(
+                    "utf-8", "replace")
+            finally:
+                conn.close()
+
+        status, page = get(f"/case/{case['id']}")
+        self.assertEqual(status, 200)
+        self.assertIn("別のメールを指している", page)
+        self.assertIn("本来の本文", page)
+        self.assertNotIn("別メールの本文", page)
+        self.assertNotIn(f"/message/{message_id}/attachment/0", page)
+        status, _page = get(f"/message/{message_id}/attachment/0")
+        self.assertEqual(status, 404)
+        status, _page = get(f"/message/{message_id}/raw")
+        self.assertEqual(status, 404)
+
+    def test_other_location_that_matches_is_used(self):
+        inbox = self.root / "a" / "inbox"
+        inbox.mkdir(parents=True)
+        mail = self.attachment_mail(
+            "a1@example.jp", "案件A", "本来の本文", "本来の添付".encode())
+        (inbox / "1").write_bytes(mail)
+        source_a = self.add("sylpheed", self.root / "a", "A")
+        self.store.scan_source(source_a)
+        local = self.root / "tb" / "Mail" / "Local Folders"
+        local.mkdir(parents=True)
+        (local / "Inbox").write_bytes(
+            b"From - Mon Dec  7 10:00:00 2026\n" + mail + b"\n")
+        source_b = self.add("thunderbird", self.root / "tb", "B")
+        self.store.scan_source(source_b)
+        case = self.store.list_cases()[0]
+        message = self.store.case_messages(int(case["id"]))[0]
+        message_id = int(message["id"])
+        self.assertEqual(len(self.store.message_locations(message_id)), 2)
+        (inbox / "1").write_bytes(self.attachment_mail(
+            "zz@example.jp", "別の案件", "別メールの本文",
+            "別メールの添付".encode()))
+        original = self.store.original_status(message_id)
+        self.assertEqual(original["status"], "matched")
+        self.assertIn("本来の本文", original["parsed"].body_text)
+        stored = dict(self.store.get_message(message_id))
+        results = [mcm.read_original_attachment(
+            json.loads(loc["locator_json"]), 0, stored=stored)
+            for loc in self.store.message_locations(message_id)]
+        got = [r for r in results if r]
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0][2].decode("utf-8"), "本来の添付")
+
+    def test_dangerous_regex_refused_everywhere(self):
+        box = self.mailbox_with("a", [("a1@example.jp", "案件A", "本文A")])
+        source = self.add("sylpheed", box)
+        self.store.scan_source(source)
+        for pattern in (r"(a+)+$", r"(\w+\s?)*$", r"(a|aa)+",
+                        r".*.*x", r"a*a*", r"\w+\w+"):
+            with self.assertRaises(ValueError):
+                self.store.search_cases(
+                    {"body": pattern, "regex": True})
+            with self.assertRaises(ValueError):
+                self.store.list_cases(query=pattern, query_regex=True)
+            with self.assertRaises(ValueError):
+                self.store.add_tag_rule("x", "all", pattern, regex=True)
+            with self.assertRaises(ValueError):
+                mcm.validate_cond({"body": pattern, "regex": True})
+        for pattern in (r"請求|見積", r"@example\.com$",
+                        r"(請求|見積)+", r"(\d{4}-?)+", r"(foo|bar|baz)+"):
+            mcm.validate_regex_pattern(pattern)  # must not raise
+
+    def test_regex_required_literal_and_narrowing(self):
+        self.assertEqual(
+            mcm.regex_required_literal(r"invoice-\d+"), "invoice-")
+        self.assertEqual(
+            mcm.regex_required_literal(r"請求書(発行|再送)"), "請求書")
+        self.assertEqual(
+            mcm.regex_required_literal(r"@example\.com$"),
+            "@example.com")
+        self.assertEqual(mcm.regex_required_literal(r"\d{4}"), "")
+        box = self.mailbox_with("a", [
+            ("a1@example.jp", "請求", "請求書-123 を送ります"),
+            ("a2@example.jp", "見積", "見積書-456 を送ります")])
+        source = self.add("sylpheed", box)
+        self.store.scan_source(source)
+        rows = self.store.search_cases(
+            {"body": r"請求書-\d+", "regex": True})
+        self.assertEqual([r["title"] for r in rows], ["請求"])
+        cases = self.store.list_cases(
+            query=r"見積書-\d+", query_field="body", query_regex=True)
+        self.assertEqual([c["title"] for c in cases], ["見積"])
+
+    def test_regex_deadline_aborts_query(self):
+        box = self.mailbox_with("a", [("a1@example.jp", "案件A", "本文1234")])
+        source = self.add("sylpheed", box)
+        self.store.scan_source(source)
+        self.store.regex_timeout = 0.0
+        with self.assertRaises(mcm.RegexTimeoutError):
+            self.store.search_cases({"body": r"\d+", "regex": True})
+        with self.assertRaises(mcm.RegexTimeoutError):
+            self.store.list_cases(query=r"\d+", query_field="body",
+                                  query_regex=True)
+
+    def test_legacy_dangerous_tag_rule_skipped_with_warning(self):
+        cond = {"body": r"(a+)+$", "regex": True, "multi_terms": True}
+        with self.store.lock:
+            self.store.conn.execute(
+                "INSERT INTO tag_rules(tag, field, keyword, regex, "
+                "cond_json, created_at) VALUES (?, 'all', ?, 1, ?, ?)",
+                ("危険", r"(a+)+$",
+                 json.dumps(cond, ensure_ascii=False), mcm.now_iso()))
+            self.store.conn.commit()
+        self.store._tag_rules_cache = None
+        box = self.mailbox_with("a", [("a1@example.jp", "案件A", "aaaa!")])
+        source = self.add("sylpheed", box)
+        result = self.store.scan_source(source)
+        self.assertEqual(result["found"], 1)
+        self.assertTrue(result["warnings"])
+        self.assertEqual(result["errors"], [])
+        case = self.store.list_cases()[0]
+        self.assertNotIn("危険", mcm.parse_tags(case["tags"]))
+        with self.assertRaises(ValueError):
+            self.store.apply_tag_rules_to_existing()
+
+
+def make_mail_no_id(subject, body, to="me@example.jp",
+                    date="Mon, 7 Dec 2026 10:00:00 +0900",
+                    attachment=None):
+    headers = [
+        "From: Sender <sender@example.jp>",
+        f"To: {to}",
+        f"Subject: {subject}",
+        f"Date: {date}",
+    ]
+    if attachment:
+        name, payload = attachment
+        headers += [
+            'Content-Type: multipart/mixed; boundary="B"',
+            "",
+            "--B",
+            "Content-Type: text/plain; charset=utf-8",
+            "",
+            body,
+            "--B",
+            f'Content-Type: application/pdf; name="{name}"',
+            "Content-Transfer-Encoding: base64",
+            f'Content-Disposition: attachment; filename="{name}"',
+            "",
+            base64.b64encode(payload).decode("ascii"),
+            "--B--",
+            "",
+        ]
+        return ("\r\n".join(headers) + "\r\n").encode("utf-8")
+    headers += ["Content-Type: text/plain; charset=utf-8", ""]
+    return ("\r\n".join(headers) + "\r\n" + body + "\r\n").encode("utf-8")
+
+
+class PriorityTwoFixTest(unittest.TestCase):
+    """Identity collisions, search caps and ordering, auto-tag
+    new-flag handling, scan visibility, HTTP error pages,
+    condition meaning, and merge/split."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = mcm.Store(self.root / "data")
+
+    def tearDown(self):
+        self.store.conn.close()
+        self.tmp.cleanup()
+
+    def add(self, type_, path, name=""):
+        source_id = self.store.add_source(name or type_, type_, str(path))
+        return self.store.get_source(source_id)
+
+    def mailbox(self, name="box"):
+        inbox = self.root / name / "inbox"
+        inbox.mkdir(parents=True)
+        return self.root / name, inbox
+
+    def insert_case(self, title, date_iso, subject=None, status="未対応",
+                    tags="", new_flag=0, body="本文"):
+        with self.store.lock:
+            cur = self.store.conn.execute(
+                "INSERT INTO cases(thread_key, title, status, tags, "
+                "new_flag, created_at, updated_at, last_message_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (f"test:{title}", title, status, tags, new_flag,
+                 mcm.now_iso(), mcm.now_iso(), date_iso))
+            case_id = int(cur.lastrowid)
+            cur = self.store.conn.execute(
+                "INSERT INTO messages(identity_key, message_id, "
+                "content_hash, case_id, subject, sender, recipients, "
+                "to_text, cc_text, headers_json, date_iso, body_text, "
+                "snippet, attachments_json, first_seen_at, last_seen_at) "
+                "VALUES (?, '', '', ?, ?, ?, ?, ?, '', '[]', ?, ?, '', "
+                "'[]', ?, ?)",
+                (f"test:{title}", case_id, subject or title,
+                 "Sender <sender@example.jp>", "me@example.jp",
+                 "me@example.jp", date_iso, body,
+                 mcm.now_iso(), mcm.now_iso()))
+            message_id = int(cur.lastrowid)
+            if self.store.fts:
+                self.store.conn.execute(
+                    "INSERT INTO messages_fts(rowid, subject, sender, "
+                    "recipients, body_text) VALUES (?, ?, ?, ?, ?)",
+                    (message_id, subject or title,
+                     "Sender <sender@example.jp>", "me@example.jp",
+                     body))
+            self.store.conn.commit()
+        return case_id, message_id
+
+    # -- item 6 --------------------------------------------------
+    def test_no_message_id_collision_variants(self):
+        mailbox, inbox = self.mailbox()
+        long_body = "あ" * 4500
+        mails = [
+            # Same subject/body/date, different recipient.
+            make_mail_no_id("宛先違い", "同じ本文", to="a@example.jp"),
+            make_mail_no_id("宛先違い", "同じ本文", to="b@example.jp"),
+            # Same everything but the attachment.
+            make_mail_no_id("添付違い", "同じ本文",
+                            attachment=("one.pdf", b"12345")),
+            make_mail_no_id("添付違い", "同じ本文",
+                            attachment=("two.pdf", b"12345")),
+            make_mail_no_id("添付違い", "同じ本文",
+                            attachment=("one.pdf", b"123456789")),
+            # Difference only past character 4000.
+            make_mail_no_id("本文末尾違い", long_body + "甲"),
+            make_mail_no_id("本文末尾違い", long_body + "乙"),
+        ]
+        for i, data in enumerate(mails, 1):
+            (inbox / str(i)).write_bytes(data)
+        # An identical copy elsewhere still dedupes.
+        sub = inbox / "copy"
+        sub.mkdir()
+        (sub / "1").write_bytes(mails[0])
+        source = self.add("sylpheed", mailbox)
+        result = self.store.scan_source(source)
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(self.store.stats()["messages"], 7)
+        copied = [m for m in self.store.conn.execute(
+            "SELECT id FROM messages WHERE subject = '宛先違い'")]
+        locations = [loc for m in copied
+                     for loc in self.store.message_locations(m[0])
+                     if loc["present"]]
+        self.assertEqual(len(locations), 3)
+
+    def test_legacy_identity_migrates_and_collapsed_pair_splits(self):
+        mailbox, inbox = self.mailbox()
+        mail_a = make_mail_no_id("旧形式", "同じ本文", to="a@example.jp")
+        (inbox / "1").write_bytes(mail_a)
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        case = self.store.list_cases()[0]
+        self.store.update_case(case["id"], "対応中", "高", "",
+                               "大事なメモ", "重要")
+        parsed = mcm.parse_raw_mail(mail_a)
+        legacy = f"hash:{mcm.legacy_content_hash(parsed)}"
+        with self.store.lock:
+            self.store.conn.execute(
+                "UPDATE messages SET identity_key = ?, content_hash = ?",
+                (legacy, mcm.legacy_content_hash(parsed)))
+            self.store.conn.execute(
+                "UPDATE cases SET thread_key = ?", (legacy,))
+            self.store.conn.commit()
+        # Rescan migrates the record in place, case data intact.
+        result = self.store.scan_source(source)
+        self.assertEqual(result["new"], 0)
+        self.assertEqual(self.store.stats()["messages"], 1)
+        kept = self.store.get_case(case["id"])
+        self.assertEqual(kept["memo"], "大事なメモ")
+        self.assertEqual(kept["status"], "対応中")
+        identity = self.store.conn.execute(
+            "SELECT identity_key FROM messages").fetchone()[0]
+        self.assertNotEqual(identity, legacy)
+        # A collapsed pair: put the record back under the legacy
+        # key and add the colliding mail ahead of it in scan
+        # order.  Both survive, the old case keeps its memo.
+        with self.store.lock:
+            self.store.conn.execute(
+                "UPDATE messages SET identity_key = ?, content_hash = ?",
+                (legacy, mcm.legacy_content_hash(parsed)))
+            self.store.conn.execute(
+                "UPDATE cases SET thread_key = ?", (legacy,))
+            self.store.conn.commit()
+        (inbox / "1").rename(inbox / "2")
+        (inbox / "1").write_bytes(make_mail_no_id(
+            "旧形式", "同じ本文", to="b@example.jp"))
+        self.store.scan_source(source)
+        self.assertEqual(self.store.stats()["messages"], 2)
+        self.assertEqual(self.store.get_case(case["id"])["memo"],
+                         "大事なメモ")
+        self.assertEqual(len(self.store.list_cases()), 2)
+
+    # -- item 7 --------------------------------------------------
+    def test_top_search_cap_newest_first_filters_before_cap(self):
+        # Ingest order is the reverse of date order, so an
+        # oldest-first cap would keep exactly the wrong set.
+        for day in range(8, 0, -1):
+            self.insert_case(
+                f"案件{day}", f"2026-12-{day:02d}T00:00:00+00:00",
+                subject="共通検索語の案件",
+                status="完了" if day >= 4 else "未対応")
+        import unittest.mock as mock
+        with mock.patch.object(mcm, "TOP_SEARCH_LIMIT", 5):
+            info = self.store.count_cases_info(query="共通検索語")
+            self.assertEqual(info, {"count": 5, "truncated": True})
+            titles = [c["title"] for c in self.store.list_cases(
+                query="共通検索語", sort="last_desc")]
+            self.assertEqual(titles,
+                             ["案件8", "案件7", "案件6", "案件5", "案件4"])
+            # Status filter applies before the cap: the three
+            # older open cases are not pushed out by newer done
+            # ones.
+            info = self.store.count_cases_info(
+                query="共通検索語", status="未対応")
+            self.assertEqual(info, {"count": 3, "truncated": False})
+            # Short term (exact scan) and regex agree on order.
+            titles = [c["title"] for c in self.store.list_cases(
+                query="共通", sort="last_desc")]
+            self.assertEqual(titles[0], "案件8")
+            self.assertEqual(len(titles), 5)
+            titles = [c["title"] for c in self.store.list_cases(
+                query="共通検索.", query_regex=True, sort="last_desc")]
+            self.assertEqual(titles[0], "案件8")
+            self.assertEqual(len(titles), 5)
+
+    def test_condition_bulk_cap_is_reported(self):
+        for day in range(1, 5):
+            self.insert_case(f"一括{day}",
+                             f"2026-12-{day:02d}T00:00:00+00:00",
+                             subject="条件一括対象", tags="消す",
+                             new_flag=1)
+        import unittest.mock as mock
+        with mock.patch.object(mcm, "CONDITION_BULK_LIMIT", 3):
+            counts = self.store.count_new_flag_by_condition(
+                {"subject": "条件一括対象"})
+            self.assertEqual(counts["matched"], 3)
+            self.assertTrue(counts["truncated"])
+            meta = {}
+            self.store.remove_tags_by_condition(
+                {"subject": "条件一括対象"}, tags="消す", meta=meta)
+            self.assertTrue(meta["truncated"])
+            self.store.add_tag_rule_cond(
+                "付け", {"subject": "条件一括対象"})
+            meta = {}
+            self.store.apply_tag_rules_to_existing(meta=meta)
+            self.assertTrue(meta["truncated"])
+            meta = {}
+            rows = self.store.search_cases(
+                {"subject": "条件一括対象"}, limit=2, meta=meta)
+            self.assertEqual(len(rows), 2)
+            self.assertTrue(meta["truncated"])
+            meta = {}
+            rows = self.store.search_cases(
+                {"subject": "条件一括対象"}, limit=10, meta=meta)
+            self.assertEqual(len(rows), 4)
+            self.assertFalse(meta["truncated"])
+
+    # -- item 8 --------------------------------------------------
+    def test_apply_tag_rules_keeps_new_flag_when_unchanged(self):
+        mailbox, inbox = self.mailbox()
+        for i in range(1, 4):
+            (inbox / str(i)).write_bytes(make_mail(
+                f"r{i}@example.jp", f"請求書{i}", "本文"))
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        cases = {c["title"]: c for c in self.store.list_cases()}
+        # Already tagged and already the rule status.
+        self.store.update_case(cases["請求書1"]["id"], "完了", "中",
+                               "", "", "請求")
+        # Status already right, tag missing.
+        self.store.update_case(cases["請求書2"]["id"], "完了", "中",
+                               "", "", "")
+        # Tag present, status will change.
+        self.store.update_case(cases["請求書3"]["id"], "未対応", "中",
+                               "", "", "請求")
+        with self.store.lock:
+            self.store.conn.execute("UPDATE cases SET new_flag = 1")
+            self.store.conn.commit()
+        self.store.add_tag_rule_cond(
+            "請求", {"subject": "請求書"}, set_status="完了")
+        changed = self.store.apply_tag_rules_to_existing()
+        self.assertEqual(changed, 2)
+        after = {c["title"]: c for c in self.store.list_cases()}
+        self.assertEqual(after["請求書1"]["new_flag"], 1)
+        self.assertEqual(after["請求書2"]["new_flag"], 1)
+        self.assertIn("請求", mcm.parse_tags(after["請求書2"]["tags"]))
+        self.assertEqual(after["請求書3"]["status"], "完了")
+        self.assertEqual(after["請求書3"]["new_flag"], 0)
+
+    # -- item 11 -------------------------------------------------
+    def test_attachment_and_folder_condition_meaning(self):
+        mailbox, inbox = self.mailbox()
+        (inbox / "1").write_bytes(make_mail_no_id(
+            "添付あり", "本文", attachment=("report.pdf", b"12345")))
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        # File name only: content type and size do not match.
+        self.assertEqual(len(self.store.search_cases(
+            {"attachment": "report"})), 1)
+        self.assertEqual(self.store.search_cases(
+            {"attachment": "application"}), [])
+        self.assertEqual(self.store.search_cases(
+            {"attachment": "12345"}), [])
+        self.assertEqual(len(self.store.search_cases(
+            {"attachment": "rep.*pdf", "regex": True})), 1)
+        self.assertEqual(len(self.store.search_cases(
+            {"attachment": "application",
+             "attachment_match": "exclude"})), 1)
+        # Scan-time judgement agrees.
+        self.assertFalse(mcm.Store._cond_matches(
+            {"attachment": "application"},
+            {"attachment_names": ["report.pdf"]}, []))
+        self.assertTrue(mcm.Store._cond_matches(
+            {"attachment": "report"},
+            {"attachment_names": ["report.pdf"]}, []))
+        # Folder exact match follows the present location only.
+        self.assertEqual(len(self.store.search_cases(
+            {"folder": "inbox", "folder_match": "exact"})), 1)
+        sub = inbox / "sub"
+        sub.mkdir()
+        (inbox / "1").rename(sub / "1")
+        self.store.scan_source(source)
+        self.assertEqual(self.store.search_cases(
+            {"folder": "inbox", "folder_match": "exact"}), [])
+        self.assertEqual(len(self.store.search_cases(
+            {"folder": "inbox/sub", "folder_match": "exact"})), 1)
+        # Once the original is gone, no folder matches.
+        (sub / "1").unlink()
+        self.store.scan_source(source)
+        self.assertEqual(self.store.search_cases(
+            {"folder": "inbox/sub", "folder_match": "exact"}), [])
+
+    def test_local_calendar_date_everywhere(self):
+        from datetime import datetime as dt
+        local = dt(2027, 1, 1, 0, 30).astimezone()
+        date_iso = local.astimezone(timezone.utc).isoformat(
+            timespec="seconds")
+        self.insert_case("元日未明", date_iso)
+        self.assertEqual(self.store.count_cases(
+            date_from="2027-01-01", date_to="2027-01-01"), 1)
+        self.assertEqual(self.store.count_cases(
+            date_to="2026-12-31"), 0)
+        self.assertEqual(len(self.store.search_cases(
+            {"date_from": "2027-01-01", "date_to": "2027-01-01"})), 1)
+        self.assertEqual(self.store.search_cases(
+            {"date_to": "2026-12-31"}), [])
+        self.assertEqual(self.store.count_cases_by_period(
+            "2027-01-01", "2027-01-01")["matched"], 1)
+        self.assertEqual(self.store.count_cases_by_period(
+            "", "2026-12-31")["matched"], 0)
+
+    # -- item 12 -------------------------------------------------
+    def test_split_copies_memo_new_and_moves_alias(self):
+        mailbox, inbox = self.mailbox()
+        (inbox / "1").write_bytes(make_mail(
+            "a1@example.jp", "依頼A", "本文A",
+            date="Mon, 7 Dec 2026 10:00:00 +0900"))
+        (inbox / "2").write_bytes(make_mail(
+            "b1@example.jp", "Re: 依頼A", "本文B",
+            references=["missing@example.jp"],
+            date="Tue, 8 Dec 2026 10:00:00 +0900"))
+        (inbox / "3").write_bytes(make_mail(
+            "b2@example.jp", "Re: 依頼A", "続き",
+            references=["missing@example.jp", "b1@example.jp"],
+            date="Wed, 9 Dec 2026 10:00:00 +0900"))
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        cases = sorted(self.store.list_cases(), key=lambda c: c["id"])
+        self.assertEqual(len(cases), 2)
+        self.store.update_case(cases[0]["id"], "対応中", "高", "",
+                               "メモA", "重要")
+        self.store.update_case(cases[1]["id"], "未対応", "中", "",
+                               "メモB", "経理")
+        merged_id = self.store.merge_cases([c["id"] for c in cases])
+        with self.store.lock:
+            self.store.conn.execute(
+                "UPDATE cases SET new_flag = 1 WHERE id = ?",
+                (merged_id,))
+            self.store.conn.commit()
+        merged_memo = self.store.get_case(merged_id)["memo"]
+        self.assertEqual(self.store.split_case(merged_id), 1)
+        after = self.store.list_cases()
+        self.assertEqual(len(after), 2)
+        split = [c for c in after if c["id"] != merged_id][0]
+        self.assertEqual(split["memo"], merged_memo)
+        self.assertEqual(split["new_flag"], 1)
+        self.assertEqual(
+            len(self.store.case_messages(split["id"])), 2)
+        # The next reply in the merged thread joins the split
+        # case, not the original.
+        (inbox / "4").write_bytes(make_mail(
+            "b3@example.jp", "Re: 依頼A", "さらに続き",
+            references=["missing@example.jp", "b1@example.jp"],
+            date="Thu, 10 Dec 2026 10:00:00 +0900"))
+        self.store.scan_source(source)
+        self.assertEqual(
+            len(self.store.case_messages(split["id"])), 3)
+        self.assertEqual(
+            len(self.store.case_messages(merged_id)), 1)
+
+    # -- items 9 and 10 ------------------------------------------
+    def start_server(self, app):
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     mcm.make_handler(app))
+        thread = threading.Thread(target=server.serve_forever,
+                                  daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        return server.server_address[1]
+
+    def request(self, port, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port,
+                                          timeout=10)
+        try:
+            conn.request(method, path, body=body,
+                         headers=headers or {})
+            response = conn.getresponse()
+            return (response.status, dict(response.getheaders()),
+                    response.read().decode("utf-8", "replace"))
+        finally:
+            conn.close()
+
+    def test_scan_completion_message_and_polling(self):
+        mcm.set_timing_log_path(self.store.data_dir / "app.log")
+        self.addCleanup(mcm.set_timing_log_path, None)
+        missing = self.root / "gone"
+        missing.mkdir()
+        source = self.add("sylpheed", missing)
+        missing.rmdir()
+        app = mcm.App(self.store)
+        self.assertTrue(app.start_scan(source_id=source.id))
+        deadline = time.time() + 20
+        while app.scan_state["running"] and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(app.scan_state["running"])
+        message = app.scan_state["message"]
+        self.assertIn("エラーあり", message)
+        self.assertIn("見つからなくなった場所", message)
+        self.assertRegex(message, r"\d{4}/\d{2}/\d{2} \d{2}:\d{2}")
+        self.assertFalse(app.scan_state["ok"])
+        self.assertIsNotNone(app.scan_state["finished_at"])
+        # A periodic scan that cannot start is visible too, and
+        # the same error is not re-announced at once.
+        app.note_auto_scan_error(RuntimeError("開始失敗"))
+        self.assertIn("開始できませんでした",
+                      app.scan_state["message"])
+        finished_at = app.scan_state["finished_at"]
+        app.note_auto_scan_error(RuntimeError("開始失敗"))
+        self.assertEqual(app.scan_state["finished_at"], finished_at)
+        # The list page polls even when idle and shows poll
+        # failures instead of stopping silently.
+        port = self.start_server(app)
+        status, _headers, body = self.request(port, "GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("pollScan();", body)
+        self.assertIn("scan-note-text", body)
+        self.assertIn("再試行します", body)
+        self.assertIn("開始できませんでした", body)
+
+    def test_http_error_pages_and_csrf_hint(self):
+        app = mcm.App(self.store)
+        port = self.start_server(app)
+        mcm.set_timing_log_path(self.store.data_dir / "app.log")
+        self.addCleanup(mcm.set_timing_log_path, None)
+        # Bad numeric input is answered, not dropped.
+        status, _h, _b = self.request(port, "GET", "/?source=abc")
+        self.assertEqual(status, 200)
+        # CSRF mismatch explains the reload fix.
+        body = urllib.parse.urlencode({"csrf": "old-token"})
+        status, _h, text = self.request(
+            port, "POST", "/scan", body=body,
+            headers={"Content-Type":
+                     "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 403)
+        self.assertIn("再読み込み", text)
+        self.assertIn("実行されていません", text)
+        # Non-numeric scan target redirects with a reason.
+        body = urllib.parse.urlencode(
+            {"csrf": app.csrf, "source_id": "abc"})
+        status, headers, _t = self.request(
+            port, "POST", "/scan", body=body,
+            headers={"Content-Type":
+                     "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 303)
+        self.assertIn(urllib.parse.quote("指定が不正です"),
+                      headers["Location"])
+        # Broken Content-Length gets a 400 page.
+        import socket
+        with socket.create_connection(("127.0.0.1", port),
+                                      timeout=10) as sock:
+            sock.sendall(
+                f"POST /scan HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                "Content-Length: abc\r\n\r\n".encode("ascii"))
+            response = sock.recv(65536).decode("utf-8", "replace")
+        self.assertIn("400", response.splitlines()[0])
+        self.assertIn("Content-Length", response)
+        # An unexpected exception becomes a 500 page with the
+        # reason, and the traceback lands in app.log.
+        original_stats = self.store.stats
+        def broken_stats():
+            raise RuntimeError("統計が壊れた")
+        self.store.stats = broken_stats
+        try:
+            status, _h, text = self.request(port, "GET", "/")
+        finally:
+            self.store.stats = original_stats
+        self.assertEqual(status, 500)
+        self.assertIn("エラーが発生しました", text)
+        self.assertIn("統計が壊れた", text)
+        log = (self.store.data_dir / "app.log").read_text(
+            encoding="utf-8")
+        self.assertIn("RuntimeError", log)
+        self.assertIn("統計が壊れた", log)
+
+
+class Stage3PerformanceTest(unittest.TestCase):
+    """Priority-3 audit items: sources page, case page, rescan,
+    unindexed search conditions, and bulk operations."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = mcm.Store(self.root / "data",
+                               background_delay=0)
+
+    def tearDown(self):
+        self.store.conn.close()
+        self.tmp.cleanup()
+
+    def add(self, type_, path, name=""):
+        source_id = self.store.add_source(name or type_, type_,
+                                          str(path))
+        return self.store.get_source(source_id)
+
+    def mailbox(self, mails):
+        mailbox = self.root / "sylpheed"
+        inbox = mailbox / "inbox"
+        inbox.mkdir(parents=True, exist_ok=True)
+        for i, raw in enumerate(mails, 1):
+            (inbox / str(i)).write_bytes(raw)
+        return mailbox, inbox
+
+    def test_decode_score_matches_old_loop(self):
+        def old(text):
+            score = 0
+            for ch in text:
+                code = ord(ch)
+                if 0x3040 <= code <= 0x30ff or 0x4e00 <= code <= 0x9fff:
+                    score += 3
+                elif 0xff01 <= code <= 0xff60:
+                    score += 1
+                elif code == 0xfffd or code < 0x20 and ch not in "\n\r\t":
+                    score -= 10
+                elif 0xff61 <= code <= 0xff9f or 0xe000 <= code <= 0xf8ff:
+                    score -= 3
+            return score
+        samples = ["abcd会議テスト", "ｱｲｳ半角", "記号！？～", "\x01\x02制御",
+                   "私用\ue000領域", "置換\ufffd文字", "plain ascii 123"]
+        for sample in samples:
+            self.assertEqual(mcm._decode_score(sample), old(sample))
+
+    def test_decode_bytes_ascii_and_wrong_charset(self):
+        self.assertEqual(mcm.decode_bytes(b"hello world", "cp932"),
+                         "hello world")
+        jp = "会議の日程を確認してください。よろしくお願いします。"
+        self.assertEqual(mcm.decode_bytes(jp.encode("cp932"), "utf-8"),
+                         jp)
+        self.assertEqual(mcm.decode_bytes(jp.encode("euc-jp"), "cp932"),
+                         jp)
+        # A long ASCII head must not hide the Japanese behind it
+        # from the sampling windows.
+        data = b"a" * 30000 + jp.encode("cp932") * 50
+        decoded = mcm.decode_bytes(data, "utf-8")
+        self.assertIn("会議の日程", decoded)
+
+    def test_attachment_size_without_decoding(self):
+        import quopri as quopri_module
+        for size in (0, 1, 2, 3, 100, 101, 102, 5000):
+            data = bytes((i * 37) % 256 for i in range(size))
+            for cte, payload in (
+                    ("base64", base64.encodebytes(data)),
+                    ("quoted-printable",
+                     quopri_module.encodestring(data))):
+                raw = (
+                    b"From: a@example.jp\r\nSubject: x\r\n"
+                    b"Message-ID: <x@example.jp>\r\n"
+                    b"Content-Type: multipart/mixed; boundary=BB\r\n\r\n"
+                    b"--BB\r\nContent-Type: text/plain\r\n\r\nbody\r\n"
+                    b"--BB\r\nContent-Type: application/octet-stream\r\n"
+                    b"Content-Disposition: attachment; filename=a.bin\r\n"
+                    b"Content-Transfer-Encoding: " + cte.encode()
+                    + b"\r\n\r\n" + payload + b"\r\n--BB--\r\n")
+                parsed = mcm.parse_raw_mail(raw)
+                self.assertEqual(parsed.attachments[0]["size"], size,
+                                 (cte, size))
+        # Malformed base64 falls back to the decoder's size.
+        raw = (
+            b"From: a@example.jp\r\nSubject: x\r\n"
+            b"Message-ID: <x@example.jp>\r\n"
+            b"Content-Type: multipart/mixed; boundary=BB\r\n\r\n"
+            b"--BB\r\nContent-Type: text/plain\r\n\r\nbody\r\n"
+            b"--BB\r\nContent-Type: application/octet-stream\r\n"
+            b"Content-Disposition: attachment; filename=a.bin\r\n"
+            b"Content-Transfer-Encoding: base64\r\n\r\n"
+            b"QUJD!!REVG\r\n--BB--\r\n")
+        self.assertEqual(
+            mcm.parse_raw_mail(raw).attachments[0]["size"], 6)
+
+    def test_rescan_unchanged_skips_parse(self):
+        mails = [make_mail(f"m{i}@example.jp", f"件名{i}", f"本文{i}")
+                 for i in range(5)]
+        mailbox, inbox = self.mailbox(mails)
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        seen_at = self.store.conn.execute(
+            "SELECT last_seen_at FROM locations ORDER BY id"
+        ).fetchall()
+        original_parse = mcm.parse_raw_mail
+        calls = []
+
+        def counting_parse(raw):
+            calls.append(1)
+            return original_parse(raw)
+
+        mcm.parse_raw_mail = counting_parse
+        try:
+            result = self.store.scan_source(source)
+            self.assertEqual(result["found"], 5)
+            self.assertEqual(result["new"], 0)
+            # Byte-identical mail is not re-parsed, and its
+            # location row is not rewritten either.
+            self.assertEqual(calls, [])
+            self.assertEqual(
+                self.store.conn.execute(
+                    "SELECT last_seen_at FROM locations ORDER BY id"
+                ).fetchall(), seen_at)
+            # A changed mail re-parses and updates.
+            (inbox / "1").write_bytes(
+                make_mail("m0@example.jp", "件名0", "変わった本文"))
+            self.store.scan_source(source)
+            self.assertEqual(len(calls), 1)
+        finally:
+            mcm.parse_raw_mail = original_parse
+        bodies = [r[0] for r in self.store.conn.execute(
+            "SELECT body_text FROM messages ORDER BY id")]
+        self.assertIn("変わった本文", bodies[0])
+
+    def test_rescan_same_message_id_different_body(self):
+        mailbox, inbox = self.mailbox([
+            make_mail("dup@example.jp", "同じID", "本文A"),
+        ])
+        sub = inbox / "sub"
+        sub.mkdir()
+        (sub / "1").write_bytes(
+            make_mail("dup@example.jp", "同じID", "本文B"))
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        self.assertEqual(self.store.stats()["messages"], 2)
+        original_parse = mcm.parse_raw_mail
+        calls = []
+        mcm.parse_raw_mail = lambda raw: (
+            calls.append(1), original_parse(raw))[1]
+        try:
+            self.store.scan_source(source)
+        finally:
+            mcm.parse_raw_mail = original_parse
+        # Both derived-identity records are found by raw hash.
+        self.assertEqual(calls, [])
+        self.assertEqual(self.store.stats()["messages"], 2)
+
+    def test_count_prescan_skips_large_containers(self):
+        profile = self.root / "tb"
+        profile.mkdir()
+        mbox = profile / "Inbox"
+        mbox.write_bytes(
+            b"From - Mon Dec  7 10:00:00 2026\n"
+            + make_mail("a@example.jp", "件名", "本文") + b"\n"
+            b"From - Mon Dec  7 10:01:00 2026\n"
+            + make_mail("b@example.jp", "件名", "本文") + b"\n")
+        source = mcm.Source(id=1, name="tb", type="thunderbird",
+                            path=str(mbox))
+        self.assertEqual(mcm.count_source_messages(source), 2)
+        old_limit = mcm.COUNT_PRESCAN_LIMIT
+        mcm.COUNT_PRESCAN_LIMIT = 10
+        try:
+            self.assertIsNone(mcm.count_source_messages(source))
+        finally:
+            mcm.COUNT_PRESCAN_LIMIT = old_limit
+
+    def test_db_info_breakdown_on_demand_and_cached(self):
+        mailbox, _inbox = self.mailbox([
+            make_mail("a@example.jp", "件名", "本文")])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        info = self.store.db_info()
+        self.assertEqual(info["breakdown"], [])
+        self.assertIsNone(info["breakdown_at"])
+        info = self.store.db_info(breakdown=True)
+        self.assertTrue(info["breakdown"])
+        self.assertIsNotNone(info["breakdown_at"])
+        # Cached for later plain calls.
+        self.assertEqual(self.store.db_info()["breakdown"],
+                         info["breakdown"])
+
+    def test_missing_aggregates_cached_and_invalidated(self):
+        mailbox, inbox = self.mailbox([
+            make_mail("a@example.jp", "件名A", "本文A"),
+            make_mail("b@example.jp", "件名B", "本文B"),
+        ])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        self.assertEqual(self.store.count_missing_messages(), 0)
+        self.assertEqual(self.store.missing_by_folder(), [])
+        (inbox / "1").unlink()
+        self.store.scan_source(source)
+        self.assertEqual(self.store.count_missing_messages(), 1)
+        rows = self.store.missing_by_folder()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["count"], 1)
+        self.assertEqual(rows[0]["folder_path"], "inbox")
+
+    def test_case_page_stages_long_thread(self):
+        mails = [make_mail("root@example.jp", "最初の件名", "本文0")]
+        for i in range(1, 60):
+            mails.append(make_mail(
+                f"m{i}@example.jp", f"返信{i}", f"本文{i}",
+                references=["root@example.jp"],
+                date=f"Mon, 7 Dec 2026 10:{i:02d}:00 +0900"))
+        mailbox, _inbox = self.mailbox(mails)
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        case = self.store.list_cases()[0]
+        app = mcm.App(self.store)
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     mcm.make_handler(app))
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever,
+                         daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        def get(path):
+            conn = http.client.HTTPConnection(
+                "127.0.0.1", port, timeout=10)
+            conn.request("GET", path)
+            response = conn.getresponse()
+            body = response.read().decode("utf-8", "replace")
+            conn.close()
+            return response.status, body
+
+        status, body = get(f"/case/{case['id']}")
+        self.assertEqual(status, 200)
+        self.assertIn("返信59", body)
+        self.assertIn("さらに表示", body)
+        self.assertNotIn("本文0", body)
+        status, body = get(f"/case/{case['id']}?msgs=0")
+        self.assertIn("本文0", body)
+        # Bulk location fetch agrees with the per-message form.
+        ids = [int(r["id"]) for r in
+               self.store.case_message_index(int(case["id"]))[:3]]
+        bulk = self.store.locations_for_messages(ids)
+        for message_id in ids:
+            self.assertEqual(
+                len(bulk[message_id]),
+                len(self.store.message_locations(message_id)))
+
+    def test_search_full_scan_reasons_and_partial_index(self):
+        mailbox, _inbox = self.mailbox([
+            make_mail("a@example.jp", "会議の件名", "会議の本文です",
+                      extra_headers=["X-Custom: value1"]),
+        ])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        self.assertTrue(self.store.wait_index_build(timeout=10))
+        indexes = {r[0] for r in self.store.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'")}
+        self.assertIn("idx_messages_attachments", indexes)
+        self.assertIn("idx_locations_missing", indexes)
+        meta = {}
+        self.store.search_cases(
+            {"header_name": "X-Custom", "header_value": "value1"},
+            meta=meta)
+        self.assertIn("任意ヘッダの条件", meta["full_scan_reasons"])
+        self.assertFalse(meta["fts_narrowed"])
+        meta = {}
+        self.store.search_cases({"body": "会議"}, meta=meta)
+        self.assertTrue(any("2文字以下" in reason
+                            for reason in meta["full_scan_reasons"]))
+        meta = {}
+        rows = self.store.search_cases(
+            {"body": "会議の本文", "header_name": "X-Custom",
+             "header_value": "value1"}, meta=meta)
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(meta["fts_narrowed"])
+
+    def test_bulk_operations_chunked_with_progress(self):
+        mails = [make_mail(f"m{i}@example.jp", f"件名{i}", f"本文{i}")
+                 for i in range(7)]
+        mailbox, inbox = self.mailbox(mails)
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        ids = [int(r[0]) for r in self.store.conn.execute(
+            "SELECT id FROM cases ORDER BY id")]
+        old_chunk = mcm.BULK_CHUNK
+        mcm.BULK_CHUNK = 2
+        progress = []
+        try:
+            changed = self.store.bulk_update_status(
+                ids, "完了",
+                progress=lambda d, t, label: progress.append((d, t)))
+            self.assertEqual(changed, 7)
+            self.assertEqual(progress[-1], (7, 7))
+            self.assertGreater(len(progress), 1)
+            changed = self.store.bulk_update_tags(ids, ["一括"])
+            self.assertEqual(changed, 7)
+            changed = self.store.bulk_update_tags(ids, None)
+            self.assertEqual(changed, 7)
+            changed = self.store.bulk_update_status_by_date("未対応")
+            self.assertEqual(changed, 7)
+            with self.store.lock:
+                self.store.conn.execute(
+                    "UPDATE cases SET new_flag = 1")
+                self.store.conn.commit()
+            changed = self.store.clear_new_flag_by_period()
+            self.assertEqual(changed, 7)
+            # Path rewrite and source deletion in chunks.
+            moved = self.root / "moved"
+            mailbox.rename(moved)
+            rewritten = self.store.update_source(
+                source.id, "sylpheed", str(moved))
+            self.assertEqual(rewritten, 7)
+            self.store.delete_source(source.id)
+            self.assertEqual(self.store.count_missing_messages(), 7)
+            deleted, cases_deleted = \
+                self.store.delete_missing_messages(
+                    progress=lambda d, t, label:
+                    progress.append((d, t)))
+            self.assertEqual((deleted, cases_deleted), (7, 7))
+        finally:
+            mcm.BULK_CHUNK = old_chunk
+
+    def test_bulk_cache_drops_only_affected(self):
+        mailbox, _inbox = self.mailbox([
+            make_mail("a@example.jp", "件名", "本文")])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        self.store.stats()
+        self.store.all_tags()
+        self.store.missing_by_folder()
+        case_id = int(self.store.list_cases()[0]["id"])
+        self.store.bulk_update_tags([case_id], ["新規"])
+        keys = {key[0] for key in self.store._agg_cache}
+        self.assertIn("stats", keys)
+        self.assertIn("missing_by_folder", keys)
+        self.assertNotIn("all_tags", keys)
+        # Renaming a source drops only the missing-by-folder
+        # names, not the statistics.
+        self.store.all_tags()
+        self.store.missing_by_folder()
+        self.store.update_source(source.id, "改名", str(mailbox))
+        keys = {key[0] for key in self.store._agg_cache}
+        self.assertIn("stats", keys)
+        self.assertNotIn("missing_by_folder", keys)
+
+    def test_apply_rules_over_http_reports_count(self):
+        mailbox, _inbox = self.mailbox([
+            make_mail("a@example.jp", "請求書", "本文")])
+        source = self.add("sylpheed", mailbox)
+        self.store.scan_source(source)
+        self.store.add_tag_rule_cond(
+            "請求", {"subject": "請求", "multi_terms": True})
+        app = mcm.App(self.store)
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     mcm.make_handler(app))
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever,
+                         daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        form = urllib.parse.urlencode(
+            {"csrf": app.csrf, "apply_tag": "請求"})
+        conn = http.client.HTTPConnection("127.0.0.1", port,
+                                          timeout=10)
+        conn.request(
+            "POST", "/tags/rules/apply", body=form,
+            headers={"Content-Type":
+                     "application/x-www-form-urlencoded"})
+        response = conn.getresponse()
+        response.read()
+        location = response.getheader("Location") or ""
+        conn.close()
+        self.assertEqual(response.status, 303)
+        self.assertIn(urllib.parse.quote("1 件の案件に"),
+                      location)
+        # Progress state is visible after the bulk run.
+        conn = http.client.HTTPConnection("127.0.0.1", port,
+                                          timeout=10)
+        conn.request("GET", "/api/bulk-status")
+        response = conn.getresponse()
+        state = json.loads(response.read().decode("utf-8"))
+        conn.close()
+        self.assertFalse(state["running"])
+        self.assertIn("終わりました", state["message"])
+
+
+class PriorityFourFixTest(unittest.TestCase):
+    """Unsaved/conflict handling, fake successes, backup,
+    allowed-IP and multi-instance traps, Outlook failures,
+    broken JSON, accessibility, and schema versioning."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = mcm.Store(self.root / "data")
+        inbox = self.root / "mail" / "inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "1").write_bytes(make_mail(
+            "p4@example.jp", "優先度4の案件", "本文です"))
+        source = self.store.get_source(self.store.add_source(
+            "mail", "sylpheed", str(self.root / "mail")))
+        self.store.scan_source(source)
+        self.case = self.store.list_cases()[0]
+
+    def tearDown(self):
+        self.store.conn.close()
+        self.tmp.cleanup()
+
+    def start_server(self, app=None):
+        app = app or mcm.App(self.store)
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     mcm.make_handler(app))
+        threading.Thread(target=server.serve_forever,
+                         daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        return app, server.server_address[1]
+
+    def request(self, port, method, path, form=None, headers=None):
+        body = (urllib.parse.urlencode(form)
+                if isinstance(form, (dict, list)) else form)
+        all_headers = dict(headers or {})
+        if body is not None:
+            all_headers.setdefault(
+                "Content-Type",
+                "application/x-www-form-urlencoded")
+        conn = http.client.HTTPConnection("127.0.0.1", port,
+                                          timeout=10)
+        try:
+            conn.request(method, path, body=body,
+                         headers=all_headers)
+            response = conn.getresponse()
+            return (response.status, dict(response.getheaders()),
+                    response.read().decode("utf-8", "replace"))
+        finally:
+            conn.close()
+
+    # -- 18: unsaved edits and conflicts -------------------------
+    def test_case_update_conflict_detected_and_shown(self):
+        case_id = self.case["id"]
+        token = mcm.case_edit_token(self.store.get_case(case_id))
+        # Another tab saves first.
+        self.store.update_case(case_id, "対応中", "高", "",
+                               "別のタブのメモ", "仕事")
+        with self.assertRaises(mcm.ConflictError) as caught:
+            self.store.update_case(
+                case_id, "完了", "低", "", "古い画面のメモ", "",
+                expected_token=token)
+        self.assertEqual(caught.exception.current["memo"],
+                         "別のタブのメモ")
+        self.assertEqual(
+            self.store.get_case(case_id)["memo"], "別のタブのメモ")
+        # Over HTTP the stale save is a 409 that keeps the
+        # typed input and shows the stored values.
+        app, port = self.start_server()
+        status, _h, body = self.request(
+            port, "POST", f"/case/{case_id}/update", form={
+                "csrf": app.csrf, "edit_token": token,
+                "status": "完了", "priority": "低",
+                "due_date": "", "memo": "古い画面のメモ"})
+        self.assertEqual(status, 409)
+        self.assertIn("古い画面のメモ", body)
+        self.assertIn("別のタブのメモ", body)
+        self.assertIn("保存しませんでした", body)
+        # The case page carries the unsaved-changes guard.
+        status, _h, body = self.request(
+            port, "GET", f"/case/{case_id}")
+        self.assertEqual(status, 200)
+        self.assertIn("beforeunload", body)
+        self.assertIn("未保存の変更があります", body)
+        self.assertIn('name="edit_token"', body)
+
+    def test_inline_edit_conflict_and_reload(self):
+        case_id = self.case["id"]
+        app, port = self.start_server()
+        status, _h, body = self.request(
+            port, "POST", f"/cases/{case_id}/priority", form={
+                "csrf": app.csrf, "value": "低",
+                "expected": "高"})
+        self.assertEqual(status, 409)
+        self.assertIn("別のタブや端末で変更", body)
+        status, _h, _b = self.request(
+            port, "POST", f"/cases/{case_id}/priority", form={
+                "csrf": app.csrf, "value": "低",
+                "expected": "中"})
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            self.store.get_case(case_id)["priority"], "低")
+        # Tag menu conflict: expected set no longer matches.
+        self.store.update_case_tags(case_id, ["既存"])
+        status, _h, body = self.request(
+            port, "POST", f"/cases/{case_id}/tags", form=[
+                ("csrf", app.csrf), ("tag", "新規"),
+                ("expected", "[]")])
+        self.assertEqual(status, 409)
+        # The list reloads after an in-place edit so header
+        # counts, order, and filters are current.
+        status, _h, body = self.request(port, "GET", "/")
+        self.assertIn("reloadKeepingScroll", body)
+
+    def test_condition_form_input_kept_on_error(self):
+        app, port = self.start_server()
+        status, _h, body = self.request(
+            port, "POST", "/tags/rules/add", form={
+                "csrf": app.csrf, "tag": "請求",
+                "subject": "見積", "subject_match": "exclude"})
+        self.assertEqual(status, 200)
+        self.assertIn("含まれない", body)
+        self.assertIn('value="請求"', body)
+        self.assertIn('value="見積"', body)
+        self.assertIn("入力内容はそのまま残しています", body)
+        # Source add and allowed-IP add keep their input too.
+        status, _h, body = self.request(
+            port, "POST", "/sources/add", form={
+                "csrf": app.csrf, "type": "sylpheed",
+                "name": "仕事用", "path": str(self.root / "ない")})
+        self.assertEqual(status, 200)
+        self.assertIn("パスが見つかりません", body)
+        self.assertIn('value="仕事用"', body)
+        self.store.add_allowed_ip("192.168.1.10", "ノートPC")
+        status, _h, body = self.request(
+            port, "POST", "/access/add", form={
+                "csrf": app.csrf, "network": "192.168.1.10",
+                "note": "重複メモ"})
+        self.assertEqual(status, 200)
+        self.assertIn("すでに許可されています", body)
+        self.assertIn('value="重複メモ"', body)
+
+    # -- 19: fake successes --------------------------------------
+    def test_source_and_ip_validation(self):
+        with self.assertRaises(ValueError):
+            self.store.add_source("x", "sylpheed", "  ")
+        with self.assertRaises(ValueError):
+            self.store.add_source(
+                "x", "sylpheed", str(self.root / "ない"))
+        with self.assertRaises(ValueError):
+            self.store.add_source(
+                "x", "sylpheed", str(self.root / "mail"))
+        with self.assertRaises(ValueError):
+            self.store.add_source(
+                "x", "outlook", str(self.root / "mail" / "inbox" / "1"))
+        with self.assertRaises(ValueError):
+            self.store.update_source(9999, "x", str(self.root))
+        with self.assertRaises(ValueError):
+            self.store.delete_source(9999)
+        with self.assertRaises(ValueError):
+            self.store.set_source_exclude_dirs(9999, "trash")
+        self.store.add_allowed_ip("192.168.1.0/24")
+        with self.assertRaises(ValueError):
+            self.store.add_allowed_ip("192.168.1.10")
+        with self.assertRaises(ValueError):
+            self.store.add_allowed_ip("127.0.0.1")
+        self.assertFalse(self.store.delete_allowed_ip(9999))
+        self.assertFalse(self.store.delete_tag_rule(9999))
+        self.assertEqual(mcm.accent_error("banana") != "", True)
+        self.assertEqual(mcm.accent_error("teal"), "")
+        self.assertEqual(mcm.valid_accent("banana"),
+                         mcm.DEFAULT_ACCENT)
+
+    def test_split_without_target_and_bad_accent_over_http(self):
+        app, port = self.start_server()
+        status, headers, _b = self.request(
+            port, "POST", f"/case/{self.case['id']}/split",
+            form={"csrf": app.csrf})
+        self.assertEqual(status, 303)
+        self.assertIn(urllib.parse.quote("分ける対象がありません"),
+                      headers.get("Location", ""))
+        status, headers, _b = self.request(
+            port, "POST", "/settings/accent", form={
+                "csrf": app.csrf, "custom": "banana",
+                "picker": "#23406b", "preset": "#23406b"})
+        self.assertEqual(status, 303)
+        self.assertIn(urllib.parse.quote("保存していません"),
+                      headers.get("Location", ""))
+        self.assertNotEqual(
+            self.store.get_setting("accent_color", ""), "banana")
+        status, headers, _b = self.request(
+            port, "POST", "/tags/rules/9999/delete",
+            form={"csrf": app.csrf})
+        self.assertIn(urllib.parse.quote("見つかりません"),
+                      headers.get("Location", ""))
+
+    # -- 20: backup and export -----------------------------------
+    def test_annotation_backup_rotation(self):
+        self.store.update_case(self.case["id"], "対応中", "高",
+                               "2026-12-20", "大事なメモ", "仕事")
+        payload = self.store.annotation_payload()
+        self.assertEqual(payload["cases"][0]["memo"], "大事なメモ")
+        result = self.store.backup_annotations(force=True)
+        self.assertTrue(Path(result["path"]).exists())
+        skipped = self.store.backup_annotations()
+        self.assertTrue(skipped["skipped"])
+        # Rotation keeps only the newest generations.
+        old_keep = mcm.ANNOTATION_BACKUP_KEEP
+        mcm.ANNOTATION_BACKUP_KEEP = 2
+        try:
+            for _ in range(3):
+                self.store.backup_annotations(force=True)
+        finally:
+            mcm.ANNOTATION_BACKUP_KEEP = old_keep
+        self.assertEqual(
+            self.store.backup_info()["annotations"]["count"], 2)
+        # Export endpoint and manual backup over HTTP.
+        app, port = self.start_server()
+        status, headers, body = self.request(
+            port, "GET", "/export/annotations")
+        self.assertEqual(status, 200)
+        self.assertIn("大事なメモ", body)
+        self.assertIn("attachment", headers.get(
+            "Content-Disposition", ""))
+        status, _h, body = self.request(port, "GET", "/sources")
+        self.assertIn("バックアップと注釈エクスポート", body)
+        self.assertIn("世代", body)
+        self.assertNotIn("/backup/db", body)
+        self.assertNotIn("db", self.store.backup_info())
+
+    def test_data_dir_switch_warning(self):
+        script_dir = self.root / "app"
+        base = self.root / "local"
+        (script_dir / "data").mkdir(parents=True)
+        (base / "MailCaseManager").mkdir(parents=True)
+        (base / "MailCaseManager" / "mail_cases.sqlite3").write_bytes(b"x")
+        path, warning = mcm.default_data_dir_info(script_dir, base)
+        self.assertEqual(path, script_dir / "data")
+        self.assertIn("以前のデータ", warning)
+        (script_dir / "data" / "mail_cases.sqlite3").write_bytes(b"x")
+        _path, warning = mcm.default_data_dir_info(script_dir, base)
+        self.assertIn("両方にあります", warning)
+
+    # -- 21: allowed IP and multi-instance -----------------------
+    def test_single_ip_registration_host_check(self):
+        self.store.add_allowed_ip("192.168.1.10", "スマホ")
+        app, port = self.start_server()
+        # The URL host is the PC's own LAN address, which is
+        # not itself in the allow-list; that used to 403.
+        status, _h, _b = self.request(
+            port, "GET", "/",
+            headers={"Host": f"192.168.1.5:{port}"})
+        self.assertEqual(status, 200)
+        status, _h, _b = self.request(
+            port, "GET", "/",
+            headers={"Host": f"evil.example:{port}"})
+        self.assertEqual(status, 403)
+        # IPv6 entries register and match.
+        self.store.add_allowed_ip("fd00::10")
+        self.assertTrue(self.store.is_ip_allowed("fd00::10"))
+        self.assertTrue(self.store.has_external_allowed_ip())
+        # Access page explains timing for the current bind.
+        status, _h, body = self.request(port, "GET", "/access")
+        self.assertIn("再起動後に有効", body)
+        app.listening_external = True
+        status, _h, body = self.request(port, "GET", "/access")
+        self.assertIn("即時有効", body)
+
+    def test_data_dir_lock_blocks_second_process(self):
+        first = mcm.DataDirLock(self.root / "locked")
+        second = mcm.DataDirLock(self.root / "locked")
+        self.assertTrue(first.acquire())
+        try:
+            self.assertFalse(second.acquire())
+        finally:
+            first.release()
+        self.assertTrue(second.acquire())
+        second.release()
+
+    # -- 22: Outlook failures ------------------------------------
+    def test_msg_failure_creates_no_placeholder(self):
+        outlook = self.root / "outlook"
+        outlook.mkdir()
+        (outlook / "broken.msg").write_bytes(b"not a msg file")
+        # OLE compound-file magic but unreadable inside: that
+        # one is mail-shaped, so it stays an error.
+        (outlook / "ole.msg").write_bytes(
+            b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"junk" * 64)
+        source = self.store.get_source(self.store.add_source(
+            "ol", "outlook", str(outlook)))
+        result = self.store.scan_source(source)
+        self.assertEqual(result["found"], 0)
+        self.assertTrue(result["errors"])
+        self.assertTrue(any("broken.msg" in w
+                            and "メールではないファイル" in w
+                            for w in result["warnings"]))
+        titles = [c["title"] for c in self.store.list_cases()]
+        self.assertNotIn("(未解析: broken.msg)", titles)
+        self.assertEqual(len(titles), 1)
+
+    def test_pst_one_bad_message_does_not_stop_scan(self):
+        pst_path = self.root / "mail.pst"
+        pst_path.write_bytes(b"fake")
+
+        class Good:
+            subject = "良いメール"
+            sender_name = "Sender"
+            sender_email_address = "s@example.jp"
+            transport_headers = None
+            plain_text_body = "本文"
+            html_body = None
+            number_of_attachments = 0
+            attachments = []
+            identifier = 1
+            delivery_time = None
+            client_submit_time = None
+            creation_time = None
+
+        class Bad:
+            identifier = 2
+
+            @property
+            def transport_headers(self):
+                raise RuntimeError("壊れたメッセージ")
+
+        class Folder:
+            name = "受信トレイ"
+            sub_messages = [Bad(), Good()]
+            sub_folders = []
+
+        class FakePst:
+            def open(self, _path):
+                pass
+
+            def get_root_folder(self):
+                return Folder()
+
+            def close(self):
+                pass
+
+        fake = types.ModuleType("pypff")
+        fake.file = FakePst
+        old = sys.modules.get("pypff")
+        sys.modules["pypff"] = fake
+        try:
+            source = self.store.get_source(self.store.add_source(
+                "pst", "outlook", str(pst_path)))
+            result = self.store.scan_source(source)
+        finally:
+            if old is None:
+                sys.modules.pop("pypff", None)
+            else:
+                sys.modules["pypff"] = old
+        self.assertEqual(result["found"], 1)
+        self.assertTrue(any("解析できません" in e
+                            for e in result["errors"]))
+        titles = [c["title"] for c in self.store.list_cases()]
+        self.assertIn("良いメール", titles)
+
+    # -- 23: broken JSON -----------------------------------------
+    def test_broken_headers_preserved_and_split_refused(self):
+        case_id = self.case["id"]
+        with self.store.lock:
+            self.store.conn.execute(
+                "UPDATE messages SET headers_json = 'not json', "
+                "snippet = '冒頭' WHERE case_id = ?", (case_id,))
+            self.store.conn.execute(
+                "DELETE FROM settings WHERE key LIKE "
+                "'storage_migration_%'")
+            self.store.conn.commit()
+        self.store.conn.close()
+        self.store = mcm.Store(self.root / "data",
+                               background_delay=0)
+        self.assertTrue(self.store.wait_storage_migration(10))
+        row = self.store.conn.execute(
+            "SELECT headers_json, snippet FROM messages").fetchone()
+        self.assertEqual(row["headers_json"], "not json")
+        self.assertEqual(row["snippet"], "")
+        self.assertIn("壊れているメール",
+                      self.store.background_status()["message"])
+        # A second mail makes split possible in principle;
+        # the broken headers must still stop it.
+        with self.store.lock:
+            self.store.conn.execute(
+                "INSERT INTO messages(identity_key, message_id, "
+                "case_id, subject, date_iso, headers_json, "
+                "first_seen_at, last_seen_at) VALUES "
+                "('extra', 'extra@example.jp', ?, '別件', "
+                "'2026-12-02T00:00:00+09:00', '[]', "
+                "'2026-12-01', '2026-12-01')", (case_id,))
+            self.store.conn.commit()
+        with self.assertRaises(ValueError):
+            self.store.split_case(case_id)
+        # The case page opens and explains, instead of 500.
+        app, port = self.start_server()
+        status, _h, body = self.request(
+            port, "GET", f"/case/{case_id}")
+        self.assertEqual(status, 200)
+        self.assertIn("保存済みヘッダの記録が壊れています", body)
+
+    def test_broken_locator_and_attachments_open_case_page(self):
+        case_id = self.case["id"]
+        message = self.store.case_messages(case_id)[0]
+        with self.store.lock:
+            self.store.conn.execute(
+                "UPDATE locations SET locator_json = '{broken' "
+                "WHERE message_id = ?", (message["id"],))
+            self.store.conn.execute(
+                "UPDATE messages SET attachments_json = '[broken' "
+                "WHERE id = ?", (message["id"],))
+            self.store.conn.commit()
+        app, port = self.start_server()
+        status, _h, body = self.request(
+            port, "GET", f"/case/{case_id}")
+        self.assertEqual(status, 200)
+        self.assertIn("原本参照の記録が壊れています", body)
+        self.assertIn("添付情報の記録が壊れている", body)
+        status, _h, body = self.request(
+            port, "GET", f"/message/{message['id']}/attachment/0")
+        self.assertEqual(status, 404)
+        self.assertIn("壊れています", body)
+        # A broken tag-rule condition is reported, not applied
+        # through the summary keyword.
+        with self.store.lock:
+            self.store.conn.execute(
+                "INSERT INTO tag_rules(tag, field, keyword, regex, "
+                "cond_json, created_at) VALUES "
+                "('壊', 'all', '優先度4', 0, '{broken', '2026-01-01')")
+            self.store.conn.commit()
+        self.store._tag_rules_cache = None
+        errors = self.store.dangerous_tag_rule_errors()
+        self.assertTrue(any("記録が壊れている" in e for e in errors))
+
+    # -- 24: accessibility and narrow screens --------------------
+    def test_viewport_keyboard_and_table_scroll(self):
+        app, port = self.start_server()
+        status, _h, body = self.request(port, "GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn('name="viewport"', body)
+        self.assertIn("table-wrap", body)
+        self.assertIn("tag-edit-btn", body)
+        self.assertIn("タグ編集", body)
+        self.assertIn(":focus-visible", body)
+        self.assertIn("tabindex='0'", body)
+        self.assertIn("aria-label='期限を変更'", body)
+
+    # -- 25 + schema version -------------------------------------
+    def test_schema_version_recorded_and_newer_refused(self):
+        version = self.store.conn.execute(
+            "PRAGMA user_version").fetchone()[0]
+        self.assertEqual(version, mcm.SCHEMA_VERSION)
+        with self.store.lock:
+            self.store.conn.execute("PRAGMA user_version = 999")
+            self.store.conn.commit()
+        self.store.conn.close()
+        with self.assertRaises(mcm.SchemaTooNewError):
+            mcm.Store(self.root / "data")
+        # The refused open did not rewrite the version.
+        conn = sqlite3.connect(
+            str(self.root / "data" / "mail_cases.sqlite3"))
+        try:
+            self.assertEqual(conn.execute(
+                "PRAGMA user_version").fetchone()[0], 999)
+            conn.execute(
+                f"PRAGMA user_version = {mcm.SCHEMA_VERSION}")
+            conn.commit()
+        finally:
+            conn.close()
+        self.store = mcm.Store(self.root / "data")
+
+    def test_log_rotation(self):
+        log = self.root / "app.log"
+        log.write_text("x" * 100, encoding="utf-8")
+        old_max = mcm.LOG_MAX_BYTES
+        mcm.LOG_MAX_BYTES = 10
+        try:
+            mcm.rotate_log_file(log)
+        finally:
+            mcm.LOG_MAX_BYTES = old_max
+        self.assertFalse(log.exists())
+        self.assertTrue((self.root / "app.log.1").exists())
+
 
 
 
