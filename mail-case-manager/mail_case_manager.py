@@ -60,7 +60,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.19"
+VERSION = "0.9.20"
 # Database schema version, recorded in PRAGMA user_version.
 # Bump when a release changes the schema in a way older
 # releases cannot safely read; a database newer than this is
@@ -8956,6 +8956,7 @@ th,td{border-bottom:1px solid #e5e9f0;padding:8px;text-align:left;vertical-align
 th{background:#eef2f8}
 .badge{display:inline-block;padding:1px 8px;border-radius:10px;background:#e8edf5;font-size:12px}
 .top-tag{font-size:15px;font-weight:700;padding:4px 14px;border:2px solid var(--accent);background:#fff;color:var(--accent);text-decoration:none}
+.top-tag.active{background:var(--accent);color:#fff}
 .new{background:#ffe1a8;color:#7a4a00;font-weight:700}button.badge.new{cursor:pointer;border:0;font:inherit;font-weight:700}.overdue{background:#ffc9c9}.missing{background:#e0e0e0;color:#666}
 .status-0{background:#ffd9d9;color:#7a1f1f}.status-1{background:#d3e5ff;color:#1d4470}
 .status-2{background:#ffe9b8;color:#6b5310}.status-3{background:#e0e0e0;color:#666}
@@ -9017,7 +9018,10 @@ input,select,textarea{max-width:100%}
 textarea{width:min(100%,720px)}
 button.due-view{background:none;color:inherit;font:inherit;
  text-align:left;padding:0;border-radius:4px}
-.tag-edit-btn{padding:1px 8px;font-size:12px;margin-left:6px}
+.tag-edit-btn{position:absolute;width:1px;height:1px;overflow:hidden;
+ clip:rect(0 0 0 0);white-space:nowrap;border:0;padding:0}
+.tag-edit-btn:focus-visible{position:static;width:auto;height:auto;
+ overflow:visible;clip:auto;padding:1px 8px;font-size:12px;margin-left:6px}
 .snippet:focus{outline:3px solid var(--accent);outline-offset:2px}
 @media (max-width:700px){
  main{padding:0 6px 32px;margin-top:10px}
@@ -10186,7 +10190,7 @@ def make_handler(app: App):
                         f"<button type='button' class='due-view{overdue}' "
                         f"aria-label='期限を変更' "
                         f"title='クリックで期限を変更' "
-                        f"onclick=\"editDue(this)\">{text or '期限なし'}</button>"
+                        f"onclick=\"editDue(this)\">{text or '&nbsp;'}</button>"
                         f"<span class='due-edit' hidden>"
                         f"<input type='date' name='row_due_{case['id']}' "
                         f"aria-label='期限' "
@@ -10377,13 +10381,63 @@ def make_handler(app: App):
             # Tag name only; counting cases per top tag on every
             # list page was one more aggregate scan to keep fresh.
             top_tag_chips = "".join(
-                f"<a class='badge top-tag' "
+                f"<a class='badge top-tag"
+                f"{' active' if tag == tag_filter and tag_mode == 'has' else ''}' "
                 f"href='/?tag={urllib.parse.quote(tag)}'>"
                 f"{esc(tag)}</a> "
                 for tag in top_tags)
+            # Quick tag picker beside the pinned tags: choosing a
+            # tag filters the list at once, keeping the other
+            # conditions.  The search form's tag select and its
+            # has / has-not mode stay the detailed control; this
+            # picker only ever sets the has mode, and a has-not
+            # filter shows as its own placeholder so picking the
+            # same tag switches back to has.
+            def tag_pick_url(tag):
+                q = {k: v for k, v in params.items()
+                     if k not in ("page", "tag", "tag_mode", "msg")}
+                if tag:
+                    q["tag"] = tag
+                return "/?" + urllib.parse.urlencode(q) if q else "/"
+
+            pick_tags = list(all_tags)
+            if tag_filter and tag_filter not in pick_tags:
+                pick_tags.append(tag_filter)
+            if tag_filter and tag_mode == "not":
+                pick_placeholder = (
+                    f"<option value='' selected>"
+                    f"「{esc(tag_filter)}」が付いていない</option>")
+            elif tag_filter:
+                pick_placeholder = (
+                    "<option value=''>タグを選んで表示</option>")
+            else:
+                pick_placeholder = (
+                    "<option value='' selected>タグを選んで表示</option>")
+            tag_pick_options = pick_placeholder + "".join(
+                f"<option value='{esc(tag_pick_url(t))}'"
+                f"{' selected' if t == tag_filter and tag_mode == 'has' else ''}>"
+                f"{esc(t)}</option>"
+                for t in pick_tags)
+            tag_pick_html = ""
+            if pick_tags:
+                tag_pick_html = (
+                    f"<label class='small'>タグで表示 "
+                    f"<select id='tag-pick' aria-label='タグを選んで表示' "
+                    f"onchange=\"if(this.value)location.href=this.value\">"
+                    f"{tag_pick_options}</select></label>")
+            tag_filter_note = ""
+            if tag_filter:
+                shown_mode = ("付いていない" if tag_mode == "not"
+                              else "付いている")
+                tag_filter_note = (
+                    f" <span class='small'>「{esc(tag_filter)}」が"
+                    f"{shown_mode}案件を表示中 "
+                    f"<a href='{esc(tag_pick_url(''))}'>"
+                    f"タグ絞り込みを解除</a></span>")
             top_tags_html = (
-                f"<p style='margin:8px 0'>{top_tag_chips}</p>"
-                if top_tag_chips else "")
+                f"<p style='margin:8px 0'>{top_tag_chips}"
+                f"{tag_pick_html}{tag_filter_note}</p>"
+                if top_tag_chips or tag_pick_html else "")
             content = f"""
 {msg_note}{scan_note}{self.bulk_note_html()}{truncated_note}
 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
@@ -10484,15 +10538,27 @@ def make_handler(app: App):
  </div>
 </div>
 <p>{pager}</p>
-<div class="card"><h3 style="margin-top:0">期間で一括操作</h3>
+<div class="card"><h3 style="margin-top:0">期間で一括操作: ステータス変更 / 新着マーク削除</h3>
+<p class="small">期間内の案件に対して、次の二つのどちらかを実行できます。まず対象件数を確認します。</p>
 <form method="post" action="/cases/bulk-by-period/preview">
  <input type="hidden" name="csrf" value="{app.csrf}">
  <label>最新メール日 <input type="date" name="date_from"> 以降</label>
  <label><input type="date" name="date_to"> 以前</label>
  <select name="current_status">{current_status_options}</select>
- <label>→ <select name="status">{bulk_status_options}</select> に</label>
- <button type="submit" class="sub">対象件数を確認</button>
- <p class="small">最新メール日が期間内の案件が対象です。期間内にメールがあっても、最新メールが期間外の案件は対象になりません。日付は片方だけの指定でも構いません。両方空欄ならすべての案件が対象です。対象件数を確認してから、ステータスの一括変更と新着マークの一括削除のどちらかを実行できます。</p>
+ <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+  <div class="card" style="flex:1 1 300px;margin-bottom:0">
+   <strong>ステータスを一括変更</strong>
+   <p class="small">対象のステータスを
+   <select name="status">{bulk_status_options}</select>
+   に変えます。新着マークも消えます。</p>
+  </div>
+  <div class="card" style="flex:1 1 300px;margin-bottom:0">
+   <strong>新着マークを一括削除</strong>
+   <p class="small">ステータスは変わらず、新着マークだけが消えます。</p>
+  </div>
+ </div>
+ <p style="margin:10px 0 0"><button type="submit" class="sub">対象件数を確認</button></p>
+ <p class="small">最新メール日が期間内の案件が対象です。期間内にメールがあっても、最新メールが期間外の案件は対象になりません。日付は片方だけの指定でも構いません。両方空欄ならすべての案件が対象です。</p>
 </form></div>
 <script>
 // In-place edits reload the list so the header counts, sort
@@ -12650,26 +12716,38 @@ pollBulk();
                 if form.get("current_status"):
                     period += f" / 現在のステータス {form['current_status']}"
                 content = f"""
-<div class="card"><h3 style="margin-top:0">期間で一括操作の確認</h3>
+<div class="card"><h3 style="margin-top:0">期間で一括操作の確認: ステータス変更 / 新着マーク削除</h3>
 <p>対象: {esc(period)}</p>
 <p>対象の案件は {fmt_num(counts['matched'])} 件です。
-ステータスを「{esc(form.get('status', ''))}」に変えると
-{fmt_num(counts['status_cases'])} 件が変わり、新着マークが
-付いているのは {fmt_num(counts['new_cases'])} 件です。</p>
-<p class="small">ステータス変更では新着マークも消えます。元に戻せません。</p>
-<form method="post" action="/cases/bulk-status-by-date"
- onsubmit="return confirm('対象の案件すべてのステータスを変更します。元に戻せません。よろしいですか?')">
- <input type="hidden" name="csrf" value="{app.csrf}">
- {hidden}
- <button type="submit" class="sub">ステータスを「{esc(form.get('status', ''))}」に一括変更</button>
-</form>
-<form method="post" action="/cases/clear-new-by-period" style="margin-top:8px"
- onsubmit="return confirm('対象の案件の新着マークを一括削除します。元に戻せません。よろしいですか?')">
- <input type="hidden" name="csrf" value="{app.csrf}">
- {hidden}
- <button type="submit" class="sub">新着マークを一括削除</button>
- <a href="/">やめる</a>
-</form></div>"""
+次の二つのどちらかを実行できます。どちらも元に戻せません。</p>
+<div style="display:flex;gap:8px;flex-wrap:wrap">
+ <div class="card" style="flex:1 1 300px;margin-bottom:0">
+  <strong>ステータスを一括変更</strong>
+  <p>{fmt_num(counts['status_cases'])} 件のステータスが
+  「{esc(form.get('status', ''))}」に変わり、新着マークも消えます。
+  タグ・メモ・期限は変わりません。</p>
+  <form method="post" action="/cases/bulk-status-by-date"
+   onsubmit="return confirm('対象の案件のステータスを変更し、新着マークも消します。元に戻せません。よろしいですか?')">
+   <input type="hidden" name="csrf" value="{app.csrf}">
+   {hidden}
+   <button type="submit" class="sub">ステータスを「{esc(form.get('status', ''))}」に一括変更</button>
+  </form>
+ </div>
+ <div class="card" style="flex:1 1 300px;margin-bottom:0">
+  <strong>新着マークを一括削除</strong>
+  <p>新着マークが付いている {fmt_num(counts['new_cases'])} 件から
+  新着マークだけが消えます。ステータス・タグ・メモ・期限は
+  変わりません。</p>
+  <form method="post" action="/cases/clear-new-by-period"
+   onsubmit="return confirm('対象の案件の新着マークだけを削除します。ステータスは変わりません。元に戻せません。よろしいですか?')">
+   <input type="hidden" name="csrf" value="{app.csrf}">
+   {hidden}
+   <button type="submit" class="sub">新着マークを一括削除</button>
+  </form>
+ </div>
+</div>
+<p style="margin-bottom:0"><a href="/">やめる</a></p>
+</div>"""
                 self.send_html(self.page("期間で一括操作", content))
             elif path == "/cases/bulk-status-by-date":
                 if form.get("status", "") not in STATUSES:
