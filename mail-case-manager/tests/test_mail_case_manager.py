@@ -1602,6 +1602,43 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertIn("class='badge top-tag'", body)
         self.assertNotIn("未対応 1 件", body)
         self.assertIn("placeholder=\"検索語 (-語で除外)\"", body)
+        # Quick tag picker beside the pinned tags: choosing a tag
+        # filters at once and keeps the other conditions, the
+        # current filter and a clear link are shown, and a
+        # has-not filter can switch back to has.
+        self.store.bulk_update_tags([case["id"]], ["重要", "後で"])
+        status_q = urllib.parse.quote("対応中")
+        status, _h, body = request(
+            "GET", f"/?status={status_q}")
+        self.assertEqual(status, 200)
+        self.assertIn("id='tag-pick'", body)
+        self.assertIn("タグを選んで表示", body)
+        self.assertIn(
+            f"value='/?status={status_q}&amp;"
+            f"tag={urllib.parse.quote('後で')}'", body)
+        status, _h, body = request(
+            "GET", "/?tag=" + urllib.parse.quote("後で"))
+        self.assertEqual(status, 200)
+        self.assertIn("HTTP依頼", body)
+        self.assertIn("「後で」が付いている案件を表示中", body)
+        self.assertIn("タグ絞り込みを解除", body)
+        self.assertIn(
+            f"value='/?tag={urllib.parse.quote('後で')}' selected",
+            body)
+        status, _h, body = request(
+            "GET", "/?tag=" + urllib.parse.quote("後で")
+            + "&tag_mode=not")
+        self.assertEqual(status, 200)
+        self.assertNotIn("HTTP依頼", body)
+        self.assertIn("「後で」が付いていない案件を表示中", body)
+        self.assertIn(
+            "<option value='' selected>「後で」が付いていない</option>",
+            body)
+        self.assertIn(
+            f"value='/?tag={urllib.parse.quote('後で')}'>後で</option>",
+            body)
+        self.store.bulk_update_tags(
+            [case["id"]], ["重要", "後で"], remove=True)
         # Tags page offers a dropdown for top tags as well as the
         # checkboxes and the new-tag input, and saving through the
         # dropdown adds the tag.
@@ -1665,7 +1702,12 @@ class MailCaseManagerTest(unittest.TestCase):
         # there.  Both dates empty means every case.
         status, _h, body = request("GET", "/")
         self.assertEqual(status, 200)
-        self.assertIn("期間で一括操作", body)
+        self.assertIn(
+            "期間で一括操作: ステータス変更 / 新着マーク削除", body)
+        self.assertIn("ステータスを一括変更", body)
+        self.assertIn("新着マークを一括削除", body)
+        self.assertIn(
+            "ステータスは変わらず、新着マークだけが消えます", body)
         self.assertIn("/cases/bulk-by-period/preview", body)
         self.assertIn("最新メール日が期間内の案件が対象です", body)
         with self.store.lock:
@@ -1680,7 +1722,13 @@ class MailCaseManagerTest(unittest.TestCase):
             headers={"Content-Type": "application/x-www-form-urlencoded"})
         self.assertEqual(status, 200)
         self.assertIn("対象の案件は 1 件です", body)
-        self.assertIn("新着マークが", body)
+        self.assertIn("ステータスを一括変更", body)
+        self.assertIn("新着マークも消えます", body)
+        self.assertIn("新着マークを一括削除", body)
+        self.assertIn("新着マークだけが消えます", body)
+        self.assertIn(
+            "ステータス・タグ・メモ・期限は\n  変わりません", body)
+        self.assertIn("/cases/bulk-status-by-date", body)
         self.assertIn("/cases/clear-new-by-period", body)
         self.assertEqual(
             self.store.get_case(case["id"])["new_flag"], 1)
@@ -1690,6 +1738,9 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertEqual(status, 303)
         self.assertEqual(
             self.store.get_case(case["id"])["new_flag"], 0)
+        # Clearing the new flag by period leaves the status alone.
+        self.assertEqual(
+            self.store.get_case(case["id"])["status"], "対応中")
 
         # PDF attachment is served inline with nosniff.
         status, headers, _b = request(
@@ -5136,7 +5187,10 @@ class PriorityFourFixTest(unittest.TestCase):
         self.assertIn('name="viewport"', body)
         self.assertIn("table-wrap", body)
         self.assertIn("tag-edit-btn", body)
-        self.assertIn("タグ編集", body)
+        # The tag-edit button is hidden until keyboard focus, and an
+        # unset due date shows as a blank cell, not a label.
+        self.assertIn(".tag-edit-btn:focus-visible", body)
+        self.assertNotIn("期限なし", body)
         self.assertIn(":focus-visible", body)
         self.assertIn("tabindex='0'", body)
         self.assertIn("aria-label='期限を変更'", body)
