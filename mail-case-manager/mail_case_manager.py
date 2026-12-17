@@ -60,7 +60,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.20"
+VERSION = "0.9.21"
 # Database schema version, recorded in PRAGMA user_version.
 # Bump when a release changes the schema in a way older
 # releases cannot safely read; a database newer than this is
@@ -216,6 +216,80 @@ def log_error(label: str, exc: BaseException) -> None:
                          f"{label}\n{text}")
     except OSError:
         pass
+
+
+@dataclass
+class _ScanTiming:
+    """Stage totals for one scan run, for the [timing]
+    breakdown line written when the scan ends.  A normal scan
+    of a large mailbox takes tens of minutes and the slow-mail
+    lines alone cannot say where it goes: file reading, the
+    unchanged-mail check, re-parsing, or database writes."""
+
+    count_seconds: float = 0.0
+    counted: bool = False
+    fetch_seconds: float = 0.0
+    unchanged_seconds: float = 0.0
+    parse_seconds: float = 0.0
+    write_seconds: float = 0.0
+    missing_seconds: float = 0.0
+    missing_ran: bool = False
+    finish_seconds: float = 0.0
+    # Counted at the skip decision, so a mail that then
+    # fails to write is included here but not in found;
+    # the error count on the same line explains the gap.
+    skipped: int = 0        # unchanged, re-parse skipped
+    reparsed: int = 0
+    not_eligible: int = 0   # of reparsed: no Message-ID / no raw
+    found: int = 0
+    errors: int = 0
+    cancelled: bool = False
+    failed: bool = False    # unexpected exception escaped
+
+
+def log_scan_timing(source_name: str, quick: bool,
+                    timing: _ScanTiming,
+                    total_seconds: float) -> None:
+    """One [timing] line with the scan stage breakdown.
+
+    Written for every scan end -- completed, with errors,
+    cancelled, or cut short by an unexpected exception -- so
+    a missing line never has to be interpreted.  The stages
+    are disjoint parts of the total; whatever is left
+    (progress reporting, locator JSON, error rollback, ...)
+    is shown as その他 instead of being silently dropped."""
+    def stage(label, seconds, ran=True):
+        return (f"{label} {seconds:.3f}秒" if ran
+                else f"{label} 未実行")
+
+    known = (timing.count_seconds + timing.fetch_seconds
+             + timing.unchanged_seconds + timing.parse_seconds
+             + timing.write_seconds + timing.missing_seconds
+             + timing.finish_seconds)
+    other = max(0.0, total_seconds - known)
+    status = ("異常終了" if timing.failed else
+              "中止" if timing.cancelled else
+              "エラーあり" if timing.errors else "完了")
+    kind = "クイック" if quick else "通常"
+    detail = " ".join([
+        f"ソース:{source_name}", status,
+        f"検出 {timing.found}通", f"エラー {timing.errors}件",
+        stage("件数確認", timing.count_seconds, timing.counted),
+        stage("読み出し", timing.fetch_seconds),
+        stage("未変更判定", timing.unchanged_seconds),
+        stage("再解析", timing.parse_seconds),
+        stage("DB書き込み", timing.write_seconds),
+        stage("欠落判定", timing.missing_seconds,
+              timing.missing_ran),
+        stage("終了処理", timing.finish_seconds),
+        stage("その他", other),
+        f"省略 {timing.skipped}通",
+        f"再解析 {timing.reparsed}通",
+        f"(うち省略対象外 {timing.not_eligible}通)",
+    ])
+    log_timing(f"{kind}スキャン内訳", total_seconds, detail=detail)
+
+
 PAGE_SIZES = [10, 20, 30, 40, 50, 100]
 ACCENT_PRESETS = {
     "#23406b": "紺 (既定)",
@@ -1063,7 +1137,7 @@ def scan_record_html(label: str, at, seconds, result) -> str:
     if not at:
         return f"{esc(label)}: 未実施"
     error_note = " エラーあり" if result and "エラー" in result else ""
-    return (f"{esc(label)}: {esc(format_date(at))}{error_note}<br>"
+    return (f"{esc(label)}: {esc(format_date(at))}終了{error_note}<br>"
             f"<span class='small'>所要時間 "
             f"{esc(format_scan_duration(seconds))}"
             + (f" / {esc(result)}" if result else "")
@@ -5049,7 +5123,32 @@ class Store:
     def _scan_source_inner(self, source: Source, progress=None,
                            quick: bool = False,
                            session: dict | None = None) -> dict:
+        # The stage breakdown line goes to data/app.log on
+        # every end path, including an unexpected exception
+        # escaping the scan, so a scan that produced no line
+        # is never a case to guess about.  Timing only: the
+        # scan result and behaviour are unchanged.
+        timing = _ScanTiming()
         scan_started = time.monotonic()
+        try:
+            result = self._scan_source_run(
+                source, progress, quick, session, timing,
+                scan_started)
+            timing.found = result["found"]
+            timing.errors = len(result["errors"])
+            timing.cancelled = result["cancelled"]
+        except BaseException:
+            timing.failed = True
+            raise
+        finally:
+            log_scan_timing(source.name, quick, timing,
+                            time.monotonic() - scan_started)
+        return result
+
+    def _scan_source_run(self, source: Source, progress,
+                         quick: bool, session: dict | None,
+                         timing: _ScanTiming,
+                         scan_started: float) -> dict:
         scanner = SCANNERS[source.type]
         since = None
         if quick and source.last_scan_at:
@@ -5075,8 +5174,13 @@ class Store:
         # imported.
         cancelled = self._scan_cancelled(session)
         report(0, None)
-        total = (None if cancelled else
-                 count_source_messages(source, since=since))
+        total = None
+        if not cancelled:
+            count_started = time.monotonic()
+            total = count_source_messages(source, since=since)
+            timing.count_seconds = \
+                time.monotonic() - count_started
+            timing.counted = True
         cancelled = cancelled or self._scan_cancelled(session)
         report(0, total)
         errors: list[str] = []
@@ -5095,14 +5199,34 @@ class Store:
         iterator = None
         try:
             if not cancelled:
-                iterator = scanner(source, errors, since=since,
-                                   warnings=warnings)
+                fetch_started = time.monotonic()
+                try:
+                    iterator = scanner(source, errors, since=since,
+                                       warnings=warnings)
+                finally:
+                    timing.fetch_seconds += \
+                        time.monotonic() - fetch_started
             last_report = 0.0
-            for item in iterator or ():
+            while iterator is not None:
+                # next() is called explicitly so the wait for
+                # the scanner to produce the next mail (file
+                # reads, container parsing, and for PST/MSG
+                # the pre-parse) is separable from the
+                # per-mail work below.
+                fetch_started = time.monotonic()
+                try:
+                    item = next(iterator)
+                except StopIteration:
+                    item = None
+                finally:
+                    item_started = time.monotonic()
+                    timing.fetch_seconds += \
+                        item_started - fetch_started
+                if item is None:
+                    break
                 if self._scan_cancelled(session):
                     cancelled = True
                     break
-                item_started = time.monotonic()
                 current = str(item.locator.get("path", item.folder_path))
                 if item_started - last_report > 0.5:
                     # Name the mail being processed, so a stall on
@@ -5110,10 +5234,18 @@ class Store:
                     # progress display instead of a frozen count.
                     report(found, total, current=current)
                     last_report = item_started
+                # Stage boundaries for the breakdown line: a
+                # few monotonic calls per mail, charged to
+                # the stage that was running if the mail
+                # fails part-way (see the except below).
+                stage = ""
+                stage_started = item_started
                 try:
                     container = str(item.locator.get("path", ""))
                     locator_json = json.dumps(
                         item.locator, ensure_ascii=False)
+                    stage = "unchanged"
+                    stage_started = time.monotonic()
                     raw_hash = (raw_content_hash(item.raw)
                                 if item.raw else "")
                     # Byte-identical original: the stored parse
@@ -5128,21 +5260,38 @@ class Store:
                     # outside the lock, as before.
                     message_id = None
                     unchanged_case_id = None
+                    eligible = False
                     if raw_hash:
                         with self.lock:
-                            found_unchanged = \
+                            found_unchanged, eligible = \
                                 self._unchanged_message_id(
                                     item.raw, raw_hash)
                         if found_unchanged is not None:
                             message_id, unchanged_case_id = \
                                 found_unchanged
+                    boundary = time.monotonic()
+                    timing.unchanged_seconds += \
+                        boundary - stage_started
+                    stage_started = boundary
+                    if message_id is not None:
+                        timing.skipped += 1
+                    else:
+                        timing.reparsed += 1
+                        if not eligible:
+                            timing.not_eligible += 1
                     parsed = None
                     if message_id is None:
+                        stage = "parse"
                         parsed = item.parsed \
                             if item.parsed is not None else \
                             parse_raw_mail(item.raw or b"")
                         identity, thread, content_hash = \
                             identity_and_thread(parsed)
+                        boundary = time.monotonic()
+                        timing.parse_seconds += \
+                            boundary - stage_started
+                        stage_started = boundary
+                    stage = "write"
                     with self._scan_write_txn():
                         self.conn.execute("SAVEPOINT scan_item")
                         if parsed is not None:
@@ -5197,7 +5346,22 @@ class Store:
                                 time.monotonic() - batch_started > 0.5:
                             self.conn.commit()
                             batch_started = time.monotonic()
+                    timing.write_seconds += \
+                        time.monotonic() - stage_started
+                    stage = ""
                 except Exception as exc:
+                    # Charge the interrupted stage, so a scan
+                    # full of broken mail still shows where
+                    # its time went.
+                    if stage:
+                        elapsed = \
+                            time.monotonic() - stage_started
+                        if stage == "unchanged":
+                            timing.unchanged_seconds += elapsed
+                        elif stage == "parse":
+                            timing.parse_seconds += elapsed
+                        else:
+                            timing.write_seconds += elapsed
                     # One broken message must not abort the whole scan.
                     with self.lock:
                         try:
@@ -5206,9 +5370,11 @@ class Store:
                         except sqlite3.Error:
                             self.conn.rollback()
                     errors.append(f"{item.locator.get('path', item.folder_path)}: {exc}")
+                    timing.errors = len(errors)
                     continue
                 seen_locations.add((message_id, item.folder_path, container))
                 found += 1
+                timing.found = found
                 item_seconds = time.monotonic() - item_started
                 if item_seconds > 5:
                     log_timing("スキャンの遅いメール", item_seconds,
@@ -5223,6 +5389,7 @@ class Store:
                     updated += 1
         except SourceError as exc:
             errors.append(str(exc))
+            timing.errors = len(errors)
         except Exception as exc:
             # A scanner dying part-way (a PST that stops
             # parsing, a drive that vanishes mid-walk) is an
@@ -5231,14 +5398,22 @@ class Store:
             # the reason stays in the result, instead of the
             # scan crashing with nothing recorded.
             errors.append(f"{source.name}: {exc}")
+            timing.errors = len(errors)
         finally:
             if iterator is not None:
                 close = getattr(iterator, "close", None)
                 if close is not None:
                     close()
         cancelled = cancelled or self._scan_cancelled(session)
-        with self.lock:
-            self.conn.commit()
+        # The scanner may have appended errors directly.
+        timing.errors = len(errors)
+        write_started = time.monotonic()
+        try:
+            with self.lock:
+                self.conn.commit()
+        finally:
+            timing.write_seconds += \
+                time.monotonic() - write_started
         missing = 0
         missing_started = False
         # When anything failed to read (source gone, drive not
@@ -5252,31 +5427,38 @@ class Store:
         # page and progress stay responsive at scan end too.
         if since is None and not errors and not cancelled:
             missing_started = True
-            report(found, total, current="欠落判定中")
-            conn = self._read_connection()
+            timing.missing_ran = True
+            missing_timing_started = time.monotonic()
             try:
-                missing_ids = [
-                    row["id"] for row in conn.execute(
-                        "SELECT id, message_id, folder_path, container "
-                        "FROM locations WHERE source_id = ? "
-                        "AND present = 1", (source.id,))
-                    if (row["message_id"], row["folder_path"],
-                        row["container"]) not in seen_locations]
-            finally:
-                conn.close()
-            for offset in range(0, len(missing_ids), 1000):
-                if self._scan_cancelled(session):
-                    cancelled = True
-                    break
-                chunk = missing_ids[offset:offset + 1000]
-                with self._scan_write_txn():
-                    self.conn.executemany(
-                        "UPDATE locations SET present = 0 WHERE id = ?",
-                        [(i,) for i in chunk])
-                    self.conn.commit()
-                missing += len(chunk)
                 report(found, total, current="欠落判定中")
+                conn = self._read_connection()
+                try:
+                    missing_ids = [
+                        row["id"] for row in conn.execute(
+                            "SELECT id, message_id, folder_path, container "
+                            "FROM locations WHERE source_id = ? "
+                            "AND present = 1", (source.id,))
+                        if (row["message_id"], row["folder_path"],
+                            row["container"]) not in seen_locations]
+                finally:
+                    conn.close()
+                for offset in range(0, len(missing_ids), 1000):
+                    if self._scan_cancelled(session):
+                        cancelled = True
+                        break
+                    chunk = missing_ids[offset:offset + 1000]
+                    with self._scan_write_txn():
+                        self.conn.executemany(
+                            "UPDATE locations SET present = 0 WHERE id = ?",
+                            [(i,) for i in chunk])
+                        self.conn.commit()
+                    missing += len(chunk)
+                    report(found, total, current="欠落判定中")
+            finally:
+                timing.missing_seconds += \
+                    time.monotonic() - missing_timing_started
         self._title_synced_cases = None
+        finish_started = time.monotonic()
         result = (f"検出 {fmt_num(found)} 通 / 新規 {fmt_num(new_messages)} 通 / "
                   f"既存 {fmt_num(updated)} 通 / "
                   f"見つからなくなった場所 {fmt_num(missing)} 件")
@@ -5330,6 +5512,8 @@ class Store:
         # A scan can grow the -wal file by a lot; fold it back now
         # instead of leaving it until the next checkpoint.
         self.checkpoint_wal()
+        timing.finish_seconds += \
+            time.monotonic() - finish_started
         return {"source": source.name, "found": found, "new": new_messages,
                 "updated": updated, "missing_locations": missing,
                 "errors": errors, "warnings": warnings,
@@ -5360,18 +5544,23 @@ class Store:
             if own_session:
                 self.end_scan_session(session)
 
-    def _unchanged_message_id(self, raw: bytes,
-                              raw_hash: str) -> tuple[int, int] | None:
-        """(message id, case id) when these exact bytes were
-        parsed before, else None.  Caller holds the lock.
+    def _unchanged_message_id(
+            self, raw: bytes,
+            raw_hash: str) -> tuple[tuple[int, int] | None, bool]:
+        """((message id, case id) or None, had a Message-ID).
 
-        The record is found by Message-ID identity (including
-        the derived keys a reused Message-ID gets), so no extra
-        index is needed; mail without a Message-ID always
-        re-parses, as its identity is the content itself."""
+        The first value is set when these exact bytes were
+        parsed before.  Caller holds the lock.  The record is
+        found by Message-ID identity (including the derived
+        keys a reused Message-ID gets), so no extra index is
+        needed; mail without a Message-ID always re-parses,
+        as its identity is the content itself.  The second
+        value only feeds the scan timing breakdown, separating
+        mail that could have been skipped from mail that
+        never can."""
         message_id = _raw_message_id(raw)
         if not message_id:
-            return None
+            return None, False
         base = f"mid:{message_id}"
         for row in self.conn.execute(
                 "SELECT id, case_id, raw_hash FROM messages "
@@ -5379,8 +5568,8 @@ class Store:
                 "AND identity_key < ?)",
                 (base, base + "#", base + "#\uffff")):
             if row["raw_hash"] and row["raw_hash"] == raw_hash:
-                return int(row["id"]), int(row["case_id"])
-        return None
+                return (int(row["id"]), int(row["case_id"])), True
+        return None, True
 
     def _upsert_message(self, identity: str, thread: str, content_hash: str,
                         parsed: ParsedMail,
@@ -5825,7 +6014,7 @@ class Store:
                     self._agg_cache_epoch[key] = epoch
                 else:
                     self._agg_cache_epoch.pop(key, None)
-        if key[0] in ("stats", "count", "all_tags",
+        if key[0] in ("stats", "count", "all_tags", "tags_by_use",
                       "tag_status_counts"):
             self._schedule_agg_snapshot()
         return value
@@ -5929,6 +6118,9 @@ class Store:
                              "value": value[0]})
                     elif key[0] == "all_tags":
                         snapshot["all_tags"] = value
+                    elif key[0] == "tags_by_use":
+                        snapshot["tags_by_use"] = [
+                            list(pair) for pair in value]
                     elif key[0] == "tag_status_counts":
                         snapshot["tag_status_counts"] = {
                             "tags": list(key[1]),
@@ -5986,6 +6178,12 @@ class Store:
                              "", "has")] = (count["value"], False)
             if isinstance(snapshot.get("all_tags"), list):
                 entries[("all_tags",)] = snapshot["all_tags"]
+            if isinstance(snapshot.get("tags_by_use"), list):
+                entries[("tags_by_use",)] = [
+                    (str(pair[0]), int(pair[1]))
+                    for pair in snapshot["tags_by_use"]
+                    if isinstance(pair, (list, tuple))
+                    and len(pair) == 2]
             tsc = snapshot.get("tag_status_counts")
             if isinstance(tsc, dict) and isinstance(
                     tsc.get("value"), dict):
@@ -6079,7 +6277,7 @@ class Store:
                 ("統計", lambda: self.stats()),
                 ("件数", lambda: self.count_cases(
                     date_from=date_from, date_to=date_to)),
-                ("タグ", lambda: self.all_tags()),
+                ("タグ", lambda: self.tags_by_use()),
                 # Also run the default first-page list query so
                 # its index and message pages are in the OS
                 # cache; the rows themselves are not cached.
@@ -7490,7 +7688,7 @@ class Store:
                 (status, priority, due_date or None, memo,
                  format_tags(tags), now_iso(), case_id),
                 drop=lambda key: key[0] in (
-                    "stats", "count", "all_tags", "tag_counts",
+                    "stats", "count", "all_tags", "tag_counts", "tags_by_use",
                     "tag_status_counts", "tag_ids"))
         return True
 
@@ -7646,7 +7844,7 @@ class Store:
         changed = self._write_small(
             "UPDATE cases SET tags = ?, updated_at = ? WHERE id = ?",
             (format_tags(wanted), now_iso(), case_id),
-            drop=lambda key: key[0] in ("all_tags", "tag_counts",
+            drop=lambda key: key[0] in ("all_tags", "tag_counts", "tags_by_use",
                                          "tag_status_counts", "tag_ids")
             or (key[0] == "count" and len(key) > 11 and key[11]))
         return wanted if changed else None
@@ -7938,7 +8136,7 @@ class Store:
                 self._after_bulk_write(
                     stale_before,
                     drop=lambda key: key[0] in (
-                        "stats", "count", "all_tags", "tag_counts",
+                        "stats", "count", "all_tags", "tag_counts", "tags_by_use",
                         "tag_status_counts", "tag_ids",
                         "missing_count", "missing_by_folder"))
                 self._clear_search_cache()
@@ -7978,7 +8176,7 @@ class Store:
                 self._after_bulk_write(
                     stale_before,
                     drop=lambda key: key[0] in (
-                        "stats", "count", "all_tags", "tag_counts",
+                        "stats", "count", "all_tags", "tag_counts", "tags_by_use",
                         "tag_status_counts", "tag_ids",
                         "missing_count", "missing_by_folder"))
                 self._clear_search_cache()
@@ -8085,6 +8283,32 @@ class Store:
                     counts[tag] = counts.get(tag, 0) + count
         return sorted(counts.items())
 
+    def tags_by_use(self) -> list[tuple[str, int]]:
+        """Every known tag with its case count, most used first.
+
+        Tag pickers list tags in this order so the ones reached
+        for often sit at the top even as the tag set grows; ties
+        fall back to name order.  Tags named only by an auto-tag
+        rule count as zero and sink to the end."""
+        return list(self._cached(("tags_by_use",),
+                                 self._tags_by_use_uncached))
+
+    def _tags_by_use_uncached(self, conn=None) -> list[tuple[str, int]]:
+        counts: dict[str, int] = {}
+        with self.lock if conn is None else contextlib.nullcontext():
+            conn = conn or self.conn
+            for value, count in conn.execute(
+                    "SELECT tags, COUNT(*) FROM cases WHERE tags <> '' "
+                    "GROUP BY tags"):
+                for tag in parse_tags(value):
+                    counts[tag] = counts.get(tag, 0) + count
+            for (value,) in conn.execute(
+                    "SELECT DISTINCT tag FROM tag_rules WHERE tag <> ''"):
+                for tag in parse_tags(value):
+                    counts.setdefault(tag, 0)
+        return sorted(counts.items(),
+                      key=lambda item: (-item[1], item[0]))
+
     def tag_status_counts(self, tags: list[str]) -> dict:
         """Per tag: (cases with status 未対応, all cases)."""
         cached = self._cached(
@@ -8163,7 +8387,7 @@ class Store:
                     self._after_bulk_write(
                         stale_before,
                         drop=lambda key: key[0] in (
-                            "all_tags", "tag_counts",
+                            "all_tags", "tag_counts", "tags_by_use",
                             "tag_status_counts", "tag_ids")
                         or (key[0] == "count" and len(key) > 11
                             and key[11]))
@@ -8740,7 +8964,7 @@ class Store:
                 self._after_bulk_write(
                     stale_before,
                     drop=lambda key: key[0] in (
-                        "stats", "count", "all_tags", "tag_counts",
+                        "stats", "count", "all_tags", "tag_counts", "tags_by_use",
                         "tag_status_counts", "tag_ids"))
                 self._clear_search_cache()
                 self._report_progress(progress, len(others),
@@ -8930,7 +9154,7 @@ class Store:
                 self._after_bulk_write(
                     stale_before,
                     drop=lambda key: key[0] in (
-                        "stats", "count", "all_tags", "tag_counts",
+                        "stats", "count", "all_tags", "tag_counts", "tags_by_use",
                         "tag_status_counts", "tag_ids"))
                 self._clear_search_cache()
                 self._report_progress(progress, created, created,
@@ -8991,6 +9215,11 @@ td.col-title:hover{background:#eef2f8}
 .tag-menu .tag-menu-new{display:flex;gap:6px}
 .tag-menu .tag-menu-new input{flex:1;min-width:0;padding:4px 6px;font-size:13px}
 .tag-menu .tag-menu-new button{padding:4px 10px;font-size:13px}
+.tag-menu .tag-menu-filter{width:100%;padding:4px 6px;font-size:13px;margin-bottom:6px}
+.tag-picker{display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap;vertical-align:top}
+.tag-picker .tag-filter{width:9em;padding:4px 6px;font-size:13px}
+.tag-checks{display:inline-block;max-height:180px;overflow:auto;vertical-align:top}
+.tag-checks label{display:inline-block;margin:2px 8px 2px 0}
 form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
 label{font-size:13px;color:#3c4657}
 td.date,th.date{white-space:nowrap;min-width:115px}
@@ -9036,6 +9265,81 @@ button.due-view{background:none;color:inherit;font:inherit;
 
 def esc(value) -> str:
     return html.escape(clean_text(value), quote=True)
+
+def tag_label(tag: str, count: int) -> str:
+    """Picker label: the tag plus how many cases carry it."""
+    return f"{tag} ({fmt_num(count)}件)"
+
+
+def tag_picker_html(select_html: str) -> str:
+    """Wrap a tag <select> with a filter box.
+
+    Typing narrows the options to tags containing the text
+    (the page script binds every .tag-filter); the selected
+    option and the placeholder always stay visible so the
+    current value is never hidden.  Options carry data-tag
+    with the plain tag name for matching, since some selects
+    use a URL as the option value."""
+    return ("<span class='tag-picker'>"
+            "<input type='search' class='tag-filter' "
+            "placeholder='タグを絞り込み' "
+            "aria-label='タグ候補を絞り込み' autocomplete='off'>"
+            + select_html + "</span>")
+
+
+def tag_options_html(tags, selected: str = "",
+                     placeholder: str = "") -> str:
+    """Options for a tag select, most used first, with counts.
+
+    tags is a tags_by_use list of (tag, count).  A selected tag
+    that is no longer known still gets an option so the current
+    filter stays visible and submittable."""
+    parts = []
+    if placeholder:
+        parts.append(
+            f"<option value=''"
+            f"{' selected' if not selected else ''}>"
+            f"{esc(placeholder)}</option>")
+    names = [tag for tag, _count in tags]
+    for tag, count in tags:
+        parts.append(
+            f"<option value='{esc(tag)}' data-tag='{esc(tag)}'"
+            f"{' selected' if tag == selected else ''}>"
+            f"{esc(tag_label(tag, count))}</option>")
+    if selected and selected not in names:
+        parts.append(
+            f"<option value='{esc(selected)}' "
+            f"data-tag='{esc(selected)}' selected>"
+            f"{esc(selected)}</option>")
+    return "".join(parts)
+
+
+def tag_checks_html(tags, checked, name: str) -> str:
+    """Tag checkboxes with a filter box, checked tags first.
+
+    The rest follow most-used order with counts.  Filtering
+    hides labels that do not match, but a checked tag always
+    stays visible so it cannot be forgotten while hidden."""
+    checked = list(checked)
+    ordered = ([pair for pair in tags if pair[0] in checked]
+               + [pair for pair in tags if pair[0] not in checked])
+    known = {tag for tag, _count in tags}
+    ordered += [(tag, 0) for tag in checked if tag not in known]
+    if not ordered:
+        return "<span class='small'>既存タグはまだありません</span>"
+    labels = " ".join(
+        f"<label data-tag='{esc(tag)}'>"
+        f"<input type='checkbox' name='{esc(name)}' "
+        f"value='{esc(tag)}'"
+        f"{' checked' if tag in checked else ''}> "
+        f"{esc(tag_label(tag, count))}</label>"
+        for tag, count in ordered)
+    return ("<span class='tag-picker'>"
+            "<input type='search' class='tag-filter' "
+            "placeholder='タグを絞り込み' "
+            "aria-label='タグ候補を絞り込み' autocomplete='off'>"
+            f"<span class='tag-checks'>{labels}</span></span>")
+
 
 
 def render_body_html(body: str, fold_quotes: bool = True) -> str:
@@ -9712,7 +10016,33 @@ def make_handler(app: App):
 <span class="small" style="color:#cdd8ea">未完了 {fmt_num(stats['open_cases'])} 件 /
 新着あり {fmt_num(stats['new_cases'])} 件 / 期限超過 {fmt_num(stats['overdue'])} 件 /
 メール {fmt_num(stats['messages'])} 通</span>{shutdown_form}</header>
-<main>{warnings}{content}</main></body></html>"""
+<main>{warnings}{content}</main><script>
+// Tag pickers: typing in the filter box narrows the sibling
+// select options / checkboxes to tags containing the text.
+// The selected option, the placeholder, and checked tags
+// always stay visible.
+document.querySelectorAll('.tag-filter').forEach(function(input){{
+  input.addEventListener('input', function(){{
+    const picker = input.closest('.tag-picker');
+    if (!picker) return;
+    const q = input.value.trim().toLowerCase();
+    picker.querySelectorAll('option[data-tag]').forEach(
+      function(option){{
+        option.hidden = !!q && !option.selected
+          && !option.dataset.tag.toLowerCase().includes(q);
+      }});
+    picker.querySelectorAll('.tag-checks label[data-tag]').forEach(
+      function(label){{
+        const box = label.querySelector('input[type=checkbox]');
+        label.hidden = !!q && !(box && box.checked)
+          && !label.dataset.tag.toLowerCase().includes(q);
+      }});
+  }});
+  input.addEventListener('keydown', function(event){{
+    if (event.key === 'Enter') event.preventDefault();
+  }});
+}});
+</script></body></html>"""
 
         def _content_length(self) -> int:
             raw = self.headers.get("Content-Length")
@@ -9980,10 +10310,11 @@ def make_handler(app: App):
                 return (f"<label><input type='checkbox' name='{key}' "
                         f"value='1'{mark}> {label}</label>")
 
-            tag_options = "<option value=''>タグ問わず</option>" + "".join(
-                f"<option value='{esc(t)}'"
-                f"{' selected' if cond['tag'] == t else ''}>{esc(t)}</option>"
-                for t in store.all_tags())
+            tag_select = tag_picker_html(
+                "<select name='tag'>"
+                + tag_options_html(store.tags_by_use(),
+                                   cond["tag"], "タグ問わず")
+                + "</select>")
             tag_mode_options = "".join(
                 f"<option value='{v}'"
                 f"{' selected' if cond['tag_mode'] == v else ''}>"
@@ -10016,7 +10347,7 @@ def make_handler(app: App):
 <p><label>日付 <input type="date" name="date_from" value="{esc(cond['date_from'])}">
  〜 <input type="date" name="date_to" value="{esc(cond['date_to'])}"></label>
  <label>ステータス <select name="status">{status_options}</select></label>
- <label>タグ <select name="tag">{tag_options}</select></label>
+ <span>タグ {tag_select}</span>
  <select name="tag_mode" title="タグの有無">{tag_mode_options}</select></p>
 <p>{check('has_attachment', '添付ありのみ')} {check('only_new', '新着ありのみ')}
  {check('only_missing', '原本なしのみ')}</p>
@@ -10292,23 +10623,35 @@ def make_handler(app: App):
             bulk_status_options = "".join(
                 f"<option>{s}</option>" for s in STATUSES)
             tags_started = time.monotonic()
-            all_tags = store.all_tags()
+            tags_by_use = store.tags_by_use()
+            all_tags = [t for t, _count in tags_by_use]
             tags_seconds = time.monotonic() - tags_started
-            tag_filter_options = "<option value=''>タグ問わず</option>" + "".join(
-                f"<option value='{esc(t)}'"
-                f"{' selected' if t == tag_filter else ''}>{esc(t)}</option>"
-                for t in all_tags)
+            tag_filter_select = tag_picker_html(
+                "<select name='tag'>"
+                + tag_options_html(tags_by_use, tag_filter,
+                                   "タグ問わず")
+                + "</select>")
             tag_mode_options = "".join(
                 f"<option value='{v}'"
                 f"{' selected' if tag_mode == v else ''}>{label}</option>"
                 for v, label in (("has", "付いている"),
                                  ("not", "付いていない")))
-            bulk_tag_options = "<option value=''>既存タグから選択</option>" + "".join(
-                f"<option value='{esc(t)}'>{esc(t)}</option>" for t in all_tags)
-            # One shared tag menu for every row; the known tags ride
-            # along once instead of as checkboxes in each row.
+            bulk_tag_select = tag_picker_html(
+                "<select name='bulk_tag'>"
+                + tag_options_html(tags_by_use, "",
+                                   "既存タグから選択")
+                + "</select>")
+            # One shared tag menu for every row; the known tags
+            # (with case counts, most used first) ride along once
+            # instead of as checkboxes in each row.
             all_tags_json = json.dumps(
-                all_tags, ensure_ascii=False).replace("</", "<\\/")
+                [{"name": t, "count": count}
+                 for t, count in tags_by_use],
+                ensure_ascii=False).replace("</", "<\\/")
+            search_defaults_json = json.dumps(
+                {"date_from": default_from,
+                 "date_to": today_date.isoformat()},
+                ensure_ascii=False)
             current_status_options = "<option value=''>現在のステータス問わず</option>" + "".join(
                 f"<option value='{s}'>現在「{s}」のみ</option>" for s in STATUSES)
 
@@ -10400,9 +10743,9 @@ def make_handler(app: App):
                     q["tag"] = tag
                 return "/?" + urllib.parse.urlencode(q) if q else "/"
 
-            pick_tags = list(all_tags)
-            if tag_filter and tag_filter not in pick_tags:
-                pick_tags.append(tag_filter)
+            pick_tags = list(tags_by_use)
+            if tag_filter and tag_filter not in all_tags:
+                pick_tags.append((tag_filter, 0))
             if tag_filter and tag_mode == "not":
                 pick_placeholder = (
                     f"<option value='' selected>"
@@ -10414,17 +10757,22 @@ def make_handler(app: App):
                 pick_placeholder = (
                     "<option value='' selected>タグを選んで表示</option>")
             tag_pick_options = pick_placeholder + "".join(
-                f"<option value='{esc(tag_pick_url(t))}'"
+                f"<option value='{esc(tag_pick_url(t))}' "
+                f"data-tag='{esc(t)}'"
                 f"{' selected' if t == tag_filter and tag_mode == 'has' else ''}>"
-                f"{esc(t)}</option>"
-                for t in pick_tags)
+                f"{esc(tag_label(t, count))}</option>"
+                for t, count in pick_tags)
             tag_pick_html = ""
             if pick_tags:
                 tag_pick_html = (
-                    f"<label class='small'>タグで表示 "
-                    f"<select id='tag-pick' aria-label='タグを選んで表示' "
-                    f"onchange=\"if(this.value)location.href=this.value\">"
-                    f"{tag_pick_options}</select></label>")
+                    "<span class='small'>タグで表示 "
+                    + tag_picker_html(
+                        "<select id='tag-pick' "
+                        "aria-label='タグを選んで表示' "
+                        "onchange=\"if(this.value)"
+                        "location.href=this.value\">"
+                        + tag_pick_options + "</select>")
+                    + "</span>")
             tag_filter_note = ""
             if tag_filter:
                 shown_mode = ("付いていない" if tag_mode == "not"
@@ -10442,14 +10790,14 @@ def make_handler(app: App):
 {msg_note}{scan_note}{self.bulk_note_html()}{truncated_note}
 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
 <details class="card" style="flex:1 1 420px;margin-bottom:8px;padding:8px 12px"{' open' if search_always or query or status or tag_filter or source_id or folder or only_new or only_missing else ''}><summary>検索</summary>
-<form class="filters" method="get" action="/">
+<form class="filters" method="get" action="/" id="search-form">
  <select name="qfield">{field_options}</select>
  <input name="q" value="{esc(query)}" placeholder="検索語 (-語で除外)" size="32">
  <label><input type="checkbox" name="qregex" value="1"{' checked' if query_regex else ''}> 正規表現</label>
  <label>日付 <input type="date" name="date_from" value="{esc(date_from)}"> 以降 〜 <input type="date" name="date_to" value="{esc(date_to)}"> 以前</label>
  <span class="small">日付は片方だけの指定でも構いません。両方空欄なら日付で絞り込みません</span>
  <select name="status">{status_options}</select>
- <select name="tag">{tag_filter_options}</select>
+ {tag_filter_select}
  <select name="tag_mode" title="タグの有無">{tag_mode_options}</select>
  <select name="source">{source_options}</select>
  <input name="folder" value="{esc(folder)}" placeholder="フォルダ名" size="16">
@@ -10457,7 +10805,8 @@ def make_handler(app: App):
  <label><input type="checkbox" name="missing" value="1"{' checked' if only_missing else ''}> 原本なし</label>
  <input type="hidden" name="sort" value="{esc(sort)}">
  <button type="submit">検索</button>
- <button type="button" class="sub" onclick="location.href='/'">条件をクリア</button>
+ <button type="button" class="sub" onclick="clearSearchConditions(this.form)">条件をクリア</button>
+ <span class="small" id="search-cleared-note" hidden>条件を初期値に戻しました。検索ボタンで検索します。</span>
  <a href="/search">詳細検索</a>
  <label style="margin-left:auto">表示件数 <select name="page_size">{size_options}</select></label>
 </form></details>
@@ -10498,6 +10847,10 @@ def make_handler(app: App):
  <button type="submit" class="sub">クイックスキャン</button>
 </form>
 <span class="small">移動したメールは再スキャンで自動追従します。新着は一覧の「新着」クリック・保存・ステータス変更で消えます。</span>
+<div class="card" id="list-stale-note" hidden>
+ <span>表示を更新しました。並び順・件数・絞り込み結果は再読み込みで最新になります。</span>
+ <button type="button" class="sub" onclick="reloadKeepingScroll()">再読み込み</button>
+</div>
 <p style="margin:6px 0">{pager}</p>
 <form method="post" action="/cases/bulk-status">
  <input type="hidden" name="csrf" value="{app.csrf}">
@@ -10514,7 +10867,7 @@ def make_handler(app: App):
   </div>
   <div class="filters">
    <span>タグ:</span>
-   <select name="bulk_tag">{bulk_tag_options}</select>
+   {bulk_tag_select}
    <input name="bulk_tags_new" placeholder="新しいタグ (カンマ区切りで複数可)" size="30">
    <button type="submit" class="sub" formaction="/cases/bulk-tags"
     name="tag_action" value="add">付ける</button>
@@ -10530,7 +10883,8 @@ def make_handler(app: App):
 </table></div>
 </form>
 <div id="tag-menu" class="tag-menu" hidden>
- <div class="small" style="margin-bottom:6px">タグを付ける (チェックで保存)</div>
+ <div class="small" style="margin-bottom:6px">タグを付ける (チェックで保存、よく使う順)</div>
+ <input type="search" class="tag-menu-filter" placeholder="タグを絞り込み" aria-label="タグ候補を絞り込み" autocomplete="off">
  <div class="tag-menu-list"></div>
  <div class="tag-menu-new">
   <input type="text" class="tag-menu-input" placeholder="新しいタグ" autocomplete="off">
@@ -10561,10 +10915,11 @@ def make_handler(app: App):
  <p class="small">最新メール日が期間内の案件が対象です。期間内にメールがあっても、最新メールが期間外の案件は対象になりません。日付は片方だけの指定でも構いません。両方空欄ならすべての案件が対象です。</p>
 </form></div>
 <script>
-// In-place edits reload the list so the header counts, sort
-// order, and filter result are current, not the pre-edit
-// ones.  The scroll position rides along so the row being
-// edited stays in view.
+// In-place edits update only the row and show a note that
+// the header counts, sort order, and filter result catch up
+// on reload; reloading after every edit made the list feel
+// stuck.  The scroll position rides along on that reload so
+// the row being edited stays in view.
 const savedScroll = sessionStorage.getItem('mcm-scroll');
 if (savedScroll !== null) {{
   sessionStorage.removeItem('mcm-scroll');
@@ -10573,6 +10928,35 @@ if (savedScroll !== null) {{
 function reloadKeepingScroll(){{
   sessionStorage.setItem('mcm-scroll', String(window.scrollY));
   location.reload();
+}}
+function markListStale(){{
+  const note = document.getElementById('list-stale-note');
+  if (note) note.hidden = false;
+}}
+// Clear returns the search form to its initial values only;
+// nothing is searched until the search button is pressed.
+// The page size is a saved display setting and stays.
+const searchDefaults = {search_defaults_json};
+function clearSearchConditions(form){{
+  form.elements.qfield.value = 'all';
+  form.elements.q.value = '';
+  form.elements.qregex.checked = false;
+  form.elements.date_from.value = searchDefaults.date_from;
+  form.elements.date_to.value = searchDefaults.date_to;
+  form.elements.status.value = '';
+  form.elements.tag.value = '';
+  form.elements.tag_mode.value = 'has';
+  form.elements.source.value = '0';
+  form.elements.folder.value = '';
+  form.elements.new.checked = false;
+  form.elements.missing.checked = false;
+  form.elements.sort.value = '';
+  form.querySelectorAll('.tag-filter').forEach(function(input){{
+    input.value = '';
+    input.dispatchEvent(new Event('input'));
+  }});
+  const note = document.getElementById('search-cleared-note');
+  if (note) note.hidden = false;
 }}
 // Browsers may restore form values on reload/back, which can make a
 // row select show a status the case does not have.  Force each select
@@ -10650,7 +11034,11 @@ async function updateRowField(field, caseId, kind){{
       return;
     }}
     if (!response.ok) throw new Error(await response.text());
-    reloadKeepingScroll();
+    field.dataset.value = field.value;
+    field.dataset.prev = field.value;
+    field.disabled = false;
+    if (kind === 'due') renderDue(field);
+    markListStale();
   }} catch (e) {{
     field.value = previous;
     field.disabled = false;
@@ -10674,7 +11062,24 @@ async function updateRowStatus(select, caseId){{
       return;
     }}
     if (!response.ok) throw new Error(await response.text());
-    reloadKeepingScroll();
+    select.dataset.status = select.value;
+    select.dataset.prev = select.value;
+    select.className = 'row-status status-' + select.selectedIndex;
+    select.disabled = false;
+    const row = select.closest('tr');
+    if (row) {{
+      row.classList.toggle('done', select.value === '完了');
+      // A status change also clears the new-arrival flag.
+      const badge = row.querySelector('button.badge.new');
+      if (badge) badge.remove();
+      const dueInput = row.querySelector('input.row-due');
+      if (dueInput) {{
+        dueInput.dataset.done =
+          select.value === '完了' ? '1' : '';
+        renderDue(dueInput);
+      }}
+    }}
+    markListStale();
   }} catch (e) {{
     select.value = previous;
     select.disabled = false;
@@ -10689,7 +11094,8 @@ async function clearNewBadge(button, caseId){{
     const response = await fetch('/cases/' + caseId + '/clear-new',
       {{method: 'POST', body: body}});
     if (!response.ok) throw new Error(await response.text());
-    reloadKeepingScroll();
+    button.remove();
+    markListStale();
   }} catch (e) {{
     button.disabled = false;
     alert('新着表示を消せませんでした: ' + e.message);
@@ -10711,35 +11117,70 @@ function closeTagMenu(){{
   tagMenuDirty = false;
   if (tagMenuReturnFocus) tagMenuReturnFocus.focus();
   tagMenuReturnFocus = null;
-  // Counts, order, and any tag filter may have changed.
-  if (wasDirty) reloadKeepingScroll();
+  // Counts, order, and any tag filter may have changed;
+  // the stale note says a reload brings them current.
+  if (wasDirty) markListStale();
+}}
+function knownTagNames(){{
+  return knownTags.map(function(entry){{ return entry.name; }});
+}}
+function rememberTags(tags){{
+  tags.forEach(function(tag){{
+    if (!knownTagNames().includes(tag)) {{
+      knownTags.push({{name: tag, count: 0}});
+    }}
+  }});
 }}
 function renderTagMenuList(){{
   const current = JSON.parse(tagMenuCell.dataset.tags || '[]');
-  const names = knownTags.slice();
+  const entries = knownTags.slice();
   current.forEach(function(tag){{
-    if (!names.includes(tag)) names.push(tag);
+    if (!knownTagNames().includes(tag)) {{
+      entries.push({{name: tag, count: 0}});
+    }}
   }});
+  // Checked tags first, then most used first; the filter box
+  // narrows by substring and never hides a checked tag.
+  entries.sort(function(a, b){{
+    const aChecked = current.includes(a.name) ? 0 : 1;
+    const bChecked = current.includes(b.name) ? 0 : 1;
+    return aChecked - bChecked || b.count - a.count
+      || a.name.localeCompare(b.name);
+  }});
+  const filter = tagMenu.querySelector('.tag-menu-filter');
+  const q = filter ? filter.value.trim().toLowerCase() : '';
   const list = tagMenu.querySelector('.tag-menu-list');
   const scroll = list.scrollTop;
   list.textContent = '';
-  if (!names.length) {{
+  if (!entries.length) {{
     const note = document.createElement('div');
     note.className = 'small';
     note.textContent = '既存のタグはまだありません';
     list.appendChild(note);
   }}
-  names.forEach(function(tag){{
+  let shown = 0;
+  entries.forEach(function(entry){{
+    const tag = entry.name;
+    const checked = current.includes(tag);
+    if (q && !checked && !tag.toLowerCase().includes(q)) return;
+    shown += 1;
     const label = document.createElement('label');
     const box = document.createElement('input');
     box.type = 'checkbox';
     box.value = tag;
-    box.checked = current.includes(tag);
+    box.checked = checked;
     box.addEventListener('change', function(){{ saveTagMenu(box); }});
     label.appendChild(box);
-    label.appendChild(document.createTextNode(' ' + tag));
+    label.appendChild(document.createTextNode(
+      ' ' + tag + ' (' + entry.count + '件)'));
     list.appendChild(label);
   }});
+  if (entries.length && !shown) {{
+    const note = document.createElement('div');
+    note.className = 'small';
+    note.textContent = '絞り込みに合うタグはありません';
+    list.appendChild(note);
+  }}
   list.scrollTop = scroll;
 }}
 function renderTagBadges(cell, tags){{
@@ -10788,10 +11229,7 @@ async function saveTagMenu(changedBox){{
     if (!response.ok) throw new Error(await response.text());
     tagMenuDirty = true;
     const saved = (await response.json()).tags || [];
-    saved.forEach(function(tag){{
-      if (!knownTags.includes(tag)) knownTags.push(tag);
-    }});
-    knownTags.sort();
+    rememberTags(saved);
     renderTagBadges(cell, saved);
     if (tagMenuCell === cell) renderTagMenuList();
   }} catch (e) {{
@@ -10815,9 +11253,8 @@ async function addTagFromMenu(){{
   const current = JSON.parse(tagMenuCell.dataset.tags || '[]');
   added.forEach(function(tag){{
     if (!current.includes(tag)) current.push(tag);
-    if (!knownTags.includes(tag)) knownTags.push(tag);
   }});
-  knownTags.sort();
+  rememberTags(added);
   renderTagMenuList();
   tagMenu.querySelectorAll('.tag-menu-list input').forEach(
     function(box){{ box.checked = current.includes(box.value); }});
@@ -10837,6 +11274,7 @@ function openTagMenu(cell, opener){{
   tagMenuCell = cell;
   tagMenuReturnFocus = opener || null;
   tagMenu.querySelector('.tag-menu-input').value = '';
+  tagMenu.querySelector('.tag-menu-filter').value = '';
   renderTagMenuList();
   tagMenu.hidden = false;
   const rect = cell.getBoundingClientRect();
@@ -10850,8 +11288,7 @@ function openTagMenu(cell, opener){{
       && rect.top > height
     ? rect.top + window.scrollY - height - 4
     : rect.bottom + window.scrollY + 4) + 'px';
-  const first = tagMenu.querySelector(
-    '.tag-menu-list input, .tag-menu-input');
+  const first = tagMenu.querySelector('.tag-menu-filter');
   if (first) first.focus();
 }}
 document.querySelectorAll('td.col-title').forEach(function(cell){{
@@ -10868,6 +11305,14 @@ document.querySelectorAll('td.col-title').forEach(function(cell){{
 }});
 tagMenu.querySelector('.tag-menu-add').addEventListener(
   'click', addTagFromMenu);
+tagMenu.querySelector('.tag-menu-filter').addEventListener(
+  'input', function(){{
+    if (tagMenuCell) renderTagMenuList();
+  }});
+tagMenu.querySelector('.tag-menu-filter').addEventListener(
+  'keydown', function(event){{
+    if (event.key === 'Enter') event.preventDefault();
+  }});
 tagMenu.querySelector('.tag-menu-input').addEventListener(
   'keydown', function(event){{
     if (event.key === 'Enter') {{
@@ -11212,12 +11657,8 @@ pollScan();
                 for p in PRIORITIES)
             current_tags = parse_tags(
                 override.get("tags", case["tags"]))
-            tag_checks = " ".join(
-                f"<label><input type='checkbox' name='tag_check' "
-                f"value='{esc(t)}'{' checked' if t in current_tags else ''}> "
-                f"{esc(t)}</label>"
-                for t in store.all_tags()) or \
-                "<span class='small'>既存タグはまだありません</span>"
+            tag_checks = tag_checks_html(
+                store.tags_by_use(), current_tags, "tag_check")
             header_checks = " ".join(
                 f"<label><input type='checkbox' name='header' value='{key}'"
                 f"{' checked' if key in headers else ''}> {label}</label>"
@@ -11349,7 +11790,9 @@ pollScan();
             def kept_value(kind, key):
                 return kept.get(key, "") if kept_kind == kind else ""
 
-            counts = store.tag_counts()
+            tags_by_use = store.tags_by_use()
+            counts = [(tag, count) for tag, count in tags_by_use
+                      if count]
             tag_rows = "".join(
                 f"<tr><td>{esc(tag)}</td><td>{fmt_num(count)} 件</td>"
                 f"<td><a href='/?tag={urllib.parse.quote(tag)}'>"
@@ -11366,27 +11809,34 @@ pollScan();
                 f"<input type='hidden' name='csrf' value='{app.csrf}'>"
                 f"<button type='submit' class='sub'>削除</button></form></td></tr>"
                 for r in rules)
+            # Datalist candidates filter as the user types in
+            # the browser; most used first, with counts.
             tag_options = "".join(
-                f"<option value='{esc(t)}'>" for t in store.all_tags())
+                f"<option value='{esc(t)}' "
+                f"label='{esc(tag_label(t, count))}'>"
+                for t, count in tags_by_use)
             kept_apply = (preserved.get("multi", {}).get(
                 "apply_tag") if kept_kind == "apply" else None)
-            apply_tag_checks = " ".join(
-                f"<label><input type='checkbox' name='apply_tag' "
-                f"value='{esc(t)}'"
-                f"{' checked' if kept_apply is None or t in kept_apply else ''}> "
-                f"{esc(t)}</label>"
-                for t in dict.fromkeys(r["tag"] for r in rules)) or \
-                "<span class='small'>条件がまだありません</span>"
+            rule_tags = list(dict.fromkeys(
+                tag for r in rules for tag in parse_tags(r["tag"])))
+            count_by_tag = dict(tags_by_use)
+            apply_tags = sorted(
+                ((t, count_by_tag.get(t, 0)) for t in rule_tags),
+                key=lambda item: (-item[1], item[0]))
+            apply_checked = (rule_tags if kept_apply is None
+                             else kept_apply)
+            apply_tag_checks = (
+                tag_checks_html(apply_tags, apply_checked,
+                                "apply_tag")
+                if rule_tags else
+                "<span class='small'>条件がまだありません</span>")
             top_tags = parse_tags(store.get_setting("top_tags", ""))
-            top_tag_select_options = "".join(
-                f"<option value='{esc(t)}'>{esc(t)}</option>"
-                for t in store.all_tags())
-            top_tag_checks = " ".join(
-                f"<label><input type='checkbox' name='top_tag' "
-                f"value='{esc(t)}'{' checked' if t in top_tags else ''}> "
-                f"{esc(t)}</label>"
-                for t in store.all_tags()) or \
-                "<span class='small'>既存タグはまだありません</span>"
+            top_tag_select = tag_picker_html(
+                "<select name='top_tag_select'>"
+                + tag_options_html(tags_by_use, "", "選択しない")
+                + "</select>")
+            top_tag_checks = tag_checks_html(
+                tags_by_use, top_tags, "top_tag")
             def status_options_for(kind):
                 selected = kept_value(kind, "status")
                 return ("<option value=''>すべてのステータス</option>"
@@ -11406,8 +11856,7 @@ pollScan();
 <form method="post" action="/tags/top">
  <input type="hidden" name="csrf" value="{app.csrf}">
  {top_tag_checks}
- <label>ドロップダウンから追加 <select name="top_tag_select">
- <option value="">選択しない</option>{top_tag_select_options}</select></label>
+ <span>ドロップダウンから追加 {top_tag_select}</span>
  <label>追加 <input name="top_tags_new" placeholder="カンマ区切りで複数可" size="24"></label>
  <button type="submit" class="sub">保存</button>
 </form></div>
