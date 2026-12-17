@@ -646,6 +646,10 @@ class MailCaseManagerTest(unittest.TestCase):
         html = mcm.scan_record_html(
             "クイックスキャン", None, None, None)
         self.assertIn("未実施", html)
+        for label in ("通常スキャン", "クイックスキャン"):
+            html = mcm.scan_record_html(
+                label, "2026-12-17T00:42:00+00:00", 60, "検出 1 通")
+            self.assertIn("分終了", html)
 
     def test_errored_scan_record_shows_error(self):
         (self.root / "missing-mailbox").mkdir()
@@ -767,6 +771,13 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertEqual(changed, 2)
         self.assertEqual(self.store.all_tags(),
                          ["月末", "経理", "請求", "重要"])
+        # Pickers list tags most used first, with counts; a
+        # rule-only tag counts as zero and sinks to the end.
+        self.store.add_tag_rule("未使用", "subject", "存在しない語")
+        self.assertEqual(
+            self.store.tags_by_use(),
+            [("月末", 2), ("請求", 2), ("経理", 1),
+             ("重要", 1), ("未使用", 0)])
         self.assertEqual(self.store.count_cases(tag="月末"), 2)
         self.assertEqual(self.store.count_cases(tag="経理"), 1)
         self.assertEqual(len(self.store.list_cases(tag="請求")), 2)
@@ -1538,7 +1549,12 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertIn("class=\"tag-menu-input\"", body)
         self.assertIn(f"data-case-id='{case['id']}'", body)
         self.assertIn("data-tags='[&quot;重要&quot;, &quot;後で&quot;]'", body)
-        self.assertIn('const knownTags = ["後で", "重要"];', body)
+        self.assertIn(
+            'const knownTags = [{"name": "後で", "count": 1}, '
+            '{"name": "重要", "count": 1}];', body)
+        self.assertIn('class="tag-menu-filter"', body)
+        self.assertIn("class='tag-filter'", body)
+        self.assertIn("タグを絞り込み", body)
         self.assertIn("openTagMenu", body)
         self.assertIn("空白部分のクリックでタグを編集", body)
         # Without the CSRF token the tag change is refused.
@@ -1623,7 +1639,8 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertIn("「後で」が付いている案件を表示中", body)
         self.assertIn("タグ絞り込みを解除", body)
         self.assertIn(
-            f"value='/?tag={urllib.parse.quote('後で')}' selected",
+            f"value='/?tag={urllib.parse.quote('後で')}' "
+            "data-tag='後で' selected>後で (1件)</option>",
             body)
         status, _h, body = request(
             "GET", "/?tag=" + urllib.parse.quote("後で")
@@ -1635,7 +1652,8 @@ class MailCaseManagerTest(unittest.TestCase):
             "<option value='' selected>「後で」が付いていない</option>",
             body)
         self.assertIn(
-            f"value='/?tag={urllib.parse.quote('後で')}'>後で</option>",
+            f"value='/?tag={urllib.parse.quote('後で')}' "
+            "data-tag='後で'>後で (1件)</option>",
             body)
         self.store.bulk_update_tags(
             [case["id"]], ["重要", "後で"], remove=True)
@@ -1644,7 +1662,7 @@ class MailCaseManagerTest(unittest.TestCase):
         # dropdown adds the tag.
         status, _h, body = request("GET", "/tags")
         self.assertEqual(status, 200)
-        self.assertIn('name="top_tag_select"', body)
+        self.assertIn("name='top_tag_select'", body)
         self.assertIn("ドロップダウンから追加", body)
         self.assertIn("タグ名だけ表示します", body)
         form = urllib.parse.urlencode(
@@ -2339,12 +2357,13 @@ class PrewarmTest(unittest.TestCase):
             keys = {("stats", today.isoformat()),
                     ("count", "", "", 0, "", False, False, "all",
                      False, date_from, today.isoformat(), "", "has"),
-                    ("all_tags",)}
+                    ("tags_by_use",)}
             self.assertTrue(keys <= set(store._agg_cache))
             self.assertEqual(store.stats()["messages"], 1)
             self.assertEqual(store.count_cases(
                 date_from=date_from, date_to=today.isoformat()), 1)
             self.assertEqual(store.all_tags(), ["仕事"])
+            self.assertEqual(store.tags_by_use(), [("仕事", 1)])
             self.assertEqual(store.tag_status_counts(["仕事"]),
                              {"仕事": [1, 1]})
             # A write after prewarming must not serve stale values.
@@ -4511,6 +4530,92 @@ class Stage3PerformanceTest(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(self.store.stats()["messages"], 2)
 
+    def scan_timing_lines(self):
+        text = (self.store.data_dir / "app.log").read_text(
+            encoding="utf-8")
+        return [line for line in text.splitlines()
+                if "スキャン内訳" in line]
+
+    def test_scan_timing_breakdown_counts(self):
+        mails = [make_mail(f"m{i}@example.jp", f"件名{i}",
+                           f"本文{i}") for i in range(3)]
+        no_id = make_mail("nomid@example.jp", "IDなし", "本文")
+        mails.append(no_id.replace(
+            b"Message-ID: <nomid@example.jp>\r\n", b""))
+        mailbox, inbox = self.mailbox(mails)
+        source = self.add("sylpheed", mailbox)
+        mcm.set_timing_log_path(self.store.data_dir / "app.log")
+        self.addCleanup(mcm.set_timing_log_path, None)
+        # First scan parses everything; the mail without a
+        # Message-ID is counted as never skippable.
+        self.store.scan_source(source)
+        # Unchanged rescan skips the three with a Message-ID.
+        self.store.scan_source(source)
+        # One changed mail re-parses although it was eligible.
+        (inbox / "1").write_bytes(
+            make_mail("m0@example.jp", "件名0", "変わった本文"))
+        self.store.scan_source(source)
+        lines = self.scan_timing_lines()
+        self.assertEqual(len(lines), 3)
+        expected = [
+            "省略 0通 再解析 4通 (うち省略対象外 1通)",
+            "省略 3通 再解析 1通 (うち省略対象外 1通)",
+            "省略 2通 再解析 2通 (うち省略対象外 1通)",
+        ]
+        for line, counts in zip(lines, expected):
+            self.assertIn("[timing]", line)
+            self.assertIn("通常スキャン内訳", line)
+            self.assertIn("完了 検出 4通 エラー 0件", line)
+            self.assertIn(counts, line)
+            # Every stage is present, and the stages plus
+            # その他 add up to the total (within rounding).
+            total = float(re.search(
+                r"通常スキャン内訳 ([\d.]+)秒", line).group(1))
+            stage_sum = 0.0
+            for label in ("件数確認", "読み出し", "未変更判定",
+                          "再解析", "DB書き込み", "欠落判定",
+                          "終了処理", "その他"):
+                match = re.search(
+                    label + r" ([\d.]+)秒", line)
+                self.assertIsNotNone(match, (label, line))
+                stage_sum += float(match.group(1))
+            self.assertAlmostEqual(stage_sum, total, delta=0.01)
+
+    def test_scan_timing_breakdown_on_error(self):
+        missing = self.root / "gone"
+        missing.mkdir()
+        source = self.add("sylpheed", missing)
+        missing.rmdir()
+        mcm.set_timing_log_path(self.store.data_dir / "app.log")
+        self.addCleanup(mcm.set_timing_log_path, None)
+        result = self.store.scan_source(source)
+        self.assertTrue(result["errors"])
+        lines = self.scan_timing_lines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("エラーあり 検出 0通", lines[0])
+        self.assertIn("欠落判定 未実行", lines[0])
+
+    def test_scan_timing_breakdown_on_cancel(self):
+        mailbox, _inbox = self.mailbox([
+            make_mail("a1@example.jp", "件名", "本文")])
+        source = self.add("sylpheed", mailbox)
+        mcm.set_timing_log_path(self.store.data_dir / "app.log")
+        self.addCleanup(mcm.set_timing_log_path, None)
+        session = self.store.begin_scan_session(automatic=True)
+        try:
+            session["cancel"].set()
+            result = self.store.scan_source(
+                source, quick=True, _session=session)
+        finally:
+            self.store.end_scan_session(session)
+        self.assertTrue(result["cancelled"])
+        lines = self.scan_timing_lines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("クイックスキャン内訳", lines[0])
+        self.assertIn("中止 検出 0通", lines[0])
+        self.assertIn("件数確認 未実行", lines[0])
+        self.assertIn("欠落判定 未実行", lines[0])
+
     def test_count_prescan_skips_large_containers(self):
         profile = self.root / "tb"
         profile.mkdir()
@@ -4855,10 +4960,23 @@ class PriorityFourFixTest(unittest.TestCase):
                 ("csrf", app.csrf), ("tag", "新規"),
                 ("expected", "[]")])
         self.assertEqual(status, 409)
-        # The list reloads after an in-place edit so header
-        # counts, order, and filters are current.
+        # In-place edits update the row without reloading and
+        # show a note that counts, order, and filters catch up
+        # on reload.  Clearing search conditions only resets
+        # the form to its initial values; it does not search.
         status, _h, body = self.request(port, "GET", "/")
         self.assertIn("reloadKeepingScroll", body)
+        self.assertIn('id="list-stale-note"', body)
+        self.assertIn("並び順・件数・絞り込み結果は再読み込みで"
+                      "最新になります", body)
+        self.assertIn("markListStale();", body)
+        self.assertIn("button.remove();", body)
+        self.assertIn("clearSearchConditions(this.form)", body)
+        self.assertIn("条件を初期値に戻しました。"
+                      "検索ボタンで検索します", body)
+        self.assertIn("const searchDefaults = ", body)
+        self.assertNotIn(
+            "onclick=\"location.href='/'\">条件をクリア", body)
 
     def test_condition_form_input_kept_on_error(self):
         app, port = self.start_server()
