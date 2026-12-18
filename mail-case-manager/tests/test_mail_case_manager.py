@@ -1869,6 +1869,26 @@ class OriginalMessageFoldTest(unittest.TestCase):
         self.assertIn("<details", html)
         self.assertIn("了解しました", html.split("<details")[0])
 
+    def test_japanese_original_message_separator_folds(self):
+        for separator in (
+                "-------- オリジナルメッセージ --------",
+                "--オリジナル・メッセージ--",
+                "  ---  オリジナル メッセージ  ---  ",
+                "-------- 転送されたメッセージ --------",
+                "-----元のメール-----"):
+            body = ("了解しました。\n\n" + separator + "\n"
+                    "差出人: a@example.jp\n件名: 件名\n\n"
+                    "元の本文です。\n二行目です。")
+            html = mcm.render_body_html(body)
+            self.assertIn("<details", html, separator)
+            self.assertIn("了解しました", html.split("<details")[0])
+            self.assertIn(separator.strip(), html.split("<details")[1])
+
+    def test_original_message_words_in_sentence_not_folded(self):
+        body = ("オリジナルメッセージを確認しました。\n"
+                "一行目\n二行目\n三行目\n四行目\n五行目")
+        self.assertNotIn("<details", mcm.render_body_html(body))
+
     def test_wrote_line_folds(self):
         body = ("ありがとうございます。\n"
                 "2026年12月11日 田中さんは書きました:\n"
@@ -1980,6 +2000,90 @@ class CharsetDetectionTest(unittest.TestCase):
                                  ("euc-jp", "cp932")]:
             self.assertEqual(
                 mcm.decode_bytes(text.encode(actual), declared), text)
+
+    def test_gb2312_declared_gbk_body(self):
+        # Senders declaring gb2312 often write GBK in reality;
+        # Japanese kanji that GB2312 lacks must not break.
+        texts = [
+            "お世話になっております。請求書を確認しました。"
+            "納品書と見積書を送ります。三万円です。",
+            "請求金額確認願います。納期回答願います。"
+            "仕様変更影響調査結果報告致します。",
+            "請求書の件",
+            "会議の日程",
+            "收款方为镕记贸易有限公司，负责人玥明，请确认金额。",
+        ]
+        for text in texts:
+            for declared in ("gb2312", "GB2312", "gb_2312", "gb-2312"):
+                self.assertEqual(
+                    mcm.decode_bytes(text.encode("gbk"), declared),
+                    text, (text, declared))
+
+    def test_gbk_declared_gb18030_and_euro(self):
+        text = "あ・い〜う、請求書を確認してください。"
+        self.assertEqual(
+            mcm.decode_bytes(text.encode("gb18030"), "gbk"), text)
+        # A lone 0x80 byte is the euro sign in Windows GBK.
+        data = ("金額は100".encode("gbk") + b"\x80"
+                + "です。請求書を確認してください。".encode("gbk"))
+        for declared in ("gb2312", "gbk", "gb18030"):
+            self.assertEqual(
+                mcm.decode_bytes(data, declared),
+                "金額は100€です。請求書を確認してください。", declared)
+
+    def test_gb2312_label_wrong_body_still_rescued(self):
+        # GB18030 must not steal mail whose gb2312 label is
+        # simply wrong and whose body is really cp932 or utf-8.
+        texts = [
+            "お世話になっております。請求書を確認しました。"
+            "納品書と見積書を送ります。三万円です。",
+            "ｶｲｷﾞのｱﾝﾅｲです。よろしくお願いします。会議は明日です。",
+        ]
+        for text in texts:
+            for actual in ("cp932", "utf-8"):
+                self.assertEqual(
+                    mcm.decode_bytes(text.encode(actual), "gb2312"),
+                    text, (text, actual))
+
+    def test_pure_gb2312_keeps_middle_dot(self):
+        text = "あ・い、ありがとうございます。よろしくおねがいいたします。"
+        self.assertEqual(
+            mcm.decode_bytes(text.encode("gb2312"), "gb2312"), text)
+
+    def test_gb2312_base64_mail(self):
+        subject = "請求書の件"
+        body = "お世話になっております。請求書を確認しました。"
+        raw = (
+            "From: sender@example.jp\r\n"
+            "To: me@example.jp\r\n"
+            "Subject: =?gb2312?B?"
+            + base64.b64encode(subject.encode("gbk")).decode()
+            + "?=\r\n"
+            "Message-ID: <gb1@example.jp>\r\n"
+            "Content-Type: text/plain; charset=gb2312\r\n"
+            "Content-Transfer-Encoding: base64\r\n\r\n"
+            + base64.encodebytes(body.encode("gbk")).decode()
+        ).encode("ascii")
+        parsed = mcm.parse_raw_mail(raw)
+        self.assertEqual(parsed.subject, subject)
+        self.assertEqual(parsed.body_text, body)
+        # RFC 2231 attachment filename with a gb2312 label and
+        # GBK bytes.
+        name = "請求書.pdf"
+        quoted = "".join(f"%{byte:02X}" for byte in name.encode("gbk"))
+        raw = (
+            "From: sender@example.jp\r\n"
+            "Subject: x\r\n"
+            "Message-ID: <gb2@example.jp>\r\n"
+            "Content-Type: multipart/mixed; boundary=BB\r\n\r\n"
+            "--BB\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
+            "body\r\n--BB\r\n"
+            "Content-Type: application/pdf\r\n"
+            f"Content-Disposition: attachment; filename*=gb2312''{quoted}\r\n"
+            "Content-Transfer-Encoding: base64\r\n\r\nAAAA\r\n--BB--\r\n"
+        ).encode("ascii")
+        parsed = mcm.parse_raw_mail(raw)
+        self.assertEqual(parsed.attachments[0]["name"], name)
 
     def test_broken_jis_subject_not_mojibake(self):
         subject = ("Re: =?ISO-2022-JP?B?"
@@ -4083,6 +4187,84 @@ class PriorityTwoFixTest(unittest.TestCase):
                 query="共通検索.", query_regex=True, sort="last_desc")]
             self.assertEqual(titles[0], "案件8")
             self.assertEqual(len(titles), 5)
+
+    def test_top_search_narrow_date_range_keeps_meaning(self):
+        # A narrow date range drives the search from the
+        # filtered cases instead of joining every index match
+        # back to its message row.  The meaning is unchanged:
+        # the date range judges the case (a mail in the
+        # range), so a subject match outside the range still
+        # counts when the case has mail inside it.
+        for i in range(30):
+            self.insert_case(
+                f"範囲外{i}", "2020-03-10T00:00:00+00:00",
+                subject="共通件名の連絡")
+        case_id, _mid = self.insert_case(
+            "範囲内メールあり", "2020-03-10T00:00:00+00:00",
+            subject="共通件名の連絡")
+        with self.store.lock:
+            cur = self.store.conn.execute(
+                "INSERT INTO messages(identity_key, message_id, "
+                "content_hash, case_id, subject, sender, "
+                "recipients, to_text, cc_text, headers_json, "
+                "date_iso, body_text, snippet, attachments_json, "
+                "first_seen_at, last_seen_at) VALUES "
+                "('test:範囲内メールあり2', '', '', ?, "
+                "'別の件名', 'Sender <sender@example.jp>', "
+                "'me@example.jp', 'me@example.jp', '', '[]', "
+                "'2025-03-15T00:00:00+00:00', '本文', '', '[]', "
+                "?, ?)",
+                (case_id, mcm.now_iso(), mcm.now_iso()))
+            if self.store.fts:
+                self.store.conn.execute(
+                    "INSERT INTO messages_fts(rowid, subject, "
+                    "sender, recipients, body_text) "
+                    "VALUES (?, '別の件名', "
+                    "'Sender <sender@example.jp>', "
+                    "'me@example.jp', '本文')",
+                    (int(cur.lastrowid),))
+            self.store.conn.commit()
+        self.insert_case(
+            "範囲内一致", "2025-03-20T00:00:00+00:00",
+            subject="共通件名の連絡")
+        import unittest.mock as mock
+        logged = []
+        with mock.patch.object(
+                mcm, "log_timing",
+                lambda label, seconds=None, detail="":
+                logged.append((label, detail))):
+            info = self.store.count_cases_info(
+                query="共通件名", query_field="subject",
+                date_from="2025-03-01", date_to="2025-03-31")
+        self.assertEqual(info, {"count": 2, "truncated": False})
+        titles = sorted(
+            c["title"] for c in self.store.list_cases(
+                query="共通件名", query_field="subject",
+                date_from="2025-03-01", date_to="2025-03-31"))
+        self.assertEqual(set(titles),
+                         {"範囲内一致", "範囲内メールあり"})
+        # The timing log carries the path and selectivity,
+        # so an intermittent slow search can be told apart.
+        top = [d for label, d in logged if label == "トップ検索"]
+        self.assertTrue(top)
+        self.assertIn("経路", top[-1])
+        self.assertIn("絞り込み案件", top[-1])
+        # Short term, mixed term, exclusion and regex agree.
+        for query, regex in [("共通", False), ("共通件名 通", False),
+                             ("共通件名 -範囲外", False),
+                             ("共通件.", True)]:
+            self.assertEqual(
+                self.store.count_cases(
+                    query=query, query_field="subject",
+                    query_regex=regex,
+                    date_from="2025-03-01",
+                    date_to="2025-03-31"), 2, query)
+        # Exclusion is judged per mail: the in-range mail
+        # with another subject qualifies its case.
+        self.assertEqual(
+            self.store.count_cases(
+                query="-共通件名", query_field="subject",
+                date_from="2025-03-01", date_to="2025-03-31"), 1)
 
     def test_condition_bulk_cap_is_reported(self):
         for day in range(1, 5):
