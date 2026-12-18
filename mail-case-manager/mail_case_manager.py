@@ -61,14 +61,14 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.22"
+VERSION = "0.9.23"
 # Database schema version, recorded in PRAGMA user_version.
 # Bump when a release changes the schema in a way older
 # releases cannot safely read; a database newer than this is
 # refused instead of being opened (and possibly mangled) by
 # an older release.  Databases from before versioning report
 # 0 and are treated as this baseline.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 # app.log rotation: a few MB each, a few generations, so the
 # log cannot grow without bound on a long-lived install.
 LOG_MAX_BYTES = 5 * 1024 * 1024
@@ -104,6 +104,10 @@ COUNT_PRESCAN_LIMIT = 64 * 1024 * 1024
 # re-parses mail whose raw bytes are unchanged instead of
 # trusting the stored parse (see raw_content_hash).
 PARSER_VERSION = 2
+# Tag groups nest like bookmark folders.  Five levels keep the
+# picker usable on a phone; a tag sits in at most one group.
+TAG_GROUP_MAX_DEPTH = 5
+TAG_GROUP_VALUE_PREFIX = "group:"
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -402,6 +406,21 @@ def parse_tags(value) -> list[str]:
 
 def format_tags(tags) -> str:
     return ", ".join(parse_tags(tags))
+
+
+def parse_tag_group_value(value) -> int:
+    """Group id from a picker value like "group:3", else 0.
+
+    Tag pickers that may also select a whole group encode the
+    group this way in the same field a plain tag would use, so
+    one field carries either choice and the two can never be
+    submitted at once by the picker itself."""
+    text = str(value or "")
+    if text.startswith(TAG_GROUP_VALUE_PREFIX):
+        digits = text[len(TAG_GROUP_VALUE_PREFIX):]
+        if digits.isascii() and digits.isdigit():
+            return int(digits)
+    return 0
 
 
 # Selectable list columns: key -> header label (title column is always shown)
@@ -2733,6 +2752,17 @@ CREATE TABLE IF NOT EXISTS tag_rules (
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS tag_groups (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    parent_id INTEGER REFERENCES tag_groups(id)
+);
+CREATE TABLE IF NOT EXISTS tag_group_tags (
+    tag TEXT PRIMARY KEY,
+    group_id INTEGER NOT NULL REFERENCES tag_groups(id)
+);
+CREATE INDEX IF NOT EXISTS idx_tag_group_tags_group
+    ON tag_group_tags(group_id);
 CREATE TABLE IF NOT EXISTS allowed_ips (
     id INTEGER PRIMARY KEY,
     network TEXT NOT NULL UNIQUE,
@@ -4466,6 +4496,12 @@ class Store:
                 "set_status, enabled FROM tag_rules ORDER BY id")]
             allowed = [dict(r) for r in conn.execute(
                 "SELECT network, note FROM allowed_ips ORDER BY id")]
+            tag_groups = [dict(r) for r in conn.execute(
+                "SELECT id, name, parent_id FROM tag_groups "
+                "ORDER BY id")]
+            tag_group_tags = [dict(r) for r in conn.execute(
+                "SELECT tag, group_id FROM tag_group_tags "
+                "ORDER BY tag")]
             internal = ("agg_epoch", "agg_snapshot",
                         "storage_migration_done",
                         "storage_migration_cursor",
@@ -4486,6 +4522,8 @@ class Store:
             "sources": sources,
             "tag_rules": rules,
             "allowed_ips": allowed,
+            "tag_groups": tag_groups,
+            "tag_group_tags": tag_group_tags,
             "settings": settings,
         }
 
@@ -6232,7 +6270,8 @@ class Store:
                                              "value": value}
                     elif key[0] == "count" and key[1:9] == (
                             "", "", 0, "", False, False, "all", False) \
-                            and key[11] == "" and key[12] == "has":
+                            and key[11] == "" and key[12] == "has" \
+                            and (len(key) <= 13 or not key[13]):
                         snapshot.setdefault("counts", []).append(
                             {"date_from": key[9], "date_to": key[10],
                              # (count, truncated); no query here,
@@ -6436,7 +6475,8 @@ class Store:
                     folder: str, only_new: bool, only_missing: bool,
                     query_field: str = "all", query_regex: bool = False,
                     date_from: str = "", date_to: str = "",
-                    tag: str = "", tag_mode: str = "has"):
+                    tag: str = "", tag_mode: str = "has",
+                    tag_group: int = 0):
         clauses: list[str] = []
         params: list = []
         # The date clause is also handed to the message search
@@ -6531,6 +6571,26 @@ class Store:
             clauses.append(
                 "c.id IN (" + ",".join("?" * len(tagged)) + ")")
             params.extend(tagged)
+        if tag_group:
+            group_tags = self.tags_in_tag_group(tag_group)
+            if tag_mode == "not":
+                if group_tags:
+                    clauses.append(
+                        "NOT (" + " OR ".join(
+                            "HASTAG(c.tags, ?)"
+                            for _ in group_tags) + ")")
+                    params.extend(group_tags)
+            elif not group_tags:
+                return None, [], False
+            else:
+                # A subquery, not an IN list of case ids: a
+                # group can cover thousands of cases, past the
+                # SQLite variable limit on older builds.
+                clauses.append(
+                    "c.id IN (SELECT id FROM cases WHERE "
+                    + " OR ".join("HASTAG(tags, ?)"
+                                  for _ in group_tags) + ")")
+                params.extend(group_tags)
         truncated = False
         if query:
             # The other filters go into the message search, so
@@ -6878,6 +6938,24 @@ class Store:
                 f"c.id {neg}IN (SELECT id FROM cases "
                 "WHERE HASTAG(tags, ?))")
             case_params.append(cond["tag"])
+        if cond.get("tag_group"):
+            group_tags = self.tags_in_tag_group(
+                int(cond["tag_group"]))
+            if cond.get("tag_mode") == "not":
+                if group_tags:
+                    case_where.append(
+                        "NOT (" + " OR ".join(
+                            "HASTAG(c.tags, ?)"
+                            for _ in group_tags) + ")")
+                    case_params.extend(group_tags)
+            elif group_tags:
+                case_where.append(
+                    "c.id IN (SELECT id FROM cases WHERE "
+                    + " OR ".join("HASTAG(tags, ?)"
+                                  for _ in group_tags) + ")")
+                case_params.extend(group_tags)
+            else:
+                case_where.append("1 = 0")
         if cond.get("has_attachment"):
             msg_where.append("m.attachments_json != '[]'")
         if cond.get("only_new"):
@@ -7142,11 +7220,12 @@ class Store:
                     only_missing: bool = False, query_field: str = "all",
                     query_regex: bool = False, date_from: str = "",
                     date_to: str = "", tag: str = "",
-                    tag_mode: str = "has") -> int:
+                    tag_mode: str = "has",
+                    tag_group: int = 0) -> int:
         return self.count_cases_info(
             query, status, source_id, folder, only_new, only_missing,
             query_field, query_regex, date_from, date_to, tag,
-            tag_mode)["count"]
+            tag_mode, tag_group)["count"]
 
     def count_cases_info(self, query: str = "", status: str = "",
                          source_id: int = 0, folder: str = "",
@@ -7155,7 +7234,8 @@ class Store:
                          query_field: str = "all",
                          query_regex: bool = False, date_from: str = "",
                          date_to: str = "", tag: str = "",
-                         tag_mode: str = "has") -> dict:
+                         tag_mode: str = "has",
+                         tag_group: int = 0) -> dict:
         """count_cases plus whether the top-search cap cut the
         matching mail set, in which case the count covers only
         the newest TOP_SEARCH_LIMIT matching mails (after the
@@ -7166,21 +7246,23 @@ class Store:
         # until the next write; see _cached.
         key = ("count", query, status, source_id, folder, only_new,
                only_missing, query_field, query_regex, date_from,
-               date_to, tag, tag_mode)
+               date_to, tag, tag_mode, tag_group)
         count, truncated = self._cached(
             key, lambda conn: self._count_cases_uncached(
                 query, status, source_id, folder, only_new,
                 only_missing, query_field, query_regex, date_from,
-                date_to, tag, tag_mode, conn=conn))
+                date_to, tag, tag_mode, tag_group, conn=conn))
         return {"count": count, "truncated": truncated}
 
     def _count_cases_uncached(self, query, status, source_id, folder,
                               only_new, only_missing, query_field,
                               query_regex, date_from, date_to, tag,
-                              tag_mode="has", conn=None) -> tuple:
+                              tag_mode="has", tag_group=0,
+                              conn=None) -> tuple:
         where, params, truncated = self._case_where(
             query, status, source_id, folder, only_new, only_missing,
-            query_field, query_regex, date_from, date_to, tag, tag_mode)
+            query_field, query_regex, date_from, date_to, tag,
+            tag_mode, tag_group)
         if where is None:
             return 0, truncated
         # Without a status/tag/query filter the planner scans the
@@ -7191,7 +7273,8 @@ class Store:
         # A tag-not filter matches most cases, so it counts
         # like no tag filter: a rowid scan, not an index walk.
         indexed = ("" if (status or query
-                          or (tag and tag_mode != "not"))
+                          or (tag and tag_mode != "not")
+                          or (tag_group and tag_mode != "not"))
                    else " NOT INDEXED")
         with self.lock if conn is None else contextlib.nullcontext():
             count = (conn or self.conn).execute(
@@ -7206,11 +7289,12 @@ class Store:
                    query_field: str = "all",
                    query_regex: bool = False, date_from: str = "",
                    date_to: str = "", tag: str = "",
-                   tag_mode: str = "has") -> list[dict]:
+                   tag_mode: str = "has",
+                   tag_group: int = 0) -> list[dict]:
         return self.list_cases_info(
             query, status, source_id, folder, only_new, only_missing,
             limit, offset, sort, query_field, query_regex, date_from,
-            date_to, tag, tag_mode)["rows"]
+            date_to, tag, tag_mode, tag_group)["rows"]
 
     def list_cases_info(self, query: str = "", status: str = "",
                         source_id: int = 0, folder: str = "",
@@ -7220,7 +7304,8 @@ class Store:
                         query_field: str = "all",
                         query_regex: bool = False, date_from: str = "",
                         date_to: str = "", tag: str = "",
-                        tag_mode: str = "has") -> dict:
+                        tag_mode: str = "has",
+                        tag_group: int = 0) -> dict:
         """list_cases plus the top-search truncation flag, as
         in count_cases_info."""
         # Cache the page rows like the aggregates: reloading the
@@ -7234,13 +7319,15 @@ class Store:
         # is served like the pre-scan aggregates.
         key = ("list", query, status, source_id, folder, only_new,
                only_missing, limit, offset, sort, query_field,
-               query_regex, date_from, date_to, tag, tag_mode)
+               query_regex, date_from, date_to, tag, tag_mode,
+               tag_group)
 
         def compute(conn):
             sql, params, truncated = self._list_cases_query(
                 query, status, source_id, folder, only_new,
                 only_missing, limit, offset, sort, query_field,
-                query_regex, date_from, date_to, tag, tag_mode)
+                query_regex, date_from, date_to, tag, tag_mode,
+                tag_group)
             if sql is None:
                 return [], truncated
             return ([dict(r) for r in conn.execute(sql, params)],
@@ -7252,10 +7339,11 @@ class Store:
     def _list_cases_query(self, query, status, source_id, folder,
                           only_new, only_missing, limit, offset, sort,
                           query_field, query_regex, date_from, date_to,
-                          tag, tag_mode="has"):
+                          tag, tag_mode="has", tag_group=0):
         where, params, truncated = self._case_where(
             query, status, source_id, folder, only_new, only_missing,
-            query_field, query_regex, date_from, date_to, tag, tag_mode)
+            query_field, query_regex, date_from, date_to, tag,
+            tag_mode, tag_group)
         if where is None:
             return None, [], truncated
         if sort == "last_asc":
@@ -8834,6 +8922,213 @@ class Store:
                             result[tag][0] += count
         return result
 
+    # -- tag groups -------------------------------------------------------
+    # Groups only organize tags; they never change which tags a
+    # case carries.  A tag sits in at most one group, like a
+    # bookmark in one folder, so every picker can show each tag
+    # exactly once: root groups first, then ungrouped tags.
+    def list_tag_groups(self) -> list[dict]:
+        with self.lock:
+            return [dict(r) for r in self.conn.execute(
+                "SELECT id, name, parent_id FROM tag_groups "
+                "ORDER BY name, id")]
+
+    def tag_group_members(self) -> dict:
+        """Tag name -> group id, for grouped tags only."""
+        with self.lock:
+            return {r[0]: int(r[1]) for r in self.conn.execute(
+                "SELECT tag, group_id FROM tag_group_tags")}
+
+    @staticmethod
+    def _group_children(groups) -> dict:
+        children: dict = {}
+        for group in groups:
+            children.setdefault(group["parent_id"] or 0,
+                                []).append(group)
+        return children
+
+    def _group_subtree_ids(self, groups, group_id: int) -> list[int]:
+        children = self._group_children(groups)
+        result = []
+        stack = [group_id]
+        while stack:
+            current = stack.pop()
+            if current in result:
+                continue
+            result.append(current)
+            stack.extend(g["id"] for g in children.get(current, []))
+        return result
+
+    @staticmethod
+    def _group_depth(groups, group_id: int) -> int:
+        by_id = {g["id"]: g for g in groups}
+        depth = 0
+        current = group_id
+        while current and current in by_id and depth <= 100:
+            depth += 1
+            current = by_id[current]["parent_id"] or 0
+        return depth
+
+    def _group_subtree_height(self, groups, group_id: int) -> int:
+        children = self._group_children(groups)
+        heights = [self._group_subtree_height(groups, g["id"])
+                   for g in children.get(group_id, [])]
+        return 1 + (max(heights) if heights else 0)
+
+    def tag_group_path(self, group_id: int, groups=None) -> str:
+        groups = self.list_tag_groups() if groups is None else groups
+        by_id = {g["id"]: g for g in groups}
+        names = []
+        current = group_id
+        while current and current in by_id and len(names) <= 100:
+            names.append(by_id[current]["name"])
+            current = by_id[current]["parent_id"] or 0
+        return " / ".join(reversed(names))
+
+    def tags_in_tag_group(self, group_id: int) -> list[str]:
+        """Tags in the group and every group below it.
+
+        Group filtering includes descendant groups: pinning a
+        parent group is meant to gather everything filed under
+        it, not only the tags placed directly in it."""
+        if not group_id:
+            return []
+        groups = self.list_tag_groups()
+        if group_id not in {g["id"] for g in groups}:
+            return []
+        ids = set(self._group_subtree_ids(groups, group_id))
+        members = self.tag_group_members()
+        return sorted(tag for tag, gid in members.items()
+                      if gid in ids)
+
+    def _validate_tag_group(self, groups, name: str,
+                            parent_id: int,
+                            group_id: int = 0) -> str:
+        name = (name or "").strip()
+        if not name:
+            raise ValueError("グループ名を指定してください")
+        if len(name) > 50 or "/" in name or "\n" in name \
+                or "'" in name or '"' in name:
+            raise ValueError(
+                "グループ名は50文字以内で、/ と引用符は"
+                "使えません")
+        by_id = {g["id"]: g for g in groups}
+        if parent_id and parent_id not in by_id:
+            raise ValueError(
+                "親グループが見つかりません。"
+                "すでに削除されている可能性があります")
+        if group_id:
+            if group_id not in by_id:
+                raise ValueError(
+                    "グループが見つかりません。"
+                    "すでに削除されている可能性があります")
+            if parent_id in self._group_subtree_ids(groups,
+                                                     group_id):
+                raise ValueError(
+                    "グループを自分自身や下位グループの下へは"
+                    "移動できません")
+            height = self._group_subtree_height(groups, group_id)
+        else:
+            height = 1
+        parent_depth = (self._group_depth(groups, parent_id)
+                        if parent_id else 0)
+        if parent_depth + height > TAG_GROUP_MAX_DEPTH:
+            raise ValueError(
+                f"グループは{TAG_GROUP_MAX_DEPTH}階層までです")
+        for group in groups:
+            if group["id"] != group_id \
+                    and (group["parent_id"] or 0) == parent_id \
+                    and group["name"] == name:
+                raise ValueError(
+                    "同じ場所に同じ名前のグループがあります")
+        return name
+
+    def create_tag_group(self, name: str,
+                         parent_id: int = 0) -> int:
+        with self.lock, self.conn:
+            groups = self.list_tag_groups()
+            name = self._validate_tag_group(groups, name, parent_id)
+            cur = self.conn.execute(
+                "INSERT INTO tag_groups(name, parent_id) "
+                "VALUES (?, ?)",
+                (name, parent_id or None))
+            return int(cur.lastrowid)
+
+    def update_tag_group(self, group_id: int, name: str,
+                         parent_id: int = 0) -> None:
+        with self.lock, self.conn:
+            groups = self.list_tag_groups()
+            name = self._validate_tag_group(
+                groups, name, parent_id, group_id)
+            self.conn.execute(
+                "UPDATE tag_groups SET name = ?, parent_id = ? "
+                "WHERE id = ?",
+                (name, parent_id or None, group_id))
+
+    def delete_tag_group(self, group_id: int) -> bool:
+        """Delete one group without deleting any tag.
+
+        Tags directly in it become ungrouped and child groups
+        move up to the deleted group's parent, so organizing
+        work below it is not lost with it.  A pinned entry for
+        the group is removed from the top-page setting."""
+        with self.lock, self.conn:
+            row = self.conn.execute(
+                "SELECT parent_id FROM tag_groups WHERE id = ?",
+                (group_id,)).fetchone()
+            if row is None:
+                return False
+            self.conn.execute(
+                "UPDATE tag_groups SET parent_id = ? "
+                "WHERE parent_id = ?", (row[0], group_id))
+            self.conn.execute(
+                "DELETE FROM tag_group_tags WHERE group_id = ?",
+                (group_id,))
+            self.conn.execute(
+                "DELETE FROM tag_groups WHERE id = ?", (group_id,))
+            pinned = [v for v in self._stored_setting(
+                "top_tag_groups").split(",") if v.strip()]
+            kept = [v for v in pinned
+                    if not (v.strip().isascii()
+                            and v.strip().isdigit()
+                            and int(v.strip()) == group_id)]
+            if kept != pinned:
+                self.conn.execute(
+                    "INSERT INTO settings(key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = ?",
+                    ("top_tag_groups", ",".join(kept),
+                     ",".join(kept)))
+                if self._settings_cache is not None:
+                    self._settings_cache["top_tag_groups"] = \
+                        ",".join(kept)
+            return True
+
+    def assign_tags_to_group(self, tags, group_id: int) -> int:
+        """Move tags into a group, or out of any group when
+        group_id is 0.  Returns how many tags were named."""
+        wanted = parse_tags(tags)
+        if not wanted:
+            raise ValueError("タグを選んでください")
+        with self.lock, self.conn:
+            if group_id:
+                found = self.conn.execute(
+                    "SELECT 1 FROM tag_groups WHERE id = ?",
+                    (group_id,)).fetchone()
+                if found is None:
+                    raise ValueError(
+                        "グループが見つかりません。"
+                        "すでに削除されている可能性があります")
+                self.conn.executemany(
+                    "INSERT INTO tag_group_tags(tag, group_id) "
+                    "VALUES (?, ?) ON CONFLICT(tag) DO UPDATE "
+                    "SET group_id = excluded.group_id",
+                    [(tag, group_id) for tag in wanted])
+            else:
+                self.conn.executemany(
+                    "DELETE FROM tag_group_tags WHERE tag = ?",
+                    [(tag,) for tag in wanted])
+            return len(wanted)
+
     def bulk_update_tags(self, case_ids: list[int], tags,
                          remove: bool = False,
                          progress=None) -> int:
@@ -8891,7 +9186,9 @@ class Store:
                             "all_tags", "tag_counts", "tags_by_use",
                             "tag_status_counts", "tag_ids")
                         or (key[0] == "count" and len(key) > 11
-                            and key[11]))
+                            and (key[11]
+                                 or (len(key) > 13
+                                     and key[13]))))
             processed += len(chunk)
             self._report_progress(progress, processed, len(ids),
                                   "タグ一括変更中")
@@ -9721,6 +10018,39 @@ td.col-title:hover{background:#eef2f8}
 .tag-picker .tag-filter{width:9em;padding:4px 6px;font-size:13px}
 .tag-checks{display:inline-block;max-height:180px;overflow:auto;vertical-align:top}
 .tag-checks label{display:inline-block;margin:2px 8px 2px 0}
+.tag-tree-picker{position:relative}
+.tag-tree-button{background:#fff;color:#1c2430;border:1px solid #c4ccd8;
+ padding:5px 10px;font-size:13px;text-align:left}
+.tag-tree-panel{position:absolute;left:0;top:calc(100% + 4px);z-index:40;
+ background:#fff;border:1px solid #b9c4d6;border-radius:6px;
+ box-shadow:0 4px 16px rgba(0,0,0,.18);padding:8px;
+ min-width:240px;max-width:min(340px,92vw);max-height:340px;overflow:auto}
+.tag-tree-panel .tag-filter{width:100%;margin-bottom:6px}
+.tag-group-node{margin:1px 0}
+.tag-group-children{margin-left:16px;border-left:1px solid #dde2ea;
+ padding-left:6px}
+button.tag-group-toggle,button.tag-leaf{display:block;width:100%;
+ background:none;color:#1c2430;text-align:left;padding:4px 6px;
+ font-size:13px;border-radius:4px}
+button.tag-group-toggle{font-weight:700}
+button.tag-group-toggle:hover,button.tag-leaf:hover,
+a.tag-leaf:hover{background:#eef2f8}
+a.tag-leaf{display:block;padding:4px 6px;font-size:13px;
+ color:#1c2430;text-decoration:none;border-radius:4px}
+.tag-leaf.selected{background:#e8edf5;font-weight:700}
+.tag-tree-checks{display:block;max-height:220px;overflow:auto;
+ min-width:min(320px,88vw)}
+.tag-tree-checks label{display:block;padding:3px 2px;cursor:pointer}
+.tag-tree-checks label:hover{background:#eef2f8}
+.top-group{display:inline-flex;align-items:stretch;position:relative;
+ margin-right:4px;vertical-align:top}
+.top-group .top-tag{border-radius:10px 0 0 10px}
+button.top-group-toggle{border:2px solid var(--accent);border-left:0;
+ background:#fff;color:var(--accent);border-radius:0 10px 10px 0;
+ padding:4px 8px;font-weight:700}
+.top-group.active .top-tag,button.top-group-toggle.active{
+ background:var(--accent);color:#fff}
+.tag-menu .tag-group-children label{display:block}
 form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
 label{font-size:13px;color:#3c4657}
 td.date,th.date{white-space:nowrap;min-width:115px}
@@ -9772,75 +10102,284 @@ def tag_label(tag: str, count: int) -> str:
     return f"{tag} ({fmt_num(count)}件)"
 
 
-def tag_picker_html(select_html: str) -> str:
-    """Wrap a tag <select> with a filter box.
-
-    Typing narrows the options to tags containing the text
-    (the page script binds every .tag-filter); the selected
-    option and the placeholder always stay visible so the
-    current value is never hidden.  Options carry data-tag
-    with the plain tag name for matching, since some selects
-    use a URL as the option value."""
-    return ("<span class='tag-picker'>"
-            "<input type='search' class='tag-filter' "
-            "placeholder='タグを絞り込み' "
-            "aria-label='タグ候補を絞り込み' autocomplete='off'>"
-            + select_html + "</span>")
+def _tag_group_maps(groups, members):
+    groups = list(groups or [])
+    members = dict(members or {})
+    by_id = {g["id"]: g for g in groups}
+    children: dict = {}
+    for group in groups:
+        children.setdefault(group["parent_id"] or 0,
+                            []).append(group)
+    return groups, members, by_id, children
 
 
-def tag_options_html(tags, selected: str = "",
-                     placeholder: str = "") -> str:
-    """Options for a tag select, most used first, with counts.
+def _tag_group_ancestors(by_id, group_id):
+    result = []
+    current = group_id
+    while current and current in by_id and len(result) <= 100:
+        result.append(current)
+        current = by_id[current]["parent_id"] or 0
+    return result
 
-    tags is a tags_by_use list of (tag, count).  A selected tag
-    that is no longer known still gets an option so the current
-    filter stays visible and submittable."""
-    parts = []
-    if placeholder:
-        parts.append(
-            f"<option value=''"
-            f"{' selected' if not selected else ''}>"
-            f"{esc(placeholder)}</option>")
-    names = [tag for tag, _count in tags]
+
+def tag_group_path_text(groups, group_id) -> str:
+    _groups, _members, by_id, _children = _tag_group_maps(
+        groups, {})
+    return " / ".join(by_id[gid]["name"] for gid in reversed(
+        _tag_group_ancestors(by_id, group_id)))
+
+
+def _tag_tree_html(tags, groups, members, mode: str,
+                   name: str = "", selected: str = "",
+                   checked=(), allow_group: bool = False,
+                   urls=None, root_group_id: int = 0) -> str:
+    """Grouped tag tree: root groups, then ungrouped tags.
+
+    Hovering, focusing, or tapping a group opens it in place
+    (the page script binds .tag-group-toggle), so the same
+    markup works with a mouse and on a phone.  Inside a group,
+    subgroups come first and tags keep most-used order with
+    case counts.  Groups are ordered by the total case count
+    of the tags under them.  Filtering matches tag names and
+    group names; checked and selected tags always stay
+    visible, with their groups opened."""
+    tags = list(tags)
+    checked = list(checked)
+    known = {tag for tag, _count in tags}
+    tags = tags + [(tag, 0) for tag in checked
+                   if tag not in known]
+    if selected and not parse_tag_group_value(selected) \
+            and selected not in known:
+        tags.append((selected, 0))
+    groups, members, by_id, children = _tag_group_maps(
+        groups, members)
+    count_by_tag = dict(tags)
+    tags_in_group: dict = {}
+    ungrouped = []
     for tag, count in tags:
-        parts.append(
-            f"<option value='{esc(tag)}' data-tag='{esc(tag)}'"
-            f"{' selected' if tag == selected else ''}>"
-            f"{esc(tag_label(tag, count))}</option>")
-    if selected and selected not in names:
-        parts.append(
-            f"<option value='{esc(selected)}' "
-            f"data-tag='{esc(selected)}' selected>"
-            f"{esc(selected)}</option>")
+        gid = members.get(tag)
+        if gid in by_id:
+            tags_in_group.setdefault(gid, []).append((tag, count))
+        else:
+            ungrouped.append((tag, count))
+
+    def descendant_ids(group_id):
+        result = []
+        stack = [group_id]
+        while stack:
+            current = stack.pop()
+            if current in result:
+                continue
+            result.append(current)
+            stack.extend(g["id"]
+                         for g in children.get(current, []))
+        return result
+
+    def group_tag_count(group_id):
+        return sum(len(tags_in_group.get(gid, []))
+                   for gid in descendant_ids(group_id))
+
+    def group_use(group_id):
+        return sum(count for gid in descendant_ids(group_id)
+                   for _tag, count in tags_in_group.get(gid, []))
+
+    def sorted_groups(group_list):
+        return sorted(group_list,
+                      key=lambda g: (-group_use(g["id"]),
+                                     g["name"], g["id"]))
+
+    open_groups = set()
+    for tag in checked:
+        open_groups.update(_tag_group_ancestors(
+            by_id, members.get(tag, 0)))
+    selected_group = parse_tag_group_value(selected)
+    if selected_group:
+        open_groups.update(_tag_group_ancestors(
+            by_id, selected_group))
+    elif selected:
+        open_groups.update(_tag_group_ancestors(
+            by_id, members.get(selected, 0)))
+
+    def leaf_html(tag, count, ancestor_names):
+        label = tag_label(tag, count)
+        search = " ".join(ancestor_names + [tag]).lower()
+        if mode == "checks":
+            return (
+                f"<label class='tag-leaf' data-tag='{esc(tag)}' "
+                f"data-search='{esc(search)}'>"
+                f"<input type='checkbox' name='{esc(name)}' "
+                f"value='{esc(tag)}'"
+                f"{' checked' if tag in checked else ''}> "
+                f"{esc(label)}</label>")
+        if mode == "links":
+            url = (urls or {}).get(tag, "")
+            return (
+                f"<a class='tag-leaf"
+                f"{' selected' if tag == selected else ''}' "
+                f"href='{esc(url)}' data-tag='{esc(tag)}' "
+                f"data-search='{esc(search)}'>{esc(label)}</a>")
+        url = (urls or {}).get(tag)
+        url_attr = f" data-url='{esc(url)}'" if url else ""
+        return (
+            f"<button type='button' class='tag-leaf"
+            f"{' selected' if tag == selected else ''}' "
+            f"data-value='{esc(tag)}' data-tag='{esc(tag)}' "
+            f"data-label='{esc(label)}' "
+            f"data-search='{esc(search)}'{url_attr}>"
+            f"{esc(label)}</button>")
+
+    def group_leaf_html(group, ancestor_names):
+        value = f"{TAG_GROUP_VALUE_PREFIX}{group['id']}"
+        label = f"このグループ全体 ({group['name']})"
+        search = " ".join(ancestor_names
+                          + [group["name"]]).lower()
+        if mode == "links":
+            url = (urls or {}).get(value, "")
+            return (
+                f"<a class='tag-leaf"
+                f"{' selected' if value == selected else ''}' "
+                f"href='{esc(url)}' data-tag='{esc(group['name'])}' "
+                f"data-search='{esc(search)}'>{esc(label)}</a>")
+        url = (urls or {}).get(value)
+        url_attr = f" data-url='{esc(url)}'" if url else ""
+        return (
+            f"<button type='button' class='tag-leaf"
+            f"{' selected' if value == selected else ''}' "
+            f"data-value='{esc(value)}' "
+            f"data-tag='{esc(group['name'])}' "
+            f"data-label='{esc(group['name'])}' "
+            f"data-search='{esc(search)}'{url_attr}>"
+            f"{esc(label)}</button>")
+
+    def group_html(group, ancestor_names):
+        gid = group["id"]
+        names = ancestor_names + [group["name"]]
+        checked_here = sum(
+            1 for tag in checked
+            if members.get(tag) in descendant_ids(gid))
+        checked_note = (f" <span class='badge'>選択中 "
+                        f"{checked_here}</span>"
+                        if checked_here else "")
+        is_open = gid in open_groups
+        parts = []
+        if allow_group and mode != "checks":
+            parts.append(group_leaf_html(group, ancestor_names))
+        for child in sorted_groups(children.get(gid, [])):
+            parts.append(group_html(child, names))
+        for tag, count in tags_in_group.get(gid, []):
+            parts.append(leaf_html(tag, count, names))
+        if not parts:
+            parts.append(
+                "<span class='small'>タグはまだありません</span>")
+        return (
+            f"<div class='tag-group-node{' open' if is_open else ''}' "
+            f"data-group-id='{gid}'>"
+            f"<button type='button' class='tag-group-toggle' "
+            f"aria-expanded='{'true' if is_open else 'false'}'>"
+            f"{'▼' if is_open else '▶'} {esc(group['name'])} "
+            f"<span class='small'>({group_tag_count(gid)}タグ)</span>"
+            f"{checked_note}</button>"
+            f"<div class='tag-group-children'"
+            f"{'' if is_open else ' hidden'}>"
+            + "".join(parts) + "</div></div>")
+
+    if root_group_id and root_group_id in by_id:
+        root = by_id[root_group_id]
+        names = [root["name"]]
+        parts = []
+        if allow_group and mode != "checks":
+            parts.append(group_leaf_html(root, []))
+        for child in sorted_groups(children.get(root_group_id, [])):
+            parts.append(group_html(child, names))
+        for tag, count in tags_in_group.get(root_group_id, []):
+            parts.append(leaf_html(tag, count, names))
+        if not parts:
+            parts.append(
+                "<span class='small'>タグはまだありません</span>")
+        return "".join(parts)
+    parts = [group_html(group, [])
+             for group in sorted_groups(children.get(0, []))]
+    parts.extend(leaf_html(tag, count, [])
+                 for tag, count in ungrouped)
     return "".join(parts)
 
 
-def tag_checks_html(tags, checked, name: str) -> str:
-    """Tag checkboxes with a filter box, checked tags first.
+def tag_select_html(tags, groups, members, name: str = "",
+                    selected: str = "", placeholder: str = "",
+                    allow_group: bool = False, urls=None,
+                    button_label: str = "",
+                    aria_label: str = "タグを選ぶ") -> str:
+    """Single-choice tag dropdown with grouped candidates.
 
-    The rest follow most-used order with counts.  Filtering
-    hides labels that do not match, but a checked tag always
-    stays visible so it cannot be forgotten while hidden."""
+    The chosen value rides in a hidden input named `name`
+    (a plain tag, or "group:<id>" when allow_group), so forms
+    submit exactly what the old <select> submitted.  With
+    urls, choosing an entry navigates instead, for the quick
+    picker beside the pinned tags."""
+    label = button_label
+    if not label:
+        selected_group = parse_tag_group_value(selected)
+        if selected_group:
+            label = tag_group_path_text(groups, selected_group) \
+                or placeholder
+        elif selected:
+            counts = dict(tags)
+            label = tag_label(selected, counts.get(selected, 0)) \
+                if selected in counts else selected
+        else:
+            label = placeholder
+    placeholder_leaf = ""
+    if placeholder:
+        url = (urls or {}).get("")
+        url_attr = f" data-url='{esc(url)}'" if url else ""
+        placeholder_leaf = (
+            f"<button type='button' class='tag-leaf"
+            f"{' selected' if not selected else ''}' "
+            f"data-value='' data-tag='' "
+            f"data-label='{esc(placeholder)}' data-search=''"
+            f"{url_attr}>{esc(placeholder)}</button>")
+    hidden = (f"<input type='hidden' name='{esc(name)}' "
+              f"value='{esc(selected)}'>" if name else "")
+    return (
+        "<span class='tag-picker tag-tree-picker'>"
+        + hidden
+        + f"<button type='button' class='tag-tree-button' "
+          f"aria-haspopup='true' aria-expanded='false' "
+          f"aria-label='{esc(aria_label)}' "
+          f"data-placeholder='{esc(placeholder)}'>"
+          f"<span class='tag-tree-button-label'>{esc(label)}</span>"
+          f" ▼</button>"
+          "<span class='tag-tree-panel' hidden>"
+          "<input type='search' class='tag-filter' "
+          "placeholder='タグを絞り込み' "
+          "aria-label='タグ候補を絞り込み' autocomplete='off'>"
+          "<span class='tag-tree'>"
+        + placeholder_leaf
+        + _tag_tree_html(tags, groups, members, "select",
+                         selected=selected,
+                         allow_group=allow_group, urls=urls)
+        + "</span></span></span>")
+
+
+def tag_checks_html(tags, checked, name: str, groups=None,
+                    members=None) -> str:
+    """Tag checkboxes as a grouped tree with a filter box.
+
+    Root groups and ungrouped tags show first; a group opens
+    on hover, focus, or tap.  Checked tags keep their groups
+    open and stay visible while filtering, so a checked tag
+    cannot be forgotten inside a closed group."""
     checked = list(checked)
-    ordered = ([pair for pair in tags if pair[0] in checked]
-               + [pair for pair in tags if pair[0] not in checked])
-    known = {tag for tag, _count in tags}
-    ordered += [(tag, 0) for tag in checked if tag not in known]
-    if not ordered:
+    if not tags and not checked and not groups:
         return "<span class='small'>既存タグはまだありません</span>"
-    labels = " ".join(
-        f"<label data-tag='{esc(tag)}'>"
-        f"<input type='checkbox' name='{esc(name)}' "
-        f"value='{esc(tag)}'"
-        f"{' checked' if tag in checked else ''}> "
-        f"{esc(tag_label(tag, count))}</label>"
-        for tag, count in ordered)
-    return ("<span class='tag-picker'>"
+    return ("<span class='tag-picker tag-tree-picker'>"
             "<input type='search' class='tag-filter' "
             "placeholder='タグを絞り込み' "
             "aria-label='タグ候補を絞り込み' autocomplete='off'>"
-            f"<span class='tag-checks'>{labels}</span></span>")
-
+            "<span class='tag-tree tag-tree-checks'>"
+            + _tag_tree_html(tags, groups, members, "checks",
+                             name=name, checked=checked)
+            + "</span></span>")
 
 
 def render_body_html(body: str, fold_quotes: bool = True) -> str:
@@ -10521,30 +11060,158 @@ def make_handler(app: App):
 新着あり {fmt_num(stats['new_cases'])} 件 / 期限超過 {fmt_num(stats['overdue'])} 件 /
 メール {fmt_num(stats['messages'])} 通</span>{shutdown_form}</header>
 <main>{warnings}{content}</main><script>
-// Tag pickers: typing in the filter box narrows the sibling
-// select options / checkboxes to tags containing the text.
-// The selected option, the placeholder, and checked tags
-// always stay visible.
+// Tag pickers: root groups and ungrouped tags show first.
+// A group opens on hover, focus, or tap (click), so it works
+// with a mouse and on a phone where there is no hover.
+// Typing in the filter box narrows to tags (or group names)
+// containing the text; checked and selected tags always stay
+// visible, with their groups opened.
+function setTagGroupOpen(node, open){{
+  node.classList.toggle('open', open);
+  const toggle = node.querySelector(':scope > .tag-group-toggle');
+  const children = node.querySelector(
+    ':scope > .tag-group-children');
+  if (toggle) {{
+    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    const text = toggle.firstChild;
+    if (text) text.textContent = (open ? '▼' : '▶')
+      + text.textContent.slice(1);
+  }}
+  if (children) children.hidden = !open;
+}}
+document.querySelectorAll('.tag-group-toggle').forEach(
+  function(toggle){{
+    const node = toggle.closest('.tag-group-node');
+    if (!node) return;
+    toggle.addEventListener('click', function(){{
+      setTagGroupOpen(node, !node.classList.contains('open'));
+    }});
+    toggle.addEventListener('mouseenter', function(){{
+      setTagGroupOpen(node, true);
+    }});
+    toggle.addEventListener('focus', function(){{
+      setTagGroupOpen(node, true);
+    }});
+  }});
 document.querySelectorAll('.tag-filter').forEach(function(input){{
   input.addEventListener('input', function(){{
     const picker = input.closest('.tag-picker');
     if (!picker) return;
     const q = input.value.trim().toLowerCase();
-    picker.querySelectorAll('option[data-tag]').forEach(
-      function(option){{
-        option.hidden = !!q && !option.selected
-          && !option.dataset.tag.toLowerCase().includes(q);
-      }});
-    picker.querySelectorAll('.tag-checks label[data-tag]').forEach(
-      function(label){{
-        const box = label.querySelector('input[type=checkbox]');
-        label.hidden = !!q && !(box && box.checked)
-          && !label.dataset.tag.toLowerCase().includes(q);
-      }});
+    picker.querySelectorAll('.tag-leaf').forEach(function(leaf){{
+      const box = leaf.querySelector('input[type=checkbox]');
+      const keep = (box && box.checked)
+        || leaf.classList.contains('selected')
+        || !leaf.dataset.tag;
+      const search = leaf.dataset.search
+        || (leaf.dataset.tag || '').toLowerCase();
+      leaf.hidden = !!q && !keep && !search.includes(q);
+    }});
+    // Deepest groups first, so a parent can tell whether any
+    // descendant leaf survived the filter.
+    const nodes = Array.from(
+      picker.querySelectorAll('.tag-group-node')).reverse();
+    nodes.forEach(function(node){{
+      const visible = Array.from(
+        node.querySelectorAll('.tag-leaf')).some(
+          function(leaf){{ return !leaf.hidden; }});
+      node.hidden = !!q && !visible;
+      const children = node.querySelector(
+        ':scope > .tag-group-children');
+      if (children) {{
+        children.hidden = q ? !visible
+          : !node.classList.contains('open');
+      }}
+    }});
   }});
   input.addEventListener('keydown', function(event){{
     if (event.key === 'Enter') event.preventDefault();
   }});
+}});
+// Single-choice dropdowns and the pinned-group menus: the
+// button opens the panel, choosing a leaf stores the value
+// (or navigates, for the quick picker) and closes it.
+function closeTagPanels(except){{
+  document.querySelectorAll('.tag-tree-panel').forEach(
+    function(panel){{
+      if (panel !== except) panel.hidden = true;
+    }});
+  document.querySelectorAll(
+    '.tag-tree-button, .top-group-toggle').forEach(
+    function(button){{
+      const holder = button.closest(
+        '.tag-tree-picker, .top-group');
+      const panel = holder
+        ? holder.querySelector('.tag-tree-panel') : null;
+      button.setAttribute('aria-expanded',
+        panel && !panel.hidden ? 'true' : 'false');
+    }});
+}}
+document.querySelectorAll(
+  '.tag-tree-button, .top-group-toggle').forEach(
+  function(button){{
+    button.addEventListener('click', function(event){{
+      event.stopPropagation();
+      const holder = button.closest(
+        '.tag-tree-picker, .top-group');
+      const panel = holder
+        ? holder.querySelector('.tag-tree-panel') : null;
+      if (!panel) return;
+      const opening = panel.hidden;
+      closeTagPanels(opening ? panel : null);
+      panel.hidden = !opening;
+      button.setAttribute('aria-expanded',
+        opening ? 'true' : 'false');
+      if (opening) {{
+        panel.style.left = '0px';
+        const rect = panel.getBoundingClientRect();
+        const overflow = rect.right
+          - document.documentElement.clientWidth + 8;
+        if (overflow > 0) {{
+          panel.style.left = (-overflow) + 'px';
+        }}
+        const filter = panel.querySelector('.tag-filter');
+        if (filter) filter.focus();
+      }}
+    }});
+  }});
+document.querySelectorAll(
+  '.tag-tree-picker button.tag-leaf').forEach(function(leaf){{
+    leaf.addEventListener('click', function(){{
+      if (leaf.dataset.url) {{
+        location.href = leaf.dataset.url;
+        return;
+      }}
+      const picker = leaf.closest('.tag-tree-picker');
+      const hidden = picker.querySelector(
+        'input[type=hidden]');
+      const button = picker.querySelector('.tag-tree-button');
+      if (hidden) {{
+        hidden.value = leaf.dataset.value || '';
+        hidden.dispatchEvent(new Event('change',
+          {{bubbles: true}}));
+      }}
+      if (button) {{
+        const label = button.querySelector(
+          '.tag-tree-button-label');
+        if (label) label.textContent = leaf.dataset.label
+          || button.dataset.placeholder || '';
+      }}
+      picker.querySelectorAll('button.tag-leaf').forEach(
+        function(other){{
+          other.classList.toggle('selected', other === leaf);
+        }});
+      closeTagPanels(null);
+    }});
+  }});
+document.addEventListener('click', function(event){{
+  if (!event.target.closest(
+      '.tag-tree-picker, .top-group')) {{
+    closeTagPanels(null);
+  }}
+}});
+document.addEventListener('keydown', function(event){{
+  if (event.key === 'Escape') closeTagPanels(null);
 }});
 </script></body></html>"""
 
@@ -10756,6 +11423,13 @@ document.querySelectorAll('.tag-filter').forEach(function(input){{
                 "regex": params.get("regex") == "1",
                 "case_sensitive": params.get("case_sensitive") == "1",
             })
+            # The tag picker may select a whole group, encoded
+            # in the same field; split it back out for the
+            # search itself and keep the raw value for the
+            # picker to show as selected.
+            cond["tag_group"] = parse_tag_group_value(cond["tag"])
+            if cond["tag_group"]:
+                cond["tag"] = ""
             searched = params.get("run") == "1"
             results_html = ""
             if searched:
@@ -10814,11 +11488,11 @@ document.querySelectorAll('.tag-filter').forEach(function(input){{
                 return (f"<label><input type='checkbox' name='{key}' "
                         f"value='1'{mark}> {label}</label>")
 
-            tag_select = tag_picker_html(
-                "<select name='tag'>"
-                + tag_options_html(store.tags_by_use(),
-                                   cond["tag"], "タグ問わず")
-                + "</select>")
+            tag_select = tag_select_html(
+                store.tags_by_use(), store.list_tag_groups(),
+                store.tag_group_members(), name="tag",
+                selected=params.get("tag", ""),
+                placeholder="タグ問わず", allow_group=True)
             tag_mode_options = "".join(
                 f"<option value='{v}'"
                 f"{' selected' if cond['tag_mode'] == v else ''}>"
@@ -10906,6 +11580,17 @@ document.querySelectorAll('.tag-filter').forEach(function(input){{
             only_new = params.get("new") == "1"
             only_missing = params.get("missing") == "1"
             tag_filter = params.get("tag", "")
+            # A whole group may be chosen in the tag picker,
+            # encoded in the tag field, or named directly by
+            # a pinned group chip as tag_group.
+            tag_group = parse_tag_group_value(tag_filter)
+            if tag_group:
+                tag_filter = ""
+            else:
+                try:
+                    tag_group = int(params.get("tag_group") or 0)
+                except ValueError:
+                    tag_group = 0
             tag_mode = ("not" if params.get("tag_mode") == "not"
                         else "has")
             # Page size / columns persist in settings; query params override.
@@ -10930,7 +11615,8 @@ document.querySelectorAll('.tag-filter').forEach(function(input){{
                     count_info = store.count_cases_info(
                         query, status, source_id, folder, only_new,
                         only_missing, query_field, query_regex,
-                        date_from, date_to, tag_filter, tag_mode)
+                        date_from, date_to, tag_filter, tag_mode,
+                        tag_group)
                     total = count_info["count"]
                     search_truncated = count_info["truncated"]
             except ValueError as exc:
@@ -10962,7 +11648,7 @@ document.querySelectorAll('.tag-filter').forEach(function(input){{
                         sort=sort, query_field=query_field,
                         query_regex=query_regex, date_from=date_from,
                         date_to=date_to, tag=tag_filter,
-                        tag_mode=tag_mode)
+                        tag_mode=tag_mode, tag_group=tag_group)
                     cases = list_info["rows"]
                     search_truncated = (search_truncated
                                         or list_info["truncated"])
@@ -11129,29 +11815,36 @@ document.querySelectorAll('.tag-filter').forEach(function(input){{
             tags_started = time.monotonic()
             tags_by_use = store.tags_by_use()
             all_tags = [t for t, _count in tags_by_use]
+            tag_groups = store.list_tag_groups()
+            tag_group_members = store.tag_group_members()
             tags_seconds = time.monotonic() - tags_started
-            tag_filter_select = tag_picker_html(
-                "<select name='tag'>"
-                + tag_options_html(tags_by_use, tag_filter,
-                                   "タグ問わず")
-                + "</select>")
+            selected_tag_value = (
+                f"{TAG_GROUP_VALUE_PREFIX}{tag_group}"
+                if tag_group else tag_filter)
+            tag_filter_select = tag_select_html(
+                tags_by_use, tag_groups, tag_group_members,
+                name="tag", selected=selected_tag_value,
+                placeholder="タグ問わず", allow_group=True)
             tag_mode_options = "".join(
                 f"<option value='{v}'"
                 f"{' selected' if tag_mode == v else ''}>{label}</option>"
                 for v, label in (("has", "付いている"),
                                  ("not", "付いていない")))
-            bulk_tag_select = tag_picker_html(
-                "<select name='bulk_tag'>"
-                + tag_options_html(tags_by_use, "",
-                                   "既存タグから選択")
-                + "</select>")
+            bulk_tag_select = tag_select_html(
+                tags_by_use, tag_groups, tag_group_members,
+                name="bulk_tag", selected="",
+                placeholder="既存タグから選択")
             # One shared tag menu for every row; the known tags
             # (with case counts, most used first) ride along once
             # instead of as checkboxes in each row.
             all_tags_json = json.dumps(
-                [{"name": t, "count": count}
+                [{"name": t, "count": count,
+                  "group": tag_group_members.get(t, 0)}
                  for t, count in tags_by_use],
                 ensure_ascii=False).replace("</", "<\\/")
+            tag_groups_json = json.dumps(
+                tag_groups, ensure_ascii=False).replace(
+                    "</", "<\\/")
             search_defaults_json = json.dumps(
                 {"date_from": default_from,
                  "date_to": today_date.isoformat()},
@@ -11225,6 +11918,32 @@ document.querySelectorAll('.tag-filter').forEach(function(input){{
             msg = search_error or params.get("msg", "")
             msg_note = f"<div class='card'>{esc(msg)}</div>" if msg else ""
             top_tags = parse_tags(store.get_setting("top_tags", ""))
+            # Quick tag picker beside the pinned tags: choosing a
+            # tag (or a whole group) filters the list at once,
+            # keeping the other conditions.  The search form's
+            # tag picker and its has / has-not mode stay the
+            # detailed control; this picker only ever sets the
+            # has mode, and a has-not filter shows as its own
+            # label so picking the same tag switches back to has.
+            def tag_pick_url(value):
+                q = {k: v for k, v in params.items()
+                     if k not in ("page", "tag", "tag_group",
+                                  "tag_mode", "msg")}
+                group_id = parse_tag_group_value(value)
+                if group_id:
+                    q["tag_group"] = str(group_id)
+                elif value:
+                    q["tag"] = value
+                return "/?" + urllib.parse.urlencode(q) if q else "/"
+
+            pick_urls = {"": tag_pick_url("")}
+            for t, _count in tags_by_use:
+                pick_urls[t] = tag_pick_url(t)
+            for group in tag_groups:
+                value = f"{TAG_GROUP_VALUE_PREFIX}{group['id']}"
+                pick_urls[value] = tag_pick_url(value)
+            if tag_filter and tag_filter not in all_tags:
+                pick_urls[tag_filter] = tag_pick_url(tag_filter)
             # Tag name only; counting cases per top tag on every
             # list page was one more aggregate scan to keep fresh.
             top_tag_chips = "".join(
@@ -11233,67 +11952,96 @@ document.querySelectorAll('.tag-filter').forEach(function(input){{
                 f"href='/?tag={urllib.parse.quote(tag)}'>"
                 f"{esc(tag)}</a> "
                 for tag in top_tags)
-            # Quick tag picker beside the pinned tags: choosing a
-            # tag filters the list at once, keeping the other
-            # conditions.  The search form's tag select and its
-            # has / has-not mode stay the detailed control; this
-            # picker only ever sets the has mode, and a has-not
-            # filter shows as its own placeholder so picking the
-            # same tag switches back to has.
-            def tag_pick_url(tag):
-                q = {k: v for k, v in params.items()
-                     if k not in ("page", "tag", "tag_mode", "msg")}
-                if tag:
-                    q["tag"] = tag
-                return "/?" + urllib.parse.urlencode(q) if q else "/"
-
-            pick_tags = list(tags_by_use)
-            if tag_filter and tag_filter not in all_tags:
-                pick_tags.append((tag_filter, 0))
-            if tag_filter and tag_mode == "not":
-                pick_placeholder = (
-                    f"<option value='' selected>"
-                    f"「{esc(tag_filter)}」が付いていない</option>")
-            elif tag_filter:
-                pick_placeholder = (
-                    "<option value=''>タグを選んで表示</option>")
-            else:
-                pick_placeholder = (
-                    "<option value='' selected>タグを選んで表示</option>")
-            tag_pick_options = pick_placeholder + "".join(
-                f"<option value='{esc(tag_pick_url(t))}' "
-                f"data-tag='{esc(t)}'"
-                f"{' selected' if t == tag_filter and tag_mode == 'has' else ''}>"
-                f"{esc(tag_label(t, count))}</option>"
-                for t, count in pick_tags)
+            # Pinned groups: the name filters by every tag in
+            # the group and below it; the ▼ beside it opens the
+            # group's tags to pick just one.
+            pinned_group_ids = []
+            for part in store.get_setting(
+                    "top_tag_groups", "").split(","):
+                part = part.strip()
+                if part.isascii() and part.isdigit() \
+                        and int(part) not in pinned_group_ids:
+                    pinned_group_ids.append(int(part))
+            groups_by_id = {g["id"]: g for g in tag_groups}
+            top_group_chips = ""
+            for group_id in pinned_group_ids:
+                group = groups_by_id.get(group_id)
+                if group is None:
+                    continue
+                value = f"{TAG_GROUP_VALUE_PREFIX}{group_id}"
+                active = (tag_group == group_id
+                          and tag_mode == "has")
+                tree = _tag_tree_html(
+                    tags_by_use, tag_groups, tag_group_members,
+                    "links", selected=selected_tag_value,
+                    allow_group=True, urls=pick_urls,
+                    root_group_id=group_id)
+                top_group_chips += (
+                    f"<span class='top-group tag-picker"
+                    f"{' active' if active else ''}'>"
+                    f"<a class='badge top-tag"
+                    f"{' active' if active else ''}' "
+                    f"href='{esc(tag_pick_url(value))}' "
+                    f"title='このグループのタグが付いている案件を"
+                    f"すべて表示'>{esc(group['name'])}</a>"
+                    f"<button type='button' "
+                    f"class='top-group-toggle"
+                    f"{' active' if active else ''}' "
+                    f"aria-haspopup='true' aria-expanded='false' "
+                    f"aria-label='{esc(group['name'])}グループ内の"
+                    f"タグから選ぶ'>▼</button>"
+                    f"<span class='tag-tree-panel' hidden>"
+                    f"<input type='search' class='tag-filter' "
+                    f"placeholder='タグを絞り込み' "
+                    f"aria-label='タグ候補を絞り込み' "
+                    f"autocomplete='off'>"
+                    f"<span class='tag-tree'>{tree}</span>"
+                    f"</span></span> ")
+            pick_button_label = ""
+            if tag_mode == "not" and (tag_filter or tag_group):
+                shown = tag_filter or tag_group_path_text(
+                    tag_groups, tag_group)
+                pick_button_label = f"「{shown}」が付いていない"
             tag_pick_html = ""
-            if pick_tags:
+            if tags_by_use or tag_groups:
                 tag_pick_html = (
                     "<span class='small'>タグで表示 "
-                    + tag_picker_html(
-                        "<select id='tag-pick' "
-                        "aria-label='タグを選んで表示' "
-                        "onchange=\"if(this.value)"
-                        "location.href=this.value\">"
-                        + tag_pick_options + "</select>")
+                    + tag_select_html(
+                        tags_by_use, tag_groups,
+                        tag_group_members, name="",
+                        selected=(selected_tag_value
+                                  if tag_mode == "has" else ""),
+                        placeholder="タグを選んで表示",
+                        allow_group=True, urls=pick_urls,
+                        button_label=pick_button_label,
+                        aria_label="タグを選んで表示")
                     + "</span>")
             tag_filter_note = ""
-            if tag_filter:
+            if tag_filter or tag_group:
                 shown_mode = ("付いていない" if tag_mode == "not"
                               else "付いている")
+                if tag_group:
+                    shown = ("グループ「"
+                             + tag_group_path_text(
+                                 tag_groups, tag_group)
+                             + "」のタグが")
+                else:
+                    shown = f"「{tag_filter}」が"
                 tag_filter_note = (
-                    f" <span class='small'>「{esc(tag_filter)}」が"
+                    f" <span class='small'>{esc(shown)}"
                     f"{shown_mode}案件を表示中 "
                     f"<a href='{esc(tag_pick_url(''))}'>"
                     f"タグ絞り込みを解除</a></span>")
             top_tags_html = (
                 f"<p style='margin:8px 0'>{top_tag_chips}"
+                f"{top_group_chips}"
                 f"{tag_pick_html}{tag_filter_note}</p>"
-                if top_tag_chips or tag_pick_html else "")
+                if top_tag_chips or top_group_chips
+                or tag_pick_html else "")
             content = f"""
 {msg_note}{scan_note}{self.bulk_note_html()}{truncated_note}
 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
-<details class="card" style="flex:1 1 420px;margin-bottom:8px;padding:8px 12px"{' open' if search_always or query or status or tag_filter or source_id or folder or only_new or only_missing else ''}><summary>検索</summary>
+<details class="card" style="flex:1 1 420px;margin-bottom:8px;padding:8px 12px"{' open' if search_always or query or status or tag_filter or tag_group or source_id or folder or only_new or only_missing else ''}><summary>検索</summary>
 <form class="filters" method="get" action="/" id="search-form">
  <select name="qfield">{field_options}</select>
  <input name="q" value="{esc(query)}" placeholder="検索語 (-語で除外)" size="32">
@@ -11387,7 +12135,7 @@ document.querySelectorAll('.tag-filter').forEach(function(input){{
 </table></div>
 </form>
 <div id="tag-menu" class="tag-menu" hidden>
- <div class="small" style="margin-bottom:6px">タグを付ける (チェックで保存、よく使う順)</div>
+ <div class="small" style="margin-bottom:6px">タグを付ける (チェックで保存、グループは開いて選択)</div>
  <input type="search" class="tag-menu-filter" placeholder="タグを絞り込み" aria-label="タグ候補を絞り込み" autocomplete="off">
  <div class="tag-menu-list"></div>
  <div class="tag-menu-new">
@@ -11459,6 +12207,17 @@ function clearSearchConditions(form){{
     input.value = '';
     input.dispatchEvent(new Event('input'));
   }});
+  form.querySelectorAll('.tag-tree-button').forEach(
+    function(button){{
+      const label = button.querySelector(
+        '.tag-tree-button-label');
+      if (label) label.textContent =
+        button.dataset.placeholder || '';
+    }});
+  form.querySelectorAll('button.tag-leaf').forEach(
+    function(leaf){{
+      leaf.classList.toggle('selected', !leaf.dataset.value);
+    }});
   const note = document.getElementById('search-cleared-note');
   if (note) note.hidden = false;
 }}
@@ -11609,6 +12368,8 @@ async function clearNewBadge(button, caseId){{
 // that case, like clicking the due date edits it.  The subject and
 // tag links inside the cell keep navigating as before.
 const knownTags = {all_tags_json};
+const knownTagGroups = {tag_groups_json};
+let tagMenuOpenGroups = new Set();
 const tagMenu = document.getElementById('tag-menu');
 let tagMenuCell = null;
 let tagMenuSaving = false;
@@ -11631,7 +12392,7 @@ function knownTagNames(){{
 function rememberTags(tags){{
   tags.forEach(function(tag){{
     if (!knownTagNames().includes(tag)) {{
-      knownTags.push({{name: tag, count: 0}});
+      knownTags.push({{name: tag, count: 0, group: 0}});
     }}
   }});
 }}
@@ -11640,35 +12401,89 @@ function renderTagMenuList(){{
   const entries = knownTags.slice();
   current.forEach(function(tag){{
     if (!knownTagNames().includes(tag)) {{
-      entries.push({{name: tag, count: 0}});
+      entries.push({{name: tag, count: 0, group: 0}});
     }}
   }});
-  // Checked tags first, then most used first; the filter box
-  // narrows by substring and never hides a checked tag.
-  entries.sort(function(a, b){{
-    const aChecked = current.includes(a.name) ? 0 : 1;
-    const bChecked = current.includes(b.name) ? 0 : 1;
-    return aChecked - bChecked || b.count - a.count
-      || a.name.localeCompare(b.name);
+  // Root groups first, then ungrouped tags; inside a group,
+  // subgroups first and tags most used first.  A group opens
+  // on hover, focus, or tap.  The filter box narrows by tag
+  // or group name and never hides a checked tag.
+  const byId = {{}};
+  knownTagGroups.forEach(function(group){{
+    byId[group.id] = group;
   }});
+  const children = {{}};
+  knownTagGroups.forEach(function(group){{
+    const parent = group.parent_id || 0;
+    (children[parent] = children[parent] || []).push(group);
+  }});
+  const inGroup = {{}};
+  const ungrouped = [];
+  entries.forEach(function(entry){{
+    if (entry.group && byId[entry.group]) {{
+      (inGroup[entry.group] = inGroup[entry.group] || [])
+        .push(entry);
+    }} else {{
+      ungrouped.push(entry);
+    }}
+  }});
+  const byUse = function(a, b){{
+    return b.count - a.count || a.name.localeCompare(b.name);
+  }};
+  Object.values(inGroup).forEach(function(list){{ list.sort(byUse); }});
+  ungrouped.sort(byUse);
+  function descendantIds(groupId){{
+    const result = [];
+    const stack = [groupId];
+    while (stack.length) {{
+      const id = stack.pop();
+      if (result.includes(id)) continue;
+      result.push(id);
+      (children[id] || []).forEach(function(child){{
+        stack.push(child.id);
+      }});
+    }}
+    return result;
+  }}
+  function groupUse(groupId){{
+    return descendantIds(groupId).reduce(function(sum, id){{
+      return sum + (inGroup[id] || []).reduce(
+        function(inner, entry){{ return inner + entry.count; }}, 0);
+    }}, 0);
+  }}
+  function groupTagCount(groupId){{
+    return descendantIds(groupId).reduce(function(sum, id){{
+      return sum + (inGroup[id] || []).length;
+    }}, 0);
+  }}
+  const sortedGroups = function(list){{
+    return (list || []).slice().sort(function(a, b){{
+      return groupUse(b.id) - groupUse(a.id)
+        || a.name.localeCompare(b.name);
+    }});
+  }};
   const filter = tagMenu.querySelector('.tag-menu-filter');
   const q = filter ? filter.value.trim().toLowerCase() : '';
   const list = tagMenu.querySelector('.tag-menu-list');
   const scroll = list.scrollTop;
   list.textContent = '';
-  if (!entries.length) {{
+  if (!entries.length && !knownTagGroups.length) {{
     const note = document.createElement('div');
     note.className = 'small';
     note.textContent = '既存のタグはまだありません';
     list.appendChild(note);
   }}
   let shown = 0;
-  entries.forEach(function(entry){{
+  function leaf(entry, ancestorNames){{
     const tag = entry.name;
     const checked = current.includes(tag);
-    if (q && !checked && !tag.toLowerCase().includes(q)) return;
+    const search = ancestorNames.concat([tag]).join(' ')
+      .toLowerCase();
+    if (q && !checked && !search.includes(q)) return null;
     shown += 1;
     const label = document.createElement('label');
+    label.className = 'tag-leaf';
+    label.dataset.tag = tag;
     const box = document.createElement('input');
     box.type = 'checkbox';
     box.value = tag;
@@ -11677,7 +12492,74 @@ function renderTagMenuList(){{
     label.appendChild(box);
     label.appendChild(document.createTextNode(
       ' ' + tag + ' (' + entry.count + '件)'));
-    list.appendChild(label);
+    return label;
+  }}
+  function groupNode(group, ancestorNames){{
+    const names = ancestorNames.concat([group.name]);
+    const holder = document.createElement('div');
+    const parts = [];
+    sortedGroups(children[group.id]).forEach(function(child){{
+      const node = groupNode(child, names);
+      if (node) parts.push(node);
+    }});
+    (inGroup[group.id] || []).forEach(function(entry){{
+      const node = leaf(entry, names);
+      if (node) parts.push(node);
+    }});
+    if (q && !parts.length) return null;
+    const checkedHere = current.filter(function(tag){{
+      const entry = entries.find(function(e){{
+        return e.name === tag;
+      }});
+      return entry && descendantIds(group.id).includes(entry.group);
+    }}).length;
+    const open = !!q || tagMenuOpenGroups.has(group.id);
+    holder.className = 'tag-group-node' + (open ? ' open' : '');
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'tag-group-toggle';
+    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    toggle.textContent = (open ? '▼ ' : '▶ ') + group.name
+      + ' (' + groupTagCount(group.id) + 'タグ)'
+      + (checkedHere ? ' 選択中 ' + checkedHere : '');
+    const box = document.createElement('div');
+    box.className = 'tag-group-children';
+    box.hidden = !open;
+    if (!parts.length) {{
+      const note = document.createElement('span');
+      note.className = 'small';
+      note.textContent = 'タグはまだありません';
+      parts.push(note);
+    }}
+    parts.forEach(function(part){{ box.appendChild(part); }});
+    const setOpen = function(next){{
+      if (next) tagMenuOpenGroups.add(group.id);
+      else tagMenuOpenGroups.delete(group.id);
+      holder.classList.toggle('open', next);
+      box.hidden = !next;
+      toggle.setAttribute('aria-expanded',
+        next ? 'true' : 'false');
+      toggle.textContent = (next ? '▼ ' : '▶ ')
+        + toggle.textContent.slice(2);
+    }};
+    toggle.addEventListener('click', function(){{
+      setOpen(box.hidden);
+    }});
+    toggle.addEventListener('mouseenter', function(){{
+      setOpen(true);
+    }});
+    toggle.addEventListener('focus', function(){{ setOpen(true); }});
+    holder.appendChild(toggle);
+    holder.appendChild(box);
+    return holder;
+  }}
+  sortedGroups(children[0]).forEach(function(group){{
+    const node = groupNode(group, []);
+    if (node) list.appendChild(node);
+  }});
+  ungrouped.forEach(function(entry){{
+    const node = leaf(entry, []);
+    if (node) list.appendChild(node);
   }});
   if (entries.length && !shown) {{
     const note = document.createElement('div');
@@ -11777,6 +12659,20 @@ function openTagMenu(cell, opener){{
   if (!tagMenu.hidden) closeTagMenu();
   tagMenuCell = cell;
   tagMenuReturnFocus = opener || null;
+  tagMenuOpenGroups = new Set();
+  const currentTags = JSON.parse(cell.dataset.tags || '[]');
+  const groupById = {{}};
+  knownTagGroups.forEach(function(group){{
+    groupById[group.id] = group;
+  }});
+  knownTags.forEach(function(entry){{
+    if (!currentTags.includes(entry.name)) return;
+    let gid = entry.group;
+    while (gid && groupById[gid]) {{
+      tagMenuOpenGroups.add(gid);
+      gid = groupById[gid].parent_id || 0;
+    }}
+  }});
   tagMenu.querySelector('.tag-menu-input').value = '';
   tagMenu.querySelector('.tag-menu-filter').value = '';
   renderTagMenuList();
@@ -12162,7 +13058,9 @@ pollScan();
             current_tags = parse_tags(
                 override.get("tags", case["tags"]))
             tag_checks = tag_checks_html(
-                store.tags_by_use(), current_tags, "tag_check")
+                store.tags_by_use(), current_tags, "tag_check",
+                store.list_tag_groups(),
+                store.tag_group_members())
             header_checks = " ".join(
                 f"<label><input type='checkbox' name='header' value='{key}'"
                 f"{' checked' if key in headers else ''}> {label}</label>"
@@ -12295,10 +13193,132 @@ pollScan();
                 return kept.get(key, "") if kept_kind == kind else ""
 
             tags_by_use = store.tags_by_use()
+            tag_groups = store.list_tag_groups()
+            tag_group_members = store.tag_group_members()
+            groups_by_id = {g["id"]: g for g in tag_groups}
+
+            def group_path(group_id):
+                return tag_group_path_text(tag_groups, group_id)
+
+            def parent_options(selected=0, exclude=()):
+                parts = [
+                    "<option value='0'"
+                    + (" selected" if not selected else "")
+                    + ">最上位</option>"]
+                for group in sorted(
+                        tag_groups,
+                        key=lambda g: group_path(g["id"])):
+                    if group["id"] in exclude:
+                        continue
+                    parts.append(
+                        f"<option value='{group['id']}'"
+                        f"{' selected' if group['id'] == selected else ''}>"
+                        f"{esc(group_path(group['id']))}</option>")
+                return "".join(parts)
+
+            def subtree_ids(group_id):
+                result = []
+                stack = [group_id]
+                while stack:
+                    current = stack.pop()
+                    if current in result:
+                        continue
+                    result.append(current)
+                    stack.extend(
+                        g["id"] for g in tag_groups
+                        if (g["parent_id"] or 0) == current)
+                return result
+
+            group_rows = ""
+            for group in sorted(
+                    tag_groups,
+                    key=lambda g: group_path(g["id"])):
+                depth = group_path(group["id"]).count(" / ")
+                direct = sum(
+                    1 for gid in tag_group_members.values()
+                    if gid == group["id"])
+                group_rows += (
+                    f"<tr><td style='padding-left:"
+                    f"{8 + depth * 18}px'>{esc(group['name'])} "
+                    f"<span class='small'>直接 {direct}タグ</span></td>"
+                    f"<td><form method='post' "
+                    f"action='/tags/groups/{group['id']}/update' "
+                    f"class='inline'>"
+                    f"<input type='hidden' name='csrf' "
+                    f"value='{app.csrf}'>"
+                    f"<label>名前 <input name='name' "
+                    f"value=\"{esc(group['name'])}\" size='16'></label> "
+                    f"<label>親 <select name='parent_id'>"
+                    + parent_options(group["parent_id"] or 0,
+                                     exclude=subtree_ids(
+                                         group["id"]))
+                    + "</select></label> "
+                    f"<button type='submit' class='sub'>保存</button>"
+                    f"</form> "
+                    f"<form method='post' "
+                    f"action='/tags/groups/{group['id']}/delete' "
+                    f"class='inline' onsubmit=\"return confirm("
+                    f"'このグループを削除しますか? タグ自体は"
+                    f"消えず、グループに入っていない状態に戻ります。"
+                    f"下位グループは一つ上へ移ります。')\">"
+                    f"<input type='hidden' name='csrf' "
+                    f"value='{app.csrf}'>"
+                    f"<button type='submit' class='sub'>削除</button>"
+                    f"</form></td></tr>")
+            assign_checks = tag_checks_html(
+                tags_by_use, [], "group_tag", tag_groups,
+                tag_group_members)
+            group_card = f"""
+<div class="card"><h3 style="margin-top:0">タググループ</h3>
+<p class="small">ブックマークのフォルダのように、タグをグループに入れて整理できます。
+グループは{TAG_GROUP_MAX_DEPTH}階層まで入れ子にでき、タグは一つのグループにだけ入ります。
+グループで絞り込むと、下位グループのタグも含めて表示します。
+グループを削除してもタグ自体は消えず、直接入っていたタグはグループなしに戻り、
+下位グループは一つ上へ移ります。</p>
+<form method="post" action="/tags/groups/add">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ <label>新しいグループ <input name="name" size="20" placeholder="例: 仕事"></label>
+ <label>親グループ <select name="parent_id">{parent_options()}</select></label>
+ <button type="submit" class="sub">グループを作る</button>
+</form>
+<div class="table-wrap"><table style="margin-top:12px">
+<tr><th>グループ</th><th>名前・親の変更と削除</th></tr>
+{group_rows or '<tr><td colspan="2">グループはまだありません。</td></tr>'}
+</table></div>
+<form method="post" action="/tags/groups/assign" style="margin-top:12px">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ <p><label>移動先 <select name="group_id">
+ <option value="0">グループから外す</option>
+ {''.join(f"<option value='{g['id']}'>{esc(group_path(g['id']))}</option>" for g in sorted(tag_groups, key=lambda g: group_path(g['id'])))}
+ </select></label></p>
+ <p>タグを選ぶ {assign_checks}</p>
+ <button type="submit" class="sub">選んだタグを移動</button>
+ <span class="small">すでに別のグループに入っているタグは、そちらから移ります。</span>
+</form></div>"""
+            pinned_group_ids = []
+            for part in store.get_setting(
+                    "top_tag_groups", "").split(","):
+                part = part.strip()
+                if part.isascii() and part.isdigit():
+                    pinned_group_ids.append(int(part))
+            top_group_checks = " ".join(
+                f"<label><input type='checkbox' name='top_group' "
+                f"value='{g['id']}'"
+                f"{' checked' if g['id'] in pinned_group_ids else ''}> "
+                f"{esc(group_path(g['id']))}</label>"
+                for g in sorted(
+                    tag_groups,
+                    key=lambda g: group_path(g["id"])))
+            if not top_group_checks:
+                top_group_checks = (
+                    "<span class='small'>グループはまだありません"
+                    "</span>")
             counts = [(tag, count) for tag, count in tags_by_use
                       if count]
             tag_rows = "".join(
-                f"<tr><td>{esc(tag)}</td><td>{fmt_num(count)} 件</td>"
+                f"<tr><td>{esc(tag)}</td>"
+                f"<td>{esc(group_path(tag_group_members[tag])) if tag in tag_group_members else ''}</td>"
+                f"<td>{fmt_num(count)} 件</td>"
                 f"<td><a href='/?tag={urllib.parse.quote(tag)}'>"
                 f"このタグの案件を見る</a></td></tr>"
                 for tag, count in counts)
@@ -12317,7 +13337,7 @@ pollScan();
             # the browser; most used first, with counts.
             tag_options = "".join(
                 f"<option value='{esc(t)}' "
-                f"label='{esc(tag_label(t, count))}'>"
+                f"label='{esc((group_path(tag_group_members[t]) + ' / ' if t in tag_group_members else '') + tag_label(t, count))}'>"
                 for t, count in tags_by_use)
             kept_apply = (preserved.get("multi", {}).get(
                 "apply_tag") if kept_kind == "apply" else None)
@@ -12331,16 +13351,18 @@ pollScan();
                              else kept_apply)
             apply_tag_checks = (
                 tag_checks_html(apply_tags, apply_checked,
-                                "apply_tag")
+                                "apply_tag", tag_groups,
+                                tag_group_members)
                 if rule_tags else
                 "<span class='small'>条件がまだありません</span>")
             top_tags = parse_tags(store.get_setting("top_tags", ""))
-            top_tag_select = tag_picker_html(
-                "<select name='top_tag_select'>"
-                + tag_options_html(tags_by_use, "", "選択しない")
-                + "</select>")
+            top_tag_select = tag_select_html(
+                tags_by_use, tag_groups, tag_group_members,
+                name="top_tag_select", selected="",
+                placeholder="選択しない")
             top_tag_checks = tag_checks_html(
-                tags_by_use, top_tags, "top_tag")
+                tags_by_use, top_tags, "top_tag", tag_groups,
+                tag_group_members)
             def status_options_for(kind):
                 selected = kept_value(kind, "status")
                 return ("<option value=''>すべてのステータス</option>"
@@ -12355,18 +13377,22 @@ pollScan();
                 for st in STATUSES)
             content = f"""
 {msg_note}{self.bulk_note_html()}
-<div class="card"><h3 style="margin-top:0">トップページに表示するタグ</h3>
-<p class="small">選んだタグを案件一覧の上部にタグ名だけ表示します。</p>
+<div class="card"><h3 style="margin-top:0">トップページに表示するタグとグループ</h3>
+<p class="small">選んだタグとグループを案件一覧の上部に表示します。
+グループ名をクリックするとそのグループと下位グループのタグが付いている案件をすべて表示し、
+名前の横の▼からはグループ内のタグを選んで絞り込めます。</p>
 <form method="post" action="/tags/top">
  <input type="hidden" name="csrf" value="{app.csrf}">
- {top_tag_checks}
+ <p>タグ {top_tag_checks}</p>
  <span>ドロップダウンから追加 {top_tag_select}</span>
  <label>追加 <input name="top_tags_new" placeholder="カンマ区切りで複数可" size="24"></label>
+ <p>グループ {top_group_checks}</p>
  <button type="submit" class="sub">保存</button>
 </form></div>
+{group_card}
 <div class="card"><h3 style="margin-top:0">タグ一覧</h3>
-<div class="table-wrap"><table><tr><th>タグ</th><th>案件数</th><th></th></tr>
-{tag_rows or '<tr><td colspan="3">タグはまだありません。案件画面や案件一覧の一括タグ付けで付けられます。</td></tr>'}
+<div class="table-wrap"><table><tr><th>タグ</th><th>グループ</th><th>案件数</th><th></th></tr>
+{tag_rows or '<tr><td colspan="4">タグはまだありません。案件画面や案件一覧の一括タグ付けで付けられます。</td></tr>'}
 </table></div></div>
 <div class="card"><h3 style="margin-top:0">スキャン時の自動タグ付け</h3>
 <p class="small">条件に合う新しいメールを取り込んだとき、その案件へ自動でタグを付けます。
@@ -13480,8 +14506,63 @@ pollBulk();
                           + parse_tags(form.get("top_tags_new", "")))
                 store.set_setting("top_tags", format_tags(
                     list(dict.fromkeys(chosen))))
+                known_groups = {g["id"]
+                                for g in store.list_tag_groups()}
+                chosen_groups = []
+                for value in multi.get("top_group", []):
+                    if value.isascii() and value.isdigit() \
+                            and int(value) in known_groups \
+                            and int(value) not in chosen_groups:
+                        chosen_groups.append(int(value))
+                store.set_setting(
+                    "top_tag_groups",
+                    ",".join(str(gid) for gid in chosen_groups))
                 self.redirect("/tags?msg=" + urllib.parse.quote(
-                    "トップページに表示するタグを保存しました"))
+                    "トップページに表示するタグとグループを"
+                    "保存しました"))
+            elif path == "/tags/groups/add":
+                try:
+                    store.create_tag_group(
+                        form.get("name", ""),
+                        int(form.get("parent_id") or 0))
+                    message = "タググループを作りました"
+                except (ValueError, TypeError) as exc:
+                    message = f"作れませんでした: {exc}"
+                self.redirect("/tags?msg="
+                              + urllib.parse.quote(message))
+            elif re.fullmatch(r"/tags/groups/\d+/update", path):
+                try:
+                    store.update_tag_group(
+                        int(path.split("/")[3]),
+                        form.get("name", ""),
+                        int(form.get("parent_id") or 0))
+                    message = "タググループを保存しました"
+                except (ValueError, TypeError) as exc:
+                    message = f"保存できませんでした: {exc}"
+                self.redirect("/tags?msg="
+                              + urllib.parse.quote(message))
+            elif re.fullmatch(r"/tags/groups/\d+/delete", path):
+                if store.delete_tag_group(
+                        int(path.split("/")[3])):
+                    message = (
+                        "タググループを削除しました。タグ自体は"
+                        "残っています")
+                else:
+                    message = (
+                        "グループが見つかりません。すでに削除"
+                        "されている可能性があります")
+                self.redirect("/tags?msg="
+                              + urllib.parse.quote(message))
+            elif path == "/tags/groups/assign":
+                try:
+                    moved = store.assign_tags_to_group(
+                        multi.get("group_tag", []),
+                        int(form.get("group_id") or 0))
+                    message = f"{moved}個のタグを移動しました"
+                except (ValueError, TypeError) as exc:
+                    message = f"移動できませんでした: {exc}"
+                self.redirect("/tags?msg="
+                              + urllib.parse.quote(message))
             elif path == "/tags/rules/add":
                 try:
                     store.add_tag_rule_cond(
