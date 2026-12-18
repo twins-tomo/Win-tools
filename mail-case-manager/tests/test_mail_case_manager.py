@@ -1550,8 +1550,9 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertIn(f"data-case-id='{case['id']}'", body)
         self.assertIn("data-tags='[&quot;重要&quot;, &quot;後で&quot;]'", body)
         self.assertIn(
-            'const knownTags = [{"name": "後で", "count": 1}, '
-            '{"name": "重要", "count": 1}];', body)
+            'const knownTags = [{"name": "後で", "count": 1, '
+            '"group": 0}, {"name": "重要", "count": 1, '
+            '"group": 0}];', body)
         self.assertIn('class="tag-menu-filter"', body)
         self.assertIn("class='tag-filter'", body)
         self.assertIn("タグを絞り込み", body)
@@ -1627,10 +1628,10 @@ class MailCaseManagerTest(unittest.TestCase):
         status, _h, body = request(
             "GET", f"/?status={status_q}")
         self.assertEqual(status, 200)
-        self.assertIn("id='tag-pick'", body)
+        self.assertIn("aria-label='タグを選んで表示'", body)
         self.assertIn("タグを選んで表示", body)
         self.assertIn(
-            f"value='/?status={status_q}&amp;"
+            f"data-url='/?status={status_q}&amp;"
             f"tag={urllib.parse.quote('後で')}'", body)
         status, _h, body = request(
             "GET", "/?tag=" + urllib.parse.quote("後で"))
@@ -1639,9 +1640,8 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertIn("「後で」が付いている案件を表示中", body)
         self.assertIn("タグ絞り込みを解除", body)
         self.assertIn(
-            f"value='/?tag={urllib.parse.quote('後で')}' "
-            "data-tag='後で' selected>後で (1件)</option>",
-            body)
+            "class='tag-leaf selected' data-value='後で' "
+            "data-tag='後で'", body)
         status, _h, body = request(
             "GET", "/?tag=" + urllib.parse.quote("後で")
             + "&tag_mode=not")
@@ -1649,11 +1649,9 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertNotIn("HTTP依頼", body)
         self.assertIn("「後で」が付いていない案件を表示中", body)
         self.assertIn(
-            "<option value='' selected>「後で」が付いていない</option>",
-            body)
+            "「後で」が付いていない</span> ▼</button>", body)
         self.assertIn(
-            f"value='/?tag={urllib.parse.quote('後で')}' "
-            "data-tag='後で'>後で (1件)</option>",
+            f"data-url='/?tag={urllib.parse.quote('後で')}'",
             body)
         self.store.bulk_update_tags(
             [case["id"]], ["重要", "後で"], remove=True)
@@ -1664,7 +1662,7 @@ class MailCaseManagerTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("name='top_tag_select'", body)
         self.assertIn("ドロップダウンから追加", body)
-        self.assertIn("タグ名だけ表示します", body)
+        self.assertIn("トップページに表示するタグとグループ", body)
         form = urllib.parse.urlencode(
             {"csrf": csrf, "top_tag_select": "新規"})
         status, _h, _b = request(
@@ -1833,6 +1831,212 @@ class MailCaseManagerTest(unittest.TestCase):
             conn.close()
         self.assertIn("会議のお知らせ", body)
         self.assertNotIn("garbled-title", body)
+
+
+class TagGroupTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = mcm.Store(self.root / "data")
+        mailbox = self.root / "sylpheed"
+        inbox = mailbox / "inbox"
+        inbox.mkdir(parents=True)
+        for i, subject in enumerate(
+                ["請求の件", "見積の件", "私用の件"], 1):
+            (inbox / str(i)).write_bytes(make_mail(
+                f"g{i}@example.jp", subject, f"本文{i}です"))
+        source = self.store.get_source(self.store.add_source(
+            "sylpheed", "sylpheed", str(mailbox)))
+        self.store.scan_source(source)
+        self.cases = {c["title"]: int(c["id"])
+                      for c in self.store.list_cases()}
+        self.store.bulk_update_tags(
+            [self.cases["請求の件"]], ["請求"])
+        self.store.bulk_update_tags(
+            [self.cases["見積の件"]], ["見積"])
+        self.store.bulk_update_tags(
+            [self.cases["私用の件"]], ["私用"])
+        self.work = self.store.create_tag_group("仕事")
+        self.billing = self.store.create_tag_group(
+            "請求関係", self.work)
+        self.store.assign_tags_to_group(["請求"], self.billing)
+        self.store.assign_tags_to_group(["見積"], self.work)
+
+    def tearDown(self):
+        self.store.conn.close()
+        self.tmp.cleanup()
+
+    def test_nested_group_filter_includes_descendants(self):
+        self.assertEqual(
+            self.store.tag_group_path(self.billing),
+            "仕事 / 請求関係")
+        self.assertEqual(
+            sorted(self.store.tags_in_tag_group(self.work)),
+            ["見積", "請求"])
+        self.assertEqual(
+            self.store.count_cases(tag_group=self.work), 2)
+        titles = {c["title"] for c in self.store.list_cases(
+            tag_group=self.work)}
+        self.assertEqual(titles, {"請求の件", "見積の件"})
+        self.assertEqual(
+            self.store.count_cases(tag_group=self.billing), 1)
+        self.assertEqual(
+            self.store.count_cases(tag_group=self.work,
+                                   tag_mode="not"), 1)
+        rows = self.store.search_cases(
+            {"tag_group": self.work, "tag_mode": "has"})
+        self.assertEqual(
+            {r["title"] for r in rows}, {"請求の件", "見積の件"})
+        rows = self.store.search_cases(
+            {"tag_group": self.work, "tag_mode": "not"})
+        self.assertEqual({r["title"] for r in rows}, {"私用の件"})
+        empty = self.store.create_tag_group("空")
+        self.assertEqual(
+            self.store.count_cases(tag_group=empty), 0)
+        self.assertEqual(
+            self.store.count_cases(tag_group=empty,
+                                   tag_mode="not"), 3)
+
+    def test_tag_sits_in_one_group_and_can_move_out(self):
+        self.store.assign_tags_to_group(["請求"], self.work)
+        self.assertEqual(
+            self.store.tag_group_members()["請求"], self.work)
+        self.assertEqual(
+            self.store.tags_in_tag_group(self.billing), [])
+        self.store.assign_tags_to_group(["請求"], 0)
+        self.assertNotIn("請求", self.store.tag_group_members())
+        with self.assertRaises(ValueError):
+            self.store.assign_tags_to_group([], self.work)
+        with self.assertRaises(ValueError):
+            self.store.assign_tags_to_group(["請求"], 999999)
+
+    def test_group_validation_depth_cycle_and_siblings(self):
+        with self.assertRaises(ValueError):
+            self.store.create_tag_group("仕事")
+        with self.assertRaises(ValueError):
+            self.store.create_tag_group("")
+        with self.assertRaises(ValueError):
+            self.store.update_tag_group(
+                self.work, "仕事", self.billing)
+        parent = self.billing
+        for depth in range(3, mcm.TAG_GROUP_MAX_DEPTH + 1):
+            parent = self.store.create_tag_group(
+                f"階層{depth}", parent)
+        with self.assertRaises(ValueError):
+            self.store.create_tag_group("深すぎる", parent)
+        self.store.update_tag_group(self.billing, "請求まわり", 0)
+        self.assertEqual(
+            self.store.tag_group_path(self.billing), "請求まわり")
+
+    def test_delete_group_keeps_tags_and_lifts_children(self):
+        self.store.set_setting(
+            "top_tag_groups", f"{self.work},{self.billing}")
+        self.assertTrue(self.store.delete_tag_group(self.work))
+        self.assertNotIn("見積", self.store.tag_group_members())
+        groups = {g["id"]: g
+                  for g in self.store.list_tag_groups()}
+        self.assertIsNone(groups[self.billing]["parent_id"])
+        self.assertEqual(
+            self.store.tag_group_members()["請求"], self.billing)
+        self.assertEqual(
+            self.store.get_setting("top_tag_groups"),
+            str(self.billing))
+        self.assertFalse(self.store.delete_tag_group(self.work))
+
+    def test_tree_html_groups_first_then_ungrouped(self):
+        html = mcm.tag_select_html(
+            self.store.tags_by_use(),
+            self.store.list_tag_groups(),
+            self.store.tag_group_members(), name="tag",
+            selected="", placeholder="タグ問わず",
+            allow_group=True)
+        self.assertLess(html.index("仕事"), html.index("私用"))
+        self.assertLess(html.index("請求関係"), html.index("請求 ("))
+        self.assertIn(
+            f"data-value='group:{self.work}'", html)
+        self.assertIn("このグループ全体 (仕事)", html)
+        self.assertIn("請求 (1件)", html)
+        self.assertIn("class='tag-filter'", html)
+        self.assertIn("tag-group-toggle", html)
+        checks = mcm.tag_checks_html(
+            self.store.tags_by_use(), ["請求"], "tag_check",
+            self.store.list_tag_groups(),
+            self.store.tag_group_members())
+        self.assertIn("選択中 1", checks)
+        self.assertIn("value='請求' checked", checks)
+        # Checked tag groups start open.
+        self.assertIn("tag-group-node open", checks)
+
+    def test_http_pinned_group_and_group_management(self):
+        self.store.set_setting("top_tag_groups", str(self.work))
+        app = mcm.App(self.store)
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     mcm.make_handler(app))
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever,
+                                  daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        def request(method, path, body=None):
+            conn = http.client.HTTPConnection(
+                "127.0.0.1", port, timeout=10)
+            try:
+                headers = {}
+                if body is not None:
+                    headers["Content-Type"] = \
+                        "application/x-www-form-urlencoded"
+                conn.request(method, path, body=body,
+                             headers=headers)
+                response = conn.getresponse()
+                return response.status, response.read().decode(
+                    "utf-8")
+            finally:
+                conn.close()
+
+        status, body = request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("top-group-toggle", body)
+        self.assertIn(f"href='/?tag_group={self.work}'", body)
+        self.assertIn("仕事グループ内のタグから選ぶ", body)
+        status, body = request(
+            "GET", f"/?tag_group={self.work}")
+        self.assertEqual(status, 200)
+        self.assertIn("請求の件", body)
+        self.assertIn("見積の件", body)
+        self.assertNotIn("私用の件", body)
+        self.assertIn(
+            "グループ「仕事」のタグが付いている案件を表示中",
+            body)
+        status, body = request("GET", "/tags")
+        self.assertEqual(status, 200)
+        self.assertIn("タググループ", body)
+        self.assertIn("グループを作る", body)
+        self.assertIn("選んだタグを移動", body)
+        self.assertIn("name='top_group'", body)
+        csrf = app.csrf
+        form = urllib.parse.urlencode(
+            {"csrf": csrf, "name": "家庭", "parent_id": "0"})
+        status, _body = request("POST", "/tags/groups/add", form)
+        self.assertEqual(status, 303)
+        home = [g for g in self.store.list_tag_groups()
+                if g["name"] == "家庭"][0]
+        form = urllib.parse.urlencode(
+            [("csrf", csrf), ("group_id", str(home["id"])),
+             ("group_tag", "私用")])
+        status, _body = request(
+            "POST", "/tags/groups/assign", form)
+        self.assertEqual(status, 303)
+        self.assertEqual(
+            self.store.tag_group_members()["私用"], home["id"])
+        form = urllib.parse.urlencode(
+            [("csrf", csrf), ("top_group", str(home["id"]))])
+        status, _body = request("POST", "/tags/top", form)
+        self.assertEqual(status, 303)
+        self.assertEqual(
+            self.store.get_setting("top_tag_groups"),
+            str(home["id"]))
 
 
 class StatusAndDateTest(unittest.TestCase):
@@ -2460,7 +2664,7 @@ class PrewarmTest(unittest.TestCase):
             date_from = mcm.previous_fiscal_year_start(today)
             keys = {("stats", today.isoformat()),
                     ("count", "", "", 0, "", False, False, "all",
-                     False, date_from, today.isoformat(), "", "has"),
+                     False, date_from, today.isoformat(), "", "has", 0),
                     ("tags_by_use",)}
             self.assertTrue(keys <= set(store._agg_cache))
             self.assertEqual(store.stats()["messages"], 1)
