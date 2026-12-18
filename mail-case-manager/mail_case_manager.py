@@ -61,7 +61,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.25"
+VERSION = "0.9.26"
 # Database schema version, recorded in PRAGMA user_version.
 # Bump when a release changes the schema in a way older
 # releases cannot safely read; a database newer than this is
@@ -10186,6 +10186,9 @@ a.tag-leaf{display:block;padding:4px 6px;font-size:13px;
  min-width:min(320px,88vw)}
 .tag-tree-checks label{display:block;padding:3px 2px;cursor:pointer}
 .tag-tree-checks label:hover{background:#eef2f8}
+.case-tag-list{display:inline-flex;gap:4px;flex-wrap:wrap;align-items:center}
+.case-tags .tag-tree-panel .case-tags-new{display:block;margin-top:8px}
+.case-tags .tag-tree-panel .case-tags-new input{width:100%;padding:4px 6px;font-size:13px;margin-top:2px}
 .top-group{display:inline-flex;align-items:stretch;position:relative;
  margin-right:4px;vertical-align:top}
 .top-group .top-tag{border-radius:10px 0 0 10px}
@@ -10556,6 +10559,57 @@ def tag_checks_html(tags, checked, name: str, groups=None,
             + _tag_tree_html(tags, groups, members, "checks",
                              name=name, checked=checked)
             + "</span></span>")
+
+
+def case_tags_html(tags, current, groups=None, members=None,
+                   tags_new: str = "") -> str:
+    """Case page tags: only the attached tags show.
+
+    Adding and removing happens in the dropdown panel,
+    which holds the same grouped, filterable, most-used
+    checkbox tree as the other pickers plus the new-tag
+    input.  The checkboxes and the input stay inside the
+    case edit form, so as before nothing is stored until
+    the case is saved; the page script mirrors the pending
+    selection into the visible chips.  Chips include tags
+    typed as new but not saved yet, so a re-render after a
+    conflict or a validation error shows the edit as left.
+    """
+    current = list(current)
+    chips = current + [tag for tag in parse_tags(tags_new)
+                       if tag not in current]
+    if chips:
+        chip_html = "".join(
+            f"<span class='badge case-tag-chip' "
+            f"data-tag='{esc(tag)}'>{esc(tag)}</span>"
+            for tag in chips)
+    else:
+        chip_html = "<span class='small'>なし</span>"
+    if tags or current or groups:
+        tree = ("<span class='tag-tree tag-tree-checks'>"
+                + _tag_tree_html(tags, groups, members,
+                                 "checks", name="tag_check",
+                                 checked=current)
+                + "</span>")
+    else:
+        tree = "<span class='small'>既存タグはまだありません</span>"
+    return ("<span class='case-tags tag-picker tag-tree-picker'>"
+            f"<span class='case-tag-list'>{chip_html}</span>"
+            "<button type='button' class='tag-tree-button' "
+            "aria-haspopup='true' aria-expanded='false' "
+            "aria-label='タグを追加・削除'>"
+            "<span class='tag-tree-button-label'>"
+            "タグを追加・削除</span> ▼</button>"
+            "<span class='tag-tree-panel' hidden>"
+            "<input type='search' class='tag-filter' "
+            "placeholder='タグを絞り込み' "
+            "aria-label='タグ候補を絞り込み' autocomplete='off'>"
+            + tree
+            + "<label class='case-tags-new'>新しいタグ "
+              "<input name='tags_new' "
+              "placeholder='カンマ区切りで複数可' "
+              f"value='{esc(tags_new)}'></label>"
+              "</span></span>")
 
 
 def render_body_html(body: str, fold_quotes: bool = True) -> str:
@@ -13432,10 +13486,10 @@ pollScan();
                 for p in PRIORITIES)
             current_tags = parse_tags(
                 override.get("tags", case["tags"]))
-            tag_checks = tag_checks_html(
-                store.tags_by_use(), current_tags, "tag_check",
+            tag_checks = case_tags_html(
+                store.tags_by_use(), current_tags,
                 store.list_tag_groups(),
-                store.tag_group_members())
+                store.tag_group_members(), shown_tags_new)
             header_checks = " ".join(
                 f"<label><input type='checkbox' name='header' value='{key}'"
                 f"{' checked' if key in headers else ''}> {label}</label>"
@@ -13474,7 +13528,6 @@ pollScan();
   <label>優先度 <select name="priority">{priority_options}</select></label>
   <label>期限 <input type="date" name="due_date" value="{esc(shown_due)}"></label>
   <div style="margin-top:8px">タグ: {tag_checks}</div>
-  <label>新しいタグ <input name="tags_new" placeholder="カンマ区切りで複数可" size="30" value="{esc(shown_tags_new)}"></label>
   <p><label>メモ<br><textarea name="memo" rows="4" cols="80">{esc(shown_memo)}</textarea></label></p>
   <button type="submit">保存</button>
   <span class="small" id="case-dirty-note" hidden>未保存の変更があります</span>
@@ -13512,6 +13565,51 @@ pollScan();
 (function(){{
   const form = document.getElementById('case-edit-form');
   if (!form) return;
+  // The case page shows only the attached tags; the
+  // dropdown edits them.  Mirror the pending selection
+  // (checked boxes plus tags typed as new) into the
+  // visible chips, keeping the order tags were attached
+  // in and appending newly checked ones.  Storage still
+  // happens on save, as before.
+  const tagBox = form.querySelector('.case-tags');
+  if (tagBox) {{
+    const list = tagBox.querySelector('.case-tag-list');
+    let order = Array.from(
+      list.querySelectorAll('.case-tag-chip')).map(
+      function(chip){{ return chip.dataset.tag; }});
+    const syncTags = function(){{
+      const checked = Array.from(tagBox.querySelectorAll(
+        'input[name=tag_check]:checked')).map(
+        function(box){{ return box.value; }});
+      order = order.filter(function(tag){{
+        return checked.includes(tag); }});
+      checked.forEach(function(tag){{
+        if (!order.includes(tag)) order.push(tag); }});
+      const freshInput = tagBox.querySelector(
+        'input[name=tags_new]');
+      const fresh = (freshInput ? freshInput.value : '')
+        .split(/[,、;]/).map(function(tag){{
+          return tag.trim(); }}).filter(Boolean);
+      const shown = order.concat(fresh.filter(function(tag){{
+        return !order.includes(tag); }}));
+      list.textContent = '';
+      if (!shown.length) {{
+        const none = document.createElement('span');
+        none.className = 'small';
+        none.textContent = 'なし';
+        list.appendChild(none);
+      }}
+      shown.forEach(function(tag){{
+        const chip = document.createElement('span');
+        chip.className = 'badge case-tag-chip';
+        chip.dataset.tag = tag;
+        chip.textContent = tag;
+        list.appendChild(chip);
+      }});
+    }};
+    tagBox.addEventListener('change', syncTags);
+    tagBox.addEventListener('input', syncTags);
+  }}
   const snapshot = function(){{
     return new URLSearchParams(new FormData(form)).toString();
   }};
