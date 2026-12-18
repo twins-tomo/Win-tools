@@ -1976,6 +1976,46 @@ class TagGroupTest(unittest.TestCase):
         self.assertIn("[hidden]{display:none !important}",
                       mcm.CSS)
 
+    def test_pinned_group_menu_has_no_whole_root_leaf(self):
+        # The pinned group name itself filters by the whole
+        # group, so its caret menu drops the whole-root
+        # entry; subgroups keep theirs, because their names
+        # in the menu only expand and collapse.
+        urls = {
+            f"group:{self.work}": f"/?tag_group={self.work}",
+            f"group:{self.billing}":
+                f"/?tag_group={self.billing}",
+            "請求": "/?tag=請求",
+            "見積": "/?tag=見積",
+        }
+        menu = mcm._tag_tree_html(
+            self.store.tags_by_use(),
+            self.store.list_tag_groups(),
+            self.store.tag_group_members(), "links",
+            selected="請求", allow_group=True, urls=urls,
+            root_group_id=self.work)
+        self.assertNotIn("このグループ全体 (仕事)", menu)
+        self.assertNotIn(
+            f"href='/?tag_group={self.work}'", menu)
+        self.assertIn("このグループ全体 (請求関係)", menu)
+        self.assertIn(
+            f"href='/?tag_group={self.billing}'", menu)
+        self.assertIn("見積 (1件)", menu)
+        # The selected tag's group says so on its toggle, so
+        # closing on pointer-leave cannot hide the selection
+        # without a trace.
+        self.assertIn("選択中</span>", menu)
+        # Search-style pickers keep the whole-group entry:
+        # there the group name only expands and collapses.
+        picker = mcm.tag_select_html(
+            self.store.tags_by_use(),
+            self.store.list_tag_groups(),
+            self.store.tag_group_members(), name="tag",
+            selected=f"group:{self.work}",
+            placeholder="タグ問わず", allow_group=True)
+        self.assertIn("このグループ全体 (仕事)", picker)
+        self.assertIn("選択中</span>", picker)
+
     def test_rename_tag_follows_every_reference(self):
         self.store.add_tag_rule_cond(
             "請求", {"subject": "請求"})
@@ -2060,6 +2100,21 @@ class TagGroupTest(unittest.TestCase):
         self.assertIn("top-group-toggle", body)
         self.assertIn(f"href='/?tag_group={self.work}'", body)
         self.assertIn("仕事グループ内のタグから選ぶ", body)
+        # The caret beside the pinned group name is a small
+        # glyph, not the full-size triangle it used to be.
+        self.assertIn(
+            "<span class='top-group-caret' "
+            "aria-hidden='true'>▾</span>", body)
+        self.assertIn("font-size:11px", mcm.CSS)
+        # Bookmark-menu group behaviour in both the static
+        # trees and the per-row tag menu: hover opens,
+        # leaving closes, tap and keyboard pin.
+        self.assertIn("pointerenter", body)
+        self.assertIn("pointerleave", body)
+        self.assertIn("closeTagGroup", body)
+        self.assertIn("closeMenuGroup", body)
+        self.assertIn("tagMenuPinnedGroups", body)
+        self.assertNotIn("mouseenter", body)
         # Candidates stay inside the hidden panels: no div
         # group nodes to break out of the paragraph, and the
         # quick picker panel is present and hidden.
