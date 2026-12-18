@@ -61,7 +61,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.24"
+VERSION = "0.9.25"
 # Database schema version, recorded in PRAGMA user_version.
 # Bump when a release changes the schema in a way older
 # releases cannot safely read; a database newer than this is
@@ -10191,7 +10191,11 @@ a.tag-leaf{display:block;padding:4px 6px;font-size:13px;
 .top-group .top-tag{border-radius:10px 0 0 10px}
 button.top-group-toggle{border:2px solid var(--accent);border-left:0;
  background:#fff;color:var(--accent);border-radius:0 10px 10px 0;
- padding:4px 8px;font-weight:700}
+ padding:2px 7px;min-width:26px;font-size:11px;line-height:1}
+button.top-group-toggle .top-group-caret{display:inline-block;
+ transition:transform .15s ease}
+button.top-group-toggle[aria-expanded='true'] .top-group-caret{
+ transform:rotate(180deg)}
 .top-group.active .top-tag,button.top-group-toggle.active{
  background:var(--accent);color:#fff}
 .tag-menu .tag-group-children label{display:block}
@@ -10279,9 +10283,11 @@ def _tag_tree_html(tags, groups, members, mode: str,
                    urls=None, root_group_id: int = 0) -> str:
     """Grouped tag tree: root groups, then ungrouped tags.
 
-    Hovering, focusing, or tapping a group opens it in place
-    (the page script binds .tag-group-toggle), so the same
-    markup works with a mouse and on a phone.  Inside a group,
+    Like a browser bookmark menu, hovering a group opens it
+    in place and moving the pointer away closes it again;
+    focusing or tapping toggles it for keyboard and phone
+    use (the page script binds .tag-group-toggle).  Inside a
+    group,
     subgroups come first and tags keep most-used order with
     case counts.  Groups are ordered by the total case count
     of the tags under them.  Filtering matches tag names and
@@ -10411,6 +10417,18 @@ def _tag_tree_html(tags, groups, members, mode: str,
         checked_note = (f" <span class='badge'>選択中 "
                         f"{checked_here}</span>"
                         if checked_here else "")
+        # A group holding the single selected tag or subgroup
+        # says so on its toggle: hover-opened groups close
+        # again when the pointer leaves, and the selection
+        # must not vanish silently inside a closed group.
+        if mode != "checks" and selected and not checked_note:
+            selected_group = parse_tag_group_value(selected)
+            inside = descendant_ids(gid)
+            if selected_group in inside or (
+                    not selected_group
+                    and members.get(selected) in inside):
+                checked_note = (" <span class='badge'>"
+                                "選択中</span>")
         is_open = gid in open_groups
         parts = []
         if allow_group and mode != "checks":
@@ -10436,11 +10454,14 @@ def _tag_tree_html(tags, groups, members, mode: str,
             + "".join(parts) + "</span></span>")
 
     if root_group_id and root_group_id in by_id:
+        # The pinned-group menu on the top page: the group
+        # name beside the caret already filters by the whole
+        # root group, so no whole-group leaf for the root
+        # itself.  Subgroups keep theirs, because their names
+        # here only expand and collapse.
         root = by_id[root_group_id]
         names = [root["name"]]
         parts = []
-        if allow_group and mode != "checks":
-            parts.append(group_leaf_html(root, []))
         for child in sorted_groups(children.get(root_group_id, [])):
             parts.append(group_html(child, names))
         for tag, count in tags_in_group.get(root_group_id, []):
@@ -10517,10 +10538,13 @@ def tag_checks_html(tags, checked, name: str, groups=None,
                     members=None) -> str:
     """Tag checkboxes as a grouped tree with a filter box.
 
-    Root groups and ungrouped tags show first; a group opens
-    on hover, focus, or tap.  Checked tags keep their groups
-    open and stay visible while filtering, so a checked tag
-    cannot be forgotten inside a closed group."""
+    Root groups and ungrouped tags show first; like a
+    bookmark menu, a group opens on hover and closes when
+    the pointer leaves, while focus or a tap toggles it.
+    Groups holding checked tags start open, show their
+    checked count once closed, and stay visible while
+    filtering, so a checked tag cannot be forgotten inside
+    a closed group."""
     checked = list(checked)
     if not tags and not checked and not groups:
         return "<span class='small'>既存タグはまだありません</span>"
@@ -11213,11 +11237,16 @@ def make_handler(app: App):
 メール {fmt_num(stats['messages'])} 通</span>{shutdown_form}</header>
 <main>{warnings}{content}</main><script>
 // Tag pickers: root groups and ungrouped tags show first.
-// A group opens on hover, focus, or tap (click), so it works
-// with a mouse and on a phone where there is no hover.
-// Typing in the filter box narrows to tags (or group names)
-// containing the text; checked and selected tags always stay
-// visible, with their groups opened.
+// Groups behave like a browser bookmark menu: hovering one
+// opens it, moving the pointer away closes it, and moving
+// to a sibling group opens that one instead.  A tap or the
+// keyboard toggles a group and keeps it open until it is
+// tapped again or a sibling opens, so it also works on a
+// phone where there is no hover.  While the filter box has
+// text, matching groups stay open regardless of the
+// pointer.  Typing in the filter box narrows to tags (or
+// group names) containing the text; checked and selected
+// tags always stay visible, with their groups opened.
 function setTagGroupOpen(node, open){{
   node.classList.toggle('open', open);
   const toggle = node.querySelector(':scope > .tag-group-toggle');
@@ -11231,18 +11260,110 @@ function setTagGroupOpen(node, open){{
   }}
   if (children) children.hidden = !open;
 }}
+function tagGroupFilterActive(node){{
+  const picker = node.closest('.tag-picker');
+  const input = picker
+    ? picker.querySelector('.tag-filter') : null;
+  return !!(input && input.value.trim());
+}}
+function cancelTagGroupTimers(node){{
+  clearTimeout(node._tagGroupOpenTimer);
+  clearTimeout(node._tagGroupCloseTimer);
+}}
+function closeTagGroup(node){{
+  cancelTagGroupTimers(node);
+  node.dataset.pinned = '';
+  setTagGroupOpen(node, false);
+  node.querySelectorAll('.tag-group-node.open').forEach(
+    function(descendant){{
+      cancelTagGroupTimers(descendant);
+      descendant.dataset.pinned = '';
+      setTagGroupOpen(descendant, false);
+    }});
+}}
+function openTagGroup(node){{
+  cancelTagGroupTimers(node);
+  // Only one sibling stays open, like a bookmark menu;
+  // a sibling holding the keyboard focus is left alone
+  // until focus leaves it.  While filtering, every group
+  // with a matching tag stays open instead.
+  const parent = node.parentElement;
+  if (parent && !tagGroupFilterActive(node)) {{
+    parent.querySelectorAll(
+      ':scope > .tag-group-node.open').forEach(
+      function(sibling){{
+        if (sibling !== node
+            && !sibling.contains(document.activeElement)) {{
+          closeTagGroup(sibling);
+        }}
+      }});
+  }}
+  setTagGroupOpen(node, true);
+}}
 document.querySelectorAll('.tag-group-toggle').forEach(
   function(toggle){{
     const node = toggle.closest('.tag-group-node');
     if (!node) return;
-    toggle.addEventListener('click', function(){{
-      setTagGroupOpen(node, !node.classList.contains('open'));
+    toggle.addEventListener('pointerdown', function(event){{
+      toggle.dataset.pointerType = event.pointerType || '';
     }});
-    toggle.addEventListener('mouseenter', function(){{
-      setTagGroupOpen(node, true);
+    toggle.addEventListener('click', function(event){{
+      const pointerType = toggle.dataset.pointerType || '';
+      toggle.dataset.pointerType = '';
+      cancelTagGroupTimers(node);
+      if (event.detail === 0
+          || pointerType === 'touch'
+          || pointerType === 'pen') {{
+        // Keyboard, tap, or pen: toggle it, pinning the
+        // opened state so leaving with the pointer does
+        // not undo it.
+        if (node.classList.contains('open')) {{
+          closeTagGroup(node);
+        }} else {{
+          openTagGroup(node);
+          node.dataset.pinned = '1';
+        }}
+      }} else {{
+        // Mouse click: the hover already opened the group;
+        // clicking neither closes nor pins it, so moving
+        // the pointer away still closes it.
+        openTagGroup(node);
+      }}
+    }});
+    node.addEventListener('pointerenter', function(event){{
+      if (event.pointerType !== 'mouse') return;
+      clearTimeout(node._tagGroupCloseTimer);
+      if (!node.classList.contains('open')) {{
+        // A short delay keeps a pointer merely passing
+        // over a group on its way elsewhere from opening
+        // it and pushing the target down.
+        node._tagGroupOpenTimer = setTimeout(function(){{
+          openTagGroup(node);
+        }}, 180);
+      }}
+    }});
+    node.addEventListener('pointerleave', function(event){{
+      if (event.pointerType !== 'mouse') return;
+      clearTimeout(node._tagGroupOpenTimer);
+      if (node.dataset.pinned
+          || tagGroupFilterActive(node)) return;
+      node._tagGroupCloseTimer = setTimeout(function(){{
+        if (!node.dataset.pinned
+            && !node.contains(document.activeElement)
+            && !tagGroupFilterActive(node)) {{
+          closeTagGroup(node);
+        }}
+      }}, 250);
     }});
     toggle.addEventListener('focus', function(){{
-      setTagGroupOpen(node, true);
+      openTagGroup(node);
+    }});
+    node.addEventListener('focusout', function(event){{
+      if (node.contains(event.relatedTarget)
+          || node.dataset.pinned
+          || node.matches(':hover')
+          || tagGroupFilterActive(node)) return;
+      closeTagGroup(node);
     }});
   }});
 document.querySelectorAll('.tag-filter').forEach(function(input){{
@@ -11270,9 +11391,17 @@ document.querySelectorAll('.tag-filter').forEach(function(input){{
       node.hidden = !!q && !visible;
       const children = node.querySelector(
         ':scope > .tag-group-children');
-      if (children) {{
-        children.hidden = q ? !visible
-          : !node.classList.contains('open');
+      const shown = q ? visible
+        : node.classList.contains('open');
+      if (children) children.hidden = !shown;
+      const toggle = node.querySelector(
+        ':scope > .tag-group-toggle');
+      if (toggle) {{
+        toggle.setAttribute('aria-expanded',
+          shown ? 'true' : 'false');
+        const text = toggle.firstChild;
+        if (text) text.textContent = (shown ? '▼' : '▶')
+          + text.textContent.slice(1);
       }}
     }});
   }});
@@ -12105,8 +12234,10 @@ document.addEventListener('keydown', function(event){{
                 f"{esc(tag)}</a> "
                 for tag in top_tags)
             # Pinned groups: the name filters by every tag in
-            # the group and below it; the ▼ beside it opens the
-            # group's tags to pick just one.
+            # the group and below it; the small caret beside
+            # it opens the group's tags to pick just one tag
+            # or a subgroup.  The menu therefore needs no
+            # whole-root-group entry of its own.
             pinned_group_ids = []
             for part in store.get_setting(
                     "top_tag_groups", "").split(","):
@@ -12140,8 +12271,12 @@ document.addEventListener('keydown', function(event){{
                     f"class='top-group-toggle"
                     f"{' active' if active else ''}' "
                     f"aria-haspopup='true' aria-expanded='false' "
+                    f"title='{esc(group['name'])}グループ内の"
+                    f"タグから選ぶ' "
                     f"aria-label='{esc(group['name'])}グループ内の"
-                    f"タグから選ぶ'>▼</button>"
+                    f"タグから選ぶ'>"
+                    f"<span class='top-group-caret' "
+                    f"aria-hidden='true'>▾</span></button>"
                     f"<span class='tag-tree-panel' hidden>"
                     f"<input type='search' class='tag-filter' "
                     f"placeholder='タグを絞り込み' "
@@ -12522,6 +12657,7 @@ async function clearNewBadge(button, caseId){{
 const knownTags = {all_tags_json};
 const knownTagGroups = {tag_groups_json};
 let tagMenuOpenGroups = new Set();
+let tagMenuPinnedGroups = new Set();
 const tagMenu = document.getElementById('tag-menu');
 let tagMenuCell = null;
 let tagMenuSaving = false;
@@ -12557,9 +12693,11 @@ function renderTagMenuList(){{
     }}
   }});
   // Root groups first, then ungrouped tags; inside a group,
-  // subgroups first and tags most used first.  A group opens
-  // on hover, focus, or tap.  The filter box narrows by tag
-  // or group name and never hides a checked tag.
+  // subgroups first and tags most used first.  Like a
+  // bookmark menu, a group opens on hover and closes when
+  // the pointer leaves; a tap or the keyboard toggles and
+  // pins it.  The filter box narrows by tag or group name
+  // and never hides a checked tag.
   const byId = {{}};
   knownTagGroups.forEach(function(group){{
     byId[group.id] = group;
@@ -12646,9 +12784,57 @@ function renderTagMenuList(){{
       ' ' + tag + ' (' + entry.count + '件)'));
     return label;
   }}
+  function setMenuGroupOpen(holder, next){{
+    const id = Number(holder.dataset.groupId);
+    if (next) tagMenuOpenGroups.add(id);
+    else {{
+      tagMenuOpenGroups.delete(id);
+      tagMenuPinnedGroups.delete(id);
+    }}
+    holder.classList.toggle('open', next);
+    const toggle = holder.querySelector(
+      ':scope > .tag-group-toggle');
+    const box = holder.querySelector(
+      ':scope > .tag-group-children');
+    if (box) box.hidden = !next;
+    if (toggle) {{
+      toggle.setAttribute('aria-expanded',
+        next ? 'true' : 'false');
+      toggle.textContent = (next ? '▼ ' : '▶ ')
+        + toggle.textContent.slice(2);
+    }}
+  }}
+  function closeMenuGroup(holder){{
+    clearTimeout(holder._tagGroupOpenTimer);
+    clearTimeout(holder._tagGroupCloseTimer);
+    setMenuGroupOpen(holder, false);
+    holder.querySelectorAll('.tag-group-node.open').forEach(
+      function(descendant){{
+        clearTimeout(descendant._tagGroupOpenTimer);
+        clearTimeout(descendant._tagGroupCloseTimer);
+        setMenuGroupOpen(descendant, false);
+      }});
+  }}
+  function openMenuGroup(holder){{
+    clearTimeout(holder._tagGroupOpenTimer);
+    clearTimeout(holder._tagGroupCloseTimer);
+    if (!q && holder.parentElement) {{
+      holder.parentElement.querySelectorAll(
+        ':scope > .tag-group-node.open').forEach(
+        function(sibling){{
+          if (sibling !== holder
+              && !sibling.contains(
+                document.activeElement)) {{
+            closeMenuGroup(sibling);
+          }}
+        }});
+    }}
+    setMenuGroupOpen(holder, true);
+  }}
   function groupNode(group, ancestorNames){{
     const names = ancestorNames.concat([group.name]);
     const holder = document.createElement('div');
+    holder.dataset.groupId = group.id;
     const parts = [];
     sortedGroups(children[group.id]).forEach(function(child){{
       const node = groupNode(child, names);
@@ -12684,23 +12870,59 @@ function renderTagMenuList(){{
       parts.push(note);
     }}
     parts.forEach(function(part){{ box.appendChild(part); }});
-    const setOpen = function(next){{
-      if (next) tagMenuOpenGroups.add(group.id);
-      else tagMenuOpenGroups.delete(group.id);
-      holder.classList.toggle('open', next);
-      box.hidden = !next;
-      toggle.setAttribute('aria-expanded',
-        next ? 'true' : 'false');
-      toggle.textContent = (next ? '▼ ' : '▶ ')
-        + toggle.textContent.slice(2);
-    }};
-    toggle.addEventListener('click', function(){{
-      setOpen(box.hidden);
+    toggle.addEventListener('pointerdown', function(event){{
+      toggle.dataset.pointerType = event.pointerType || '';
     }});
-    toggle.addEventListener('mouseenter', function(){{
-      setOpen(true);
+    toggle.addEventListener('click', function(event){{
+      const pointerType = toggle.dataset.pointerType || '';
+      toggle.dataset.pointerType = '';
+      clearTimeout(holder._tagGroupOpenTimer);
+      clearTimeout(holder._tagGroupCloseTimer);
+      if (event.detail === 0
+          || pointerType === 'touch'
+          || pointerType === 'pen') {{
+        if (holder.classList.contains('open')) {{
+          closeMenuGroup(holder);
+        }} else {{
+          openMenuGroup(holder);
+          tagMenuPinnedGroups.add(group.id);
+        }}
+      }} else {{
+        // Mouse click: hover already opened it; clicking
+        // neither closes nor pins it.
+        openMenuGroup(holder);
+      }}
     }});
-    toggle.addEventListener('focus', function(){{ setOpen(true); }});
+    holder.addEventListener('pointerenter', function(event){{
+      if (event.pointerType !== 'mouse') return;
+      clearTimeout(holder._tagGroupCloseTimer);
+      if (!holder.classList.contains('open')) {{
+        holder._tagGroupOpenTimer = setTimeout(function(){{
+          if (holder.isConnected) openMenuGroup(holder);
+        }}, 180);
+      }}
+    }});
+    holder.addEventListener('pointerleave', function(event){{
+      if (event.pointerType !== 'mouse') return;
+      clearTimeout(holder._tagGroupOpenTimer);
+      if (q || tagMenuPinnedGroups.has(group.id)) return;
+      holder._tagGroupCloseTimer = setTimeout(function(){{
+        if (holder.isConnected
+            && !tagMenuPinnedGroups.has(group.id)
+            && !holder.contains(document.activeElement)) {{
+          closeMenuGroup(holder);
+        }}
+      }}, 250);
+    }});
+    toggle.addEventListener('focus', function(){{
+      openMenuGroup(holder);
+    }});
+    holder.addEventListener('focusout', function(event){{
+      if (q || holder.contains(event.relatedTarget)
+          || tagMenuPinnedGroups.has(group.id)
+          || holder.matches(':hover')) return;
+      closeMenuGroup(holder);
+    }});
     holder.appendChild(toggle);
     holder.appendChild(box);
     return holder;
@@ -12812,6 +13034,7 @@ function openTagMenu(cell, opener){{
   tagMenuCell = cell;
   tagMenuReturnFocus = opener || null;
   tagMenuOpenGroups = new Set();
+  tagMenuPinnedGroups = new Set();
   const currentTags = JSON.parse(cell.dataset.tags || '[]');
   const groupById = {{}};
   knownTagGroups.forEach(function(group){{
@@ -13556,7 +13779,7 @@ pollScan();
 <div class="card"><h3 style="margin-top:0">トップページに表示するタグとグループ</h3>
 <p class="small">選んだタグとグループを案件一覧の上部に表示します。
 グループ名をクリックするとそのグループと下位グループのタグが付いている案件をすべて表示し、
-名前の横の▼からはグループ内のタグを選んで絞り込めます。</p>
+名前の横の小さな▾からはグループ内のタグや下位グループを選んで絞り込めます。</p>
 <form method="post" action="/tags/top">
  <input type="hidden" name="csrf" value="{app.csrf}">
  <div style="margin:1em 0">タグ {top_tag_checks}</div>
