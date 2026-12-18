@@ -1976,6 +1976,40 @@ class TagGroupTest(unittest.TestCase):
         self.assertIn("[hidden]{display:none !important}",
                       mcm.CSS)
 
+    def test_case_tags_show_only_attached_until_dropdown(self):
+        html = mcm.case_tags_html(
+            self.store.tags_by_use(), ["請求"],
+            self.store.list_tag_groups(),
+            self.store.tag_group_members())
+        # Only the attached tag shows as a chip; the rest
+        # of the candidates sit in the hidden panel.
+        chip = "<span class='badge case-tag-chip' data-tag='請求'>請求</span>"
+        self.assertIn(chip, html)
+        self.assertNotIn("data-tag='見積'>見積</span>", html)
+        panel = html.index("tag-tree-panel' hidden")
+        self.assertLess(html.index(chip), panel)
+        self.assertLess(panel, html.index("見積 (1件)"))
+        self.assertLess(panel, html.index("name='tags_new'"))
+        self.assertIn("タグを追加・削除", html)
+        self.assertIn("class='tag-filter'", html)
+        self.assertIn("tag-group-toggle", html)
+        self.assertIn("value='請求' checked", html)
+        self.assertIn("選択中 1", html)
+        self.assertNotIn("<div", html)
+        # No attached tag reads as none, and a tag typed as
+        # new but not saved yet still shows as a chip, so a
+        # conflict re-render keeps the edit visible.
+        empty = mcm.case_tags_html(
+            self.store.tags_by_use(), [],
+            self.store.list_tag_groups(),
+            self.store.tag_group_members(), "新規, 請求")
+        self.assertIn("data-tag='新規'>新規</span>", empty)
+        self.assertIn("data-tag='請求'>請求</span>", empty)
+        none = mcm.case_tags_html([], [], [], {})
+        self.assertIn(">なし</span>", none)
+        self.assertIn("既存タグはまだありません", none)
+        self.assertIn("name='tags_new'", none)
+
     def test_pinned_group_menu_has_no_whole_root_leaf(self):
         # The pinned group name itself filters by the whole
         # group, so its caret menu drops the whole-root
