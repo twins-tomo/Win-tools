@@ -1966,6 +1966,66 @@ class TagGroupTest(unittest.TestCase):
         self.assertIn("value='請求' checked", checks)
         # Checked tag groups start open.
         self.assertIn("tag-group-node open", checks)
+        # Group nodes must not be divs: pickers sit inside
+        # paragraphs, and a div would make the browser close
+        # the paragraph and pop the hidden panel open, leaving
+        # every candidate visible outside the dropdown.
+        self.assertNotIn("<div", html)
+        self.assertNotIn("<div", checks)
+        self.assertIn("<span class='tag-group-node", html)
+        self.assertIn("[hidden]{display:none !important}",
+                      mcm.CSS)
+
+    def test_rename_tag_follows_every_reference(self):
+        self.store.add_tag_rule_cond(
+            "請求", {"subject": "請求"})
+        self.store.set_setting("top_tags", "請求, 私用")
+        result = self.store.rename_tag("請求", "請求書")
+        self.assertEqual(result["cases"], 1)
+        self.assertEqual(result["rules"], 1)
+        self.assertFalse(result["merged"])
+        case = self.store.get_case(self.cases["請求の件"])
+        self.assertEqual(case["tags"], "請求書")
+        self.assertEqual(
+            self.store.tag_group_members()["請求書"],
+            self.billing)
+        self.assertNotIn("請求", self.store.tag_group_members())
+        self.assertEqual(
+            [r["tag"] for r in self.store.list_tag_rules()],
+            ["請求書"])
+        self.assertEqual(
+            self.store.get_setting("top_tags"), "請求書, 私用")
+        self.assertIn("請求書", self.store.all_tags())
+        self.assertNotIn("請求", self.store.all_tags())
+
+    def test_rename_tag_onto_existing_merges(self):
+        # Both tags on one case, both pinned, destination
+        # ungrouped: the merged tag keeps the old group.
+        self.store.bulk_update_tags(
+            [self.cases["見積の件"]], ["私用"])
+        self.store.set_setting("top_tags", "見積, 私用")
+        result = self.store.rename_tag("見積", "私用")
+        self.assertTrue(result["merged"])
+        case = self.store.get_case(self.cases["見積の件"])
+        self.assertEqual(case["tags"], "私用")
+        self.assertEqual(
+            self.store.tag_group_members()["私用"], self.work)
+        self.assertEqual(
+            self.store.get_setting("top_tags"), "私用")
+        # Destination group wins when it has one.
+        result = self.store.rename_tag("私用", "請求")
+        self.assertTrue(result["merged"])
+        self.assertEqual(
+            self.store.tag_group_members()["請求"],
+            self.billing)
+        self.assertNotIn("私用", self.store.tag_group_members())
+
+    def test_rename_tag_validation(self):
+        for old, new in (("請求", "請求"), ("請求", ""),
+                         ("請求", "a,b"), ("請求", "group:1"),
+                         ("無いタグ", "新しい")):
+            with self.assertRaises(ValueError):
+                self.store.rename_tag(old, new)
 
     def test_http_pinned_group_and_group_management(self):
         self.store.set_setting("top_tag_groups", str(self.work))
@@ -2000,6 +2060,13 @@ class TagGroupTest(unittest.TestCase):
         self.assertIn("top-group-toggle", body)
         self.assertIn(f"href='/?tag_group={self.work}'", body)
         self.assertIn("仕事グループ内のタグから選ぶ", body)
+        # Candidates stay inside the hidden panels: no div
+        # group nodes to break out of the paragraph, and the
+        # quick picker panel is present and hidden.
+        self.assertNotIn("<div class='tag-group", body)
+        self.assertIn("タグを選んで表示", body)
+        self.assertIn("<span class='tag-tree-panel' hidden>",
+                      body)
         status, body = request(
             "GET", f"/?tag_group={self.work}")
         self.assertEqual(status, 200)
@@ -2015,7 +2082,16 @@ class TagGroupTest(unittest.TestCase):
         self.assertIn("グループを作る", body)
         self.assertIn("選んだタグを移動", body)
         self.assertIn("name='top_group'", body)
+        self.assertIn("action='/tags/rename'", body)
+        self.assertIn("名前を変更", body)
         csrf = app.csrf
+        form = urllib.parse.urlencode(
+            {"csrf": csrf, "old_tag": "私用",
+             "new_tag": "家庭用"})
+        status, _body = request("POST", "/tags/rename", form)
+        self.assertEqual(status, 303)
+        case = self.store.get_case(self.cases["私用の件"])
+        self.assertEqual(case["tags"], "家庭用")
         form = urllib.parse.urlencode(
             {"csrf": csrf, "name": "家庭", "parent_id": "0"})
         status, _body = request("POST", "/tags/groups/add", form)
@@ -2024,12 +2100,12 @@ class TagGroupTest(unittest.TestCase):
                 if g["name"] == "家庭"][0]
         form = urllib.parse.urlencode(
             [("csrf", csrf), ("group_id", str(home["id"])),
-             ("group_tag", "私用")])
+             ("group_tag", "家庭用")])
         status, _body = request(
             "POST", "/tags/groups/assign", form)
         self.assertEqual(status, 303)
         self.assertEqual(
-            self.store.tag_group_members()["私用"], home["id"])
+            self.store.tag_group_members()["家庭用"], home["id"])
         form = urllib.parse.urlencode(
             [("csrf", csrf), ("top_group", str(home["id"]))])
         status, _body = request("POST", "/tags/top", form)
