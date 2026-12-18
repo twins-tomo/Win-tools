@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import codecs
 import contextlib
 import functools
 import gzip
@@ -60,7 +61,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.21"
+VERSION = "0.9.22"
 # Database schema version, recorded in PRAGMA user_version.
 # Bump when a release changes the schema in a way older
 # releases cannot safely read; a database newer than this is
@@ -102,7 +103,7 @@ COUNT_PRESCAN_LIMIT = 64 * 1024 * 1024
 # Bump when parse_raw_mail changes what it extracts, so a rescan
 # re-parses mail whose raw bytes are unchanged instead of
 # trusting the stored parse (see raw_content_hash).
-PARSER_VERSION = 1
+PARSER_VERSION = 2
 STATUSES = ["未対応", "対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
 
@@ -523,7 +524,7 @@ def _decode_score_table() -> dict:
     table = {}
     for lo, hi, marker in ((0x3040, 0x30ff, "\x01"), (0x4e00, 0x9fff, "\x01"),
                            (0xff01, 0xff60, "\x02"), (0xff61, 0xff9f, "\x04"),
-                           (0xe000, 0xf8ff, "\x04")):
+                           (0xe000, 0xf8ff, "\x05")):
         for code in range(lo, hi + 1):
             table[code] = marker
     table[0xfffd] = "\x03"
@@ -536,12 +537,71 @@ def _decode_score_table() -> dict:
 _DECODE_SCORE_TABLE = _decode_score_table()
 
 
-def _decode_score(text: str) -> int:
+def _decode_score_and_bad(text: str) -> tuple[int, int]:
+    """Plausibility score and count of clearly broken characters.
+
+    Broken means replacement characters, private-use characters
+    and stray control characters: the marks of a decoding that
+    did not really fit the bytes.  Halfwidth kana are penalised
+    in the score but not counted broken, because real cp932
+    mail can contain them."""
     marked = text.translate(_DECODE_SCORE_TABLE)
     # Markers are control characters that the table itself
     # remaps, so no original character can be miscounted.
-    return (3 * marked.count("\x01") + marked.count("\x02")
-            - 10 * marked.count("\x03") - 3 * marked.count("\x04"))
+    score = (3 * marked.count("\x01") + marked.count("\x02")
+             - 10 * marked.count("\x03")
+             - 3 * (marked.count("\x04") + marked.count("\x05")))
+    return score, marked.count("\x03") + marked.count("\x05")
+
+
+def _decode_score(text: str) -> int:
+    return _decode_score_and_bad(text)[0]
+
+
+# Senders that declare gb2312 very often write GBK (the Windows
+# code page 936 superset) in reality, and browsers and mailers
+# read the gb2312 label as GBK for that reason.  Decoding such
+# mail strictly as GB2312 breaks exactly the characters GB2312
+# lacks, which for Japanese text is many common kanji.  GB18030
+# is a superset of GBK as well, so it is added as a candidate
+# whenever a GB-family charset is declared.  The values are the
+# Python codec for the declared label itself; some labels
+# (gb-2312, x-gbk) are not Python codec names at all.
+_GB_CHARSETS = {
+    "gb2312": "gb2312",
+    "gb-2312": "gb2312",
+    "gb-2312-80": "gb2312",
+    "iso-ir-58": "gb2312",
+    "chinese": "gb2312",
+    "csiso58gb231280": "gb2312",
+    "euc-cn": "gb2312",
+    "gbk": "gbk",
+    "x-gbk": "gbk",
+    "gb18030": "gb18030",
+}
+
+
+def _gb18030_error(error):
+    # A lone 0x80 byte is the euro sign in GBK as written by
+    # Windows, but Python's gbk/gb18030 codecs reject it.
+    # Trail bytes of a two-byte sequence can also be 0x80; those
+    # decode normally and never reach this handler.
+    if (isinstance(error, UnicodeDecodeError)
+            and error.object[error.start:error.start + 1] == b"\x80"):
+        return "€", error.start + 1
+    return "\ufffd", max(error.end, error.start + 1)
+
+
+codecs.register_error("mcm-gb18030", _gb18030_error)
+
+
+def _try_decode(data: bytes, enc: str) -> str:
+    if enc == "gb18030":
+        return data.decode(enc, "mcm-gb18030")
+    try:
+        return data.decode(enc)
+    except UnicodeDecodeError:
+        return data.decode(enc, "replace")
 
 def _decode_iso2022_lenient(data: bytes) -> str:
     """ISO-2022-JP decoding that also accepts NEC special characters.
@@ -632,14 +692,24 @@ def decode_bytes(data: bytes, charset: str | None = None) -> str:
     # time (an English body cost as much as a Japanese one).
     # A declared charset outside that family (utf-16 and the
     # like) still goes through the candidate scoring below.
-    declared = (charset or "").strip().lower().replace("_", "-")
-    if data.isascii() and declared in (
+    declared = (charset or "").strip().strip("\"'").lower() \
+        .replace("_", "-")
+    gb_declared = _GB_CHARSETS.get(declared)
+    if data.isascii() and (gb_declared or declared in (
             "", "utf-8", "us-ascii", "ascii", "iso-2022-jp",
             "cp932", "shift-jis", "shift jis", "sjis", "euc-jp",
-            "iso-8859-1", "windows-1252"):
+            "iso-8859-1", "windows-1252")):
         return data.decode("ascii")
     candidates = []
-    for enc in [charset, "utf-8", "cp932", "euc-jp"]:
+    encodings = [gb_declared or charset]
+    if gb_declared and gb_declared != "gb18030":
+        # The corrected reading of a GB-family label (see
+        # _GB_CHARSETS); it competes in the scoring below, with
+        # one guard against stealing mail whose label is simply
+        # wrong and whose body is really cp932 or utf-8.
+        encodings.append("gb18030")
+    encodings += ["utf-8", "cp932", "euc-jp"]
+    for enc in encodings:
         if enc and enc.lower() not in [c.lower() for c in candidates]:
             candidates.append(enc)
     # iso-2022-jp without escape sequences is ASCII plus
@@ -656,30 +726,63 @@ def decode_bytes(data: bytes, charset: str | None = None) -> str:
         middle = len(data) // 2
         sample = (data[:4096] + b"\n" + data[middle:middle + 4096]
                   + b"\n" + data[-4096:])
-    best = None
+    # Each result is (score, sample text, encoding, broken count).
+    results = []
     for index, enc in enumerate(candidates):
         try:
-            text = sample.decode(enc)
-        except (UnicodeDecodeError, LookupError):
             # A sample cut mid-character fails strict decoding;
-            # retry the sample leniently for scoring only.
-            try:
-                text = sample.decode(enc, "replace")
-            except LookupError:
-                continue
+            # _try_decode retries leniently for scoring only.
+            text = _try_decode(sample, enc)
+        except LookupError:
+            continue
         # Small bonus for the declared charset and earlier candidates
         # so ties keep the declared interpretation.
-        score = _decode_score(text) + (6 if index == 0 and charset else 0) \
-            - index
-        if best is None or score > best[0]:
-            best = (score, text, enc)
+        score, bad = _decode_score_and_bad(text)
+        score += (6 if index == 0 and charset else 0) - index
+        results.append((score, text, enc, bad))
+    if gb_declared and results:
+        # GB18030 also decodes cp932 and utf-8 bytes into
+        # plausible-looking kanji, often scoring above the true
+        # reading, so as a plain candidate it would break the
+        # rescue of mail whose gb2312 label is simply wrong.
+        # When the declared GB reading is broken but a Japanese
+        # candidate reads the sample cleanly and plausibly, that
+        # candidate is the true encoding and GB18030 is dropped.
+        # Real GBK mail does not read cleanly as any of them:
+        # the extension characters that break GB2312 also break
+        # or garble the Japanese decodings.  The broken-count
+        # allowance covers sample cuts and a few private-use
+        # characters in otherwise clean text.
+        allowance = 2 if sample is data else 6
+        gb_result = next((r for r in results if r[2] == "gb18030"),
+                         None)
+        if gb_result is not None and results[0][3] > allowance:
+            rescue = [r for r in results
+                      if r[2] in ("utf-8", "cp932", "euc-jp")
+                      and r[3] <= allowance and r[0] > 0
+                      and r[0] * 4 >= gb_result[0]]
+            if rescue:
+                results = [r for r in results if r is not gb_result]
+    best = None
+    for result in results:
+        if best is None or result[0] > best[0]:
+            best = result
     if best is not None:
         if sample is data:
             return best[1]
-        try:
-            return data.decode(best[2])
-        except (UnicodeDecodeError, LookupError):
-            return data.decode(best[2], "replace")
+        if gb_declared and best[2] == gb_declared != "gb18030":
+            # The sample windows may contain no GBK extension
+            # character even when the rest of the body does, and
+            # then the declared reading wins on the sample while
+            # still breaking characters elsewhere.  GB-declared
+            # mail is rare, so compare the full decodings here.
+            declared_text = _try_decode(data, best[2])
+            gb_text = _try_decode(data, "gb18030")
+            if (_decode_score_and_bad(gb_text)[1]
+                    < _decode_score_and_bad(declared_text)[1]):
+                return gb_text
+            return declared_text
+        return _try_decode(data, best[2])
     # Broken sequences must never abort a scan.
     for enc in candidates:
         try:
@@ -1169,6 +1272,25 @@ def _part_text(part) -> str:
 
 def safe_filename(part) -> str:
     try:
+        # An RFC 2231 filename (filename*=gb2312''...) is decoded
+        # by the email package strictly as declared, which breaks
+        # GBK bytes the same way the body used to break.  The
+        # parameter value still carries the raw bytes (one byte
+        # per character), so decode GB-family names ourselves.
+        for param, header in (("filename", "content-disposition"),
+                              ("name", "content-type")):
+            value = part.get_param(param, header=header)
+            if value is None:
+                continue
+            if (isinstance(value, tuple) and len(value) == 3
+                    and (value[0] or "").strip().lower()
+                    .replace("_", "-") in _GB_CHARSETS):
+                try:
+                    raw = value[2].encode("latin-1")
+                except UnicodeEncodeError:
+                    break
+                return clean_text(decode_bytes(raw, value[0]))
+            break
         return decode_encoded_words(clean_text(part.get_filename()))
     except Exception:
         return ""
@@ -6317,6 +6439,13 @@ class Store:
                     tag: str = "", tag_mode: str = "has"):
         clauses: list[str] = []
         params: list = []
+        # The date clause is also handed to the message search
+        # separately (see _materialize_case_filter): a narrow
+        # range can then be built from the date index instead
+        # of scanning every case with an EXISTS probe.
+        date_clause = ""
+        date_start = date_end = ""
+        date_param_at = date_param_count = 0
         if status:
             clauses.append("c.status = ?")
             params.append(status)
@@ -6375,9 +6504,13 @@ class Store:
             if end:
                 conds.append("m.date_iso < ?")
                 dparams.append(end)
-            clauses.append(
+            date_clause = (
                 "EXISTS (SELECT 1 FROM messages m WHERE m.case_id = c.id AND "
                 + " AND ".join(conds) + ")")
+            date_start, date_end = start, end
+            date_param_at = len(params)
+            date_param_count = len(dparams)
+            clauses.append(date_clause)
             params.extend(dparams)
         if tag and tag_mode == "not":
             # Cases without the tag are the majority, so an id
@@ -6411,16 +6544,32 @@ class Store:
             # so the meaning of each filter is unchanged.
             case_filter = None
             if clauses:
-                case_filter = (" AND ".join(clauses), list(params))
-            message_ids, truncated = self._search_message_ids(
-                query, query_field, query_regex,
-                case_filter=case_filter)
+                other_clauses = [c for c in clauses
+                                 if c != date_clause]
+                other_params = (
+                    params[:date_param_at]
+                    + params[date_param_at + date_param_count:])
+                case_filter = {
+                    "clause": " AND ".join(clauses),
+                    "params": list(params),
+                    "other_clause": " AND ".join(other_clauses),
+                    "other_params": other_params,
+                    "date_start": date_start,
+                    "date_end": date_end,
+                }
+            message_ids, case_ids, truncated = \
+                self._search_message_ids(
+                    query, query_field, query_regex,
+                    case_filter=case_filter)
             if not message_ids:
                 return None, [], truncated
-            placeholders = ",".join("?" * len(message_ids))
-            clauses.append(
-                f"c.id IN (SELECT case_id FROM messages WHERE id IN ({placeholders}))")
-            params.extend(message_ids)
+            # The search already knows each match's case, so
+            # the outer query takes case ids directly instead
+            # of looking every matching message row up again
+            # (twice: once for the count, once for the list).
+            placeholders = ",".join("?" * len(case_ids))
+            clauses.append(f"c.id IN ({placeholders})")
+            params.extend(case_ids)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         return where, params, truncated
 
@@ -7174,10 +7323,102 @@ class Store:
                 f"{c} : {phrase}" for c in columns) + ")")
         return " AND ".join(parts)
 
+    # Above this many filtered cases, driving a top search
+    # from the filtered cases stops paying: their messages
+    # outnumber a typical candidate set.
+    _CASE_DRIVEN_MAX = 30000
+
+    def _materialize_case_filter(self, conn, case_filter,
+                                 diag: dict) -> int:
+        """Build temp table case_filt with the filtered case
+        ids and return how many there are.
+
+        The plain form (SELECT c.id FROM cases c WHERE ...)
+        scans every case and probes the (case_id, date_iso)
+        index for each, even for a one-month range that only
+        a thousand cases satisfy.  When the date range holds
+        few enough messages, the cases come from the date
+        index range instead; a wide range (the default
+        fiscal year, say) keeps the case scan, which the
+        measurements showed faster there.  Other clauses
+        still judge the case itself, so the meaning of each
+        filter is unchanged."""
+        if diag.get("filter_materialized"):
+            return int(diag["filter_cases"])
+        started = time.monotonic()
+        conn.execute("DROP TABLE IF EXISTS case_filt")
+        conn.execute("CREATE TEMP TABLE case_filt "
+                     "(id INTEGER PRIMARY KEY)")
+        date_start = case_filter.get("date_start") or ""
+        date_end = case_filter.get("date_end") or ""
+        built = False
+        if date_start or date_end:
+            conds, dparams = ["m.date_iso <> ''"], []
+            if date_start:
+                conds.append("m.date_iso >= ?")
+                dparams.append(date_start)
+            if date_end:
+                conds.append("m.date_iso < ?")
+                dparams.append(date_end)
+            in_range = conn.execute(
+                "SELECT COUNT(*) FROM messages m WHERE "
+                + " AND ".join(conds), dparams).fetchone()[0]
+            diag["range_messages"] = int(in_range)
+            if in_range <= 60000:
+                other = case_filter.get("other_clause") or ""
+                join = (" JOIN cases c ON c.id = m.case_id"
+                        if other else "")
+                where = " AND ".join(conds)
+                if other:
+                    where += " AND (" + other + ")"
+                conn.execute(
+                    "INSERT OR IGNORE INTO case_filt "
+                    "SELECT m.case_id FROM messages m" + join
+                    + " WHERE " + where,
+                    dparams + list(case_filter.get(
+                        "other_params") or []))
+                built = True
+        if not built:
+            conn.execute(
+                "INSERT INTO case_filt SELECT c.id FROM cases c "
+                "WHERE " + case_filter["clause"],
+                list(case_filter["params"]))
+        count = conn.execute(
+            "SELECT COUNT(*) FROM case_filt").fetchone()[0]
+        diag["filter_cases"] = int(count)
+        diag["filter_seconds"] = time.monotonic() - started
+        diag["filter_materialized"] = True
+        return int(count)
+
+    @staticmethod
+    def _case_driven_sql(extra_where: str = "",
+                         join_cand: bool = False) -> str:
+        """Matching messages driven from the filtered cases.
+
+        A one-month filter leaves about a thousand cases;
+        walking their messages through the covering
+        (case_id, date_iso) index touches a few thousand
+        index entries.  The candidate-driven form instead
+        joins every index match (tens of thousands for a
+        common subject word) back to its message row to get
+        the date and case, which on a cold multi-GB database
+        is tens of thousands of scattered page reads and
+        was the intermittent ten-second top search."""
+        sql = ("SELECT m.id, m.case_id FROM case_filt fc "
+               "CROSS JOIN messages m "
+               "INDEXED BY idx_messages_case_date "
+               "ON m.case_id = fc.id")
+        if join_cand:
+            sql += " JOIN cand ON cand.mid = m.id"
+        if extra_where:
+            sql += " WHERE " + extra_where
+        return sql + " ORDER BY m.date_iso DESC, m.id DESC"
+
     def _search_message_ids(self, query: str, field: str = "all",
                             use_regex: bool = False,
-                            case_filter=None) -> tuple[list[int], bool]:
-        """Newest matching message ids, capped, plus truncation.
+                            case_filter=None):
+        """Newest matching (message ids, case ids), capped,
+        plus truncation.
 
         Every path (FTS, exact scan, regex, exclusion-only)
         returns newest first by mail date and fetches one past
@@ -7185,28 +7426,31 @@ class Store:
         the cap cut the set.  The FTS path used to return the
         oldest-ingested matches instead, so which mails the
         count and list covered depended on the search route.
-        case_filter is (clause, params) over alias c from
-        _case_where: the other top-page filters, applied to
-        the mail's case before the cap."""
+        case_filter is the dict from _case_where: the other
+        top-page filters, applied to the mail's case before
+        the cap.  The case ids ride along so the outer count
+        and list queries do not look every matching message
+        row up again."""
         columns = {
             "subject": ["subject"], "sender": ["sender"],
             "recipients": ["recipients"], "body": ["body_text"],
         }.get(field, ["subject", "sender", "recipients", "body_text"])
         query = query.strip()
         if not query:
-            return [], False
+            return [], [], False
         filter_sql, filter_params = "", []
         if case_filter:
             filter_sql = (" AND m.case_id IN (SELECT c.id "
                           "FROM cases c WHERE "
-                          + case_filter[0] + ")")
-            filter_params = list(case_filter[1])
+                          + case_filter["clause"] + ")")
+            filter_params = list(case_filter["params"])
         cache_key = (query, field, use_regex, filter_sql,
                      tuple(filter_params))
         with self.lock:
             cached = self._search_cache.get(cache_key)
             if cached is not None:
-                return list(cached[0]), cached[1]
+                return (list(cached[0]), list(cached[1]),
+                        cached[2])
             generation = self._search_generation
         if use_regex:
             validate_regex_pattern(query)
@@ -7217,95 +7461,217 @@ class Store:
         # in turn.  Under WAL the read snapshot is not blocked by
         # background migration/refill writes either.
         started = time.monotonic()
+        diag: dict = {"path": "", "filter_cases": None,
+                      "candidates": None, "range_messages": None,
+                      "filter_seconds": 0.0, "cand_seconds": 0.0}
         conn = self._read_connection()
         _regex_deadline_local.timed_out = False
         if use_regex:
             conn.set_progress_handler(
                 lambda: 1 if regex_deadline_exceeded() else 0, 10000)
         fetch_limit = TOP_SEARCH_LIMIT + 1
+        result: list[int] = []
+        case_ids: list[int] = []
+        truncated = False
+        fts_used = False
         try:
             with (regex_deadline(self.regex_timeout) if use_regex
                   else contextlib.nullcontext()):
                 if use_regex:
-                    clause = "(" + " OR ".join(
-                        f"REGEXPI(?, m.{c})" for c in columns) + ")"
-                    # Narrow by the pattern's required literal
-                    # through the trigram index when there is one
-                    # (see regex_required_literal), so the regex
-                    # only runs on rows that can match.
-                    literal = regex_required_literal(query)
-                    fts_used = bool(
-                        self.fts and self.fts_trigram
-                        and len(literal) >= 3
-                        and self._native_match_ok(literal))
-                    if fts_used:
-                        conn.execute(
-                            "CREATE TEMP TABLE cand "
-                            "(mid INTEGER PRIMARY KEY)")
-                        conn.execute(
-                            "INSERT INTO cand SELECT rowid "
-                            "FROM messages_fts "
-                            "WHERE messages_fts MATCH ?",
-                            (self._fts_match_expr([literal], columns),))
-                        rows = conn.execute(
-                            "SELECT m.id FROM cand f "
-                            "CROSS JOIN messages m ON m.id = f.mid "
-                            f"WHERE {clause}{filter_sql} "
-                            "ORDER BY m.date_iso DESC, m.id DESC "
-                            "LIMIT ?",
-                            [query] * len(columns) + filter_params
-                            + [fetch_limit]).fetchall()
-                    else:
-                        rows = conn.execute(
-                            f"SELECT m.id FROM messages m "
-                            f"WHERE {clause}{filter_sql} "
-                            "ORDER BY m.date_iso DESC, m.id DESC "
-                            "LIMIT ?",
-                            [query] * len(columns) + filter_params
-                            + [fetch_limit]).fetchall()
+                    rows, fts_used = self._search_message_ids_regex(
+                        query, columns, conn, case_filter,
+                        filter_sql, filter_params, diag)
+                    truncated = len(rows) > TOP_SEARCH_LIMIT
+                    rows = rows[:TOP_SEARCH_LIMIT]
                     result = [int(r[0]) for r in rows]
-                    truncated = len(result) > TOP_SEARCH_LIMIT
-                    result = result[:TOP_SEARCH_LIMIT]
+                    case_ids = list(dict.fromkeys(
+                        int(r[1]) for r in rows))
                 else:
-                    result, fts_used, truncated = \
+                    result, case_ids, fts_used, truncated = \
                         self._search_message_ids_plain(
-                            query, columns, conn,
-                            filter_sql, filter_params)
+                            query, columns, conn, case_filter,
+                            filter_sql, filter_params, diag)
         except sqlite3.OperationalError:
             if getattr(_regex_deadline_local, "timed_out", False):
                 raise RegexTimeoutError(regex_timeout_message())
             raise
         finally:
             conn.close()
-            log_timing(
-                "トップ検索", time.monotonic() - started,
-                f"対象 {field} / "
-                f"結果 {len(result) if 'result' in locals() else 0} 件 / "
-                f"FTS候補絞り込み "
-                f"{'あり' if 'fts_used' in locals() and fts_used else 'なし'}"
-                + (" / 正規表現" if use_regex else "")
-                + (" / 上限で切り捨て" if 'truncated' in locals()
-                   and truncated else ""))
+            # Stage breakdown, not just the total: the slow
+            # case was intermittent (cold pages, a scan
+            # invalidating the cache), so the log has to show
+            # which stage and which path took the time, and
+            # how selective the filter and the term were.
+            detail = (
+                f"対象 {field} / 結果 {len(result)} 件 / "
+                f"経路 {diag['path'] or '-'} / "
+                f"FTS候補絞り込み {'あり' if fts_used else 'なし'}")
+            if diag["candidates"] is not None:
+                detail += f" / 候補 {diag['candidates']} 件"
+            if diag["filter_cases"] is not None:
+                detail += (f" / 絞り込み案件 "
+                           f"{diag['filter_cases']} 件")
+            if diag["range_messages"] is not None:
+                detail += (f" / 範囲内メール "
+                           f"{diag['range_messages']} 通")
+            detail += (
+                f" / 絞り込み作成 {diag['filter_seconds']:.3f}秒"
+                f" / 候補作成 {diag['cand_seconds']:.3f}秒")
+            if use_regex:
+                detail += " / 正規表現"
+            if truncated:
+                detail += " / 上限で切り捨て"
+            log_timing("トップ検索",
+                       time.monotonic() - started, detail)
         with self.lock:
             if self._search_generation == generation:
                 if len(self._search_cache) > 32:
                     self._clear_search_cache()
-                self._search_cache[cache_key] = (list(result),
-                                                 truncated)
-        return result, truncated
+                self._search_cache[cache_key] = (
+                    list(result), list(case_ids), truncated)
+        return result, case_ids, truncated
+
+    def _narrow_filtered_messages(self, conn, case_filter,
+                                  diag) -> int | None:
+        """Materialize the filter when its date range is
+        narrow, and return how many messages the filtered
+        cases hold; None when the range is wide or absent.
+
+        A ubiquitous term (a body phrase in every mail, say)
+        makes the FTS candidate table itself the expensive
+        part, however narrow the date filter is.  Judging
+        the filtered cases' few thousand messages directly
+        skips the candidate table entirely.  The range size
+        comes from the date index count inside
+        _materialize_case_filter, so a wide range is only
+        materialized when the caller already decided to."""
+        if not case_filter or not (case_filter.get("date_start")
+                                   or case_filter.get("date_end")):
+            return None
+        case_count = self._materialize_case_filter(
+            conn, case_filter, diag)
+        if (diag.get("range_messages") is None
+                or diag["range_messages"] > 60000
+                or case_count > 10000):
+            return None
+        count = conn.execute(
+            "SELECT COUNT(*) FROM case_filt fc "
+            "CROSS JOIN messages m "
+            "INDEXED BY idx_messages_case_date "
+            "ON m.case_id = fc.id").fetchone()[0]
+        return int(count) if count <= 20000 else None
+
+    def _search_message_ids_regex(self, query, columns, conn,
+                                  case_filter, filter_sql,
+                                  filter_params, diag):
+        fetch_limit = TOP_SEARCH_LIMIT + 1
+        clause = ("(" + " OR ".join(
+            f"REGEXPI(?, m.{c})" for c in columns) + ")")
+        clause_params = [query] * len(columns)
+        if self._narrow_filtered_messages(
+                conn, case_filter, diag) is not None:
+            diag["path"] = "絞り込み案件から直接判定"
+            return conn.execute(
+                self._case_driven_sql(clause) + " LIMIT ?",
+                clause_params + [fetch_limit]).fetchall(), False
+        # Narrow by the pattern's required literal through
+        # the trigram index when there is one (see
+        # regex_required_literal), so the regex only runs on
+        # rows that can match.
+        literal = regex_required_literal(query)
+        fts_used = bool(
+            self.fts and self.fts_trigram
+            and len(literal) >= 3
+            and self._native_match_ok(literal))
+        if fts_used:
+            cand_started = time.monotonic()
+            conn.execute(
+                "CREATE TEMP TABLE cand (mid INTEGER PRIMARY KEY)")
+            conn.execute(
+                "INSERT INTO cand SELECT rowid FROM messages_fts "
+                "WHERE messages_fts MATCH ?",
+                (self._fts_match_expr([literal], columns),))
+            cand_count = conn.execute(
+                "SELECT COUNT(*) FROM cand").fetchone()[0]
+            diag["candidates"] = int(cand_count)
+            diag["cand_seconds"] = time.monotonic() - cand_started
+            if not cand_count:
+                diag["path"] = "候補なし"
+                return [], True
+            if case_filter and cand_count > 4000:
+                case_count = self._materialize_case_filter(
+                    conn, case_filter, diag)
+                if case_count * 4 < cand_count:
+                    diag["path"] = "絞り込み案件から"
+                    return conn.execute(
+                        self._case_driven_sql(clause, True)
+                        + " LIMIT ?",
+                        clause_params + [fetch_limit]).fetchall(), True
+                filter_sql = (" AND m.case_id IN "
+                              "(SELECT id FROM case_filt)")
+                filter_params = []
+            diag["path"] = "候補から"
+            return conn.execute(
+                "SELECT m.id, m.case_id FROM cand f "
+                "CROSS JOIN messages m ON m.id = f.mid "
+                f"WHERE {clause}{filter_sql} "
+                "ORDER BY m.date_iso DESC, m.id DESC LIMIT ?",
+                clause_params + filter_params
+                + [fetch_limit]).fetchall(), True
+        if case_filter:
+            case_count = self._materialize_case_filter(
+                conn, case_filter, diag)
+            if case_count <= self._CASE_DRIVEN_MAX:
+                diag["path"] = "絞り込み案件から"
+                return conn.execute(
+                    self._case_driven_sql(clause) + " LIMIT ?",
+                    clause_params + [fetch_limit]).fetchall(), False
+            filter_sql = (" AND m.case_id IN "
+                          "(SELECT id FROM case_filt)")
+            filter_params = []
+        diag["path"] = "全体走査"
+        return conn.execute(
+            f"SELECT m.id, m.case_id FROM messages m "
+            f"WHERE {clause}{filter_sql} "
+            "ORDER BY m.date_iso DESC, m.id DESC LIMIT ?",
+            clause_params + filter_params
+            + [fetch_limit]).fetchall(), False
 
     def _search_message_ids_plain(self, query: str,
                                   columns: list[str], conn,
+                                  case_filter=None,
                                   filter_sql: str = "",
                                   filter_params: list | None = None,
-                                  ) -> tuple[list[int], bool, bool]:
+                                  diag: dict | None = None):
         filter_params = filter_params or []
+        diag = diag if diag is not None else {}
         fetch_limit = TOP_SEARCH_LIMIT + 1
+        filter_state = {"sql": filter_sql,
+                        "params": list(filter_params),
+                        "cases": None}
+
+        def ensure_filter():
+            """Materialize the case filter once; returns the
+            filtered case count, or None without a filter."""
+            if not case_filter:
+                return None
+            if filter_state["cases"] is None:
+                filter_state["cases"] = \
+                    self._materialize_case_filter(
+                        conn, case_filter, diag)
+                filter_state["sql"] = (
+                    " AND m.case_id IN "
+                    "(SELECT id FROM case_filt)")
+                filter_state["params"] = []
+            return filter_state["cases"]
 
         def capped(rows, fts_used):
-            ids = [int(r[0]) for r in rows]
-            return (ids[:TOP_SEARCH_LIMIT], fts_used,
-                    len(ids) > TOP_SEARCH_LIMIT)
+            rows = [(int(r[0]), int(r[1])) for r in rows]
+            truncated = len(rows) > TOP_SEARCH_LIMIT
+            rows = rows[:TOP_SEARCH_LIMIT]
+            return ([r[0] for r in rows],
+                    list(dict.fromkeys(r[1] for r in rows)),
+                    fts_used, truncated)
 
         # A term prefixed with - excludes mail containing it in
         # the searched field, judged within the one mail like the
@@ -7353,26 +7719,89 @@ class Store:
             if fts_ready else []
         neg_exact = [t for t in excluded if t not in neg_indexed]
 
+        def direct_exact():
+            """Judge the filtered cases' mail directly, or
+            None when the filter is not narrow enough.  The
+            exact clauses are the definition of a match, so
+            skipping the index changes no result; it only
+            avoids building a candidate table that can hold
+            most of the mailbox for a common term."""
+            if self._narrow_filtered_messages(
+                    conn, case_filter, diag) is None:
+                return None
+            clauses, params = [], []
+            for term in terms:
+                clause, sub_params = exact_clause(term)
+                clauses.append(clause)
+                params.extend(sub_params)
+            neg_clauses, neg_params = absence_clauses(excluded)
+            clauses.extend(neg_clauses)
+            params.extend(neg_params)
+            diag["path"] = "絞り込み案件から直接判定"
+            rows = conn.execute(
+                self._case_driven_sql(" AND ".join(clauses))
+                + " LIMIT ?",
+                params + [fetch_limit]).fetchall()
+            return capped(rows, False)
+
         if not terms:
             # Exclusion only: newest mail not containing the
             # excluded terms, capped like a positive search.
             if neg_indexed and not neg_exact:
-                match_expr = " OR ".join(
-                    fts_group(t) for t in neg_indexed)
-                rows = conn.execute(
-                    "SELECT m.id FROM messages m WHERE m.id NOT IN "
-                    "(SELECT rowid FROM messages_fts "
-                    f"WHERE messages_fts MATCH ?){filter_sql} "
-                    "ORDER BY m.date_iso DESC, m.id DESC LIMIT ?",
-                    [match_expr] + filter_params
-                    + [fetch_limit]).fetchall()
+                direct = direct_exact()
+                if direct is not None:
+                    return direct
+                cand_started = time.monotonic()
+                conn.execute(
+                    "CREATE TEMP TABLE cand "
+                    "(mid INTEGER PRIMARY KEY)")
+                conn.execute(
+                    "INSERT INTO cand SELECT rowid "
+                    "FROM messages_fts WHERE messages_fts MATCH ?",
+                    (" OR ".join(fts_group(t)
+                                 for t in neg_indexed),))
+                diag["candidates"] = int(conn.execute(
+                    "SELECT COUNT(*) FROM cand").fetchone()[0])
+                diag["cand_seconds"] = \
+                    time.monotonic() - cand_started
+                case_count = ensure_filter()
+                if (case_count is not None
+                        and case_count <= self._CASE_DRIVEN_MAX):
+                    diag["path"] = "絞り込み案件から"
+                    rows = conn.execute(
+                        self._case_driven_sql(
+                            "m.id NOT IN (SELECT mid FROM cand)")
+                        + " LIMIT ?",
+                        [fetch_limit]).fetchall()
+                else:
+                    diag["path"] = "全体走査"
+                    rows = conn.execute(
+                        "SELECT m.id, m.case_id FROM messages m "
+                        "WHERE m.id NOT IN (SELECT mid FROM cand)"
+                        f"{filter_state['sql']} "
+                        "ORDER BY m.date_iso DESC, m.id DESC "
+                        "LIMIT ?",
+                        filter_state["params"]
+                        + [fetch_limit]).fetchall()
                 return capped(rows, True)
             clauses, params = absence_clauses(excluded)
-            rows = conn.execute(
-                f"SELECT m.id FROM messages m "
-                f"WHERE {' AND '.join(clauses)}{filter_sql} "
-                "ORDER BY m.date_iso DESC, m.id DESC LIMIT ?",
-                params + filter_params + [fetch_limit]).fetchall()
+            case_count = ensure_filter()
+            if (case_count is not None
+                    and case_count <= self._CASE_DRIVEN_MAX):
+                diag["path"] = "絞り込み案件から"
+                rows = conn.execute(
+                    self._case_driven_sql(
+                        " AND ".join(clauses)) + " LIMIT ?",
+                    params + [fetch_limit]).fetchall()
+            else:
+                diag["path"] = "全体走査"
+                rows = conn.execute(
+                    f"SELECT m.id, m.case_id FROM messages m "
+                    f"WHERE {' AND '.join(clauses)}"
+                    f"{filter_state['sql']} "
+                    "ORDER BY m.date_iso DESC, m.id DESC LIMIT ?",
+                    params + filter_state["params"]
+                    + [fetch_limit]).fetchall()
             return capped(rows, False)
 
         # The trigram index needs at least 3 characters per term, so
@@ -7394,23 +7823,57 @@ class Store:
             # address search with no hits took minutes on a large
             # mailbox.  Only the uncovered terms still need exact
             # verification, and an empty result is a true no-hit.
+            direct = direct_exact()
+            if direct is not None:
+                return direct
             match_expr = self._fts_match_expr(covered, columns)
             if neg_indexed:
                 match_expr = ("(" + match_expr + ") NOT ("
                               + " OR ".join(fts_group(t)
                                             for t in neg_indexed)
                               + ")")
+            cand_started = time.monotonic()
+            conn.execute(
+                "CREATE TEMP TABLE cand (mid INTEGER PRIMARY KEY)")
+            conn.execute(
+                "INSERT INTO cand SELECT rowid FROM messages_fts "
+                "WHERE messages_fts MATCH ?", (match_expr,))
+            cand_count = int(conn.execute(
+                "SELECT COUNT(*) FROM cand").fetchone()[0])
+            diag["candidates"] = cand_count
+            diag["cand_seconds"] = time.monotonic() - cand_started
+            if not cand_count:
+                diag["path"] = "候補なし"
+                return [], [], True, False
+            # A common term with a narrow filter (a month of
+            # mail, say) is the slow shape: joining every
+            # candidate back to its message row reads tens of
+            # thousands of scattered pages cold, while the
+            # filtered cases hold only a few thousand mails.
+            # Drive from those cases and probe the candidate
+            # table instead.  A rare term keeps the candidate
+            # path, and the filter is not even built then.
+            case_driven = False
+            if case_filter and cand_count > 4000:
+                case_count = ensure_filter()
+                case_driven = case_count * 4 < cand_count
+            diag["path"] = ("絞り込み案件から" if case_driven
+                            else "候補から")
             if not uncovered and not neg_exact:
-                # Join back to messages for the date order every
-                # other path uses; rowid order here kept the
-                # oldest-ingested matches at the cap instead.
-                rows = conn.execute(
-                    "SELECT m.id FROM messages_fts f "
-                    "JOIN messages m ON m.id = f.rowid "
-                    f"WHERE messages_fts MATCH ?{filter_sql} "
-                    "ORDER BY m.date_iso DESC, m.id DESC LIMIT ?",
-                    [match_expr] + filter_params
-                    + [fetch_limit]).fetchall()
+                if case_driven:
+                    rows = conn.execute(
+                        self._case_driven_sql(join_cand=True)
+                        + " LIMIT ?",
+                        [fetch_limit]).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT m.id, m.case_id FROM cand f "
+                        "CROSS JOIN messages m ON m.id = f.mid "
+                        f"WHERE 1 = 1{filter_state['sql']} "
+                        "ORDER BY m.date_iso DESC, m.id DESC "
+                        "LIMIT ?",
+                        filter_state["params"]
+                        + [fetch_limit]).fetchall()
                 return capped(rows, True)
             clauses, params = [], []
             for term in uncovered:
@@ -7421,35 +7884,61 @@ class Store:
             clauses.extend(neg_clauses)
             params.extend(neg_params)
             exact = " AND ".join(clauses)
-            result: list[int] = []
-            offset = 0
-            while len(result) <= TOP_SEARCH_LIMIT:
-                candidates = [int(r[0]) for r in conn.execute(
-                    "SELECT m.id FROM messages_fts f "
-                    "JOIN messages m ON m.id = f.rowid "
-                    f"WHERE messages_fts MATCH ?{filter_sql} "
-                    "ORDER BY m.date_iso DESC, m.id DESC "
-                    "LIMIT ? OFFSET ?",
-                    [match_expr] + filter_params
-                    + [fetch_limit, offset]).fetchall()]
-                if not candidates:
-                    break
-                offset += len(candidates)
-                placeholders = ",".join("?" * len(candidates))
-                rows = conn.execute(
-                    f"SELECT m.id FROM messages m "
-                    f"WHERE m.id IN ({placeholders}) AND {exact} "
-                    "ORDER BY m.date_iso DESC, m.id DESC",
-                    candidates + params).fetchall()
-                result.extend(int(r[0]) for r in rows)
-                if len(candidates) < fetch_limit:
-                    break
-            return (result[:TOP_SEARCH_LIMIT], True,
-                    len(result) > TOP_SEARCH_LIMIT)
+            result: list[tuple[int, int]] = []
+            if case_driven:
+                # The intersection is bounded by the filtered
+                # cases' mail, so take it in one ordered pass
+                # instead of re-running the join per page.
+                candidates = [(int(r[0]), int(r[1]))
+                              for r in conn.execute(
+                                  self._case_driven_sql(
+                                      join_cand=True))]
+                for start in range(0, len(candidates), 5000):
+                    if len(result) > TOP_SEARCH_LIMIT:
+                        break
+                    chunk = candidates[start:start + 5000]
+                    placeholders = ",".join("?" * len(chunk))
+                    rows = conn.execute(
+                        f"SELECT m.id, m.case_id FROM messages m "
+                        f"WHERE m.id IN ({placeholders}) "
+                        f"AND {exact} "
+                        "ORDER BY m.date_iso DESC, m.id DESC",
+                        [c[0] for c in chunk] + params).fetchall()
+                    result.extend((int(r[0]), int(r[1]))
+                                  for r in rows)
+            else:
+                offset = 0
+                while len(result) <= TOP_SEARCH_LIMIT:
+                    candidates = [int(r[0]) for r in conn.execute(
+                        "SELECT m.id FROM cand f "
+                        "CROSS JOIN messages m ON m.id = f.mid "
+                        f"WHERE 1 = 1{filter_state['sql']} "
+                        "ORDER BY m.date_iso DESC, m.id DESC "
+                        "LIMIT ? OFFSET ?",
+                        filter_state["params"]
+                        + [fetch_limit, offset]).fetchall()]
+                    if not candidates:
+                        break
+                    offset += len(candidates)
+                    placeholders = ",".join(
+                        "?" * len(candidates))
+                    rows = conn.execute(
+                        f"SELECT m.id, m.case_id FROM messages m "
+                        f"WHERE m.id IN ({placeholders}) "
+                        f"AND {exact} "
+                        "ORDER BY m.date_iso DESC, m.id DESC",
+                        candidates + params).fetchall()
+                    result.extend((int(r[0]), int(r[1]))
+                                  for r in rows)
+                    if len(candidates) < fetch_limit:
+                        break
+            return capped(result, True)
         # No usable index term (all terms short or non-native, or
-        # the index is still rebuilding): exact scan.  The date
-        # index order lets a common term stop at the cap without
-        # reading every body.
+        # the index is still rebuilding): exact scan.  With a
+        # narrow filter the scan only covers the filtered
+        # cases' mail; without one, the date index order lets
+        # a common term stop at the cap without reading every
+        # body.
         clauses, params = [], []
         for term in terms:
             clause, sub_params = exact_clause(term)
@@ -7458,11 +7947,23 @@ class Store:
         neg_clauses, neg_params = absence_clauses(excluded)
         clauses.extend(neg_clauses)
         params.extend(neg_params)
-        rows = conn.execute(
-            f"SELECT m.id FROM messages m "
-            f"WHERE {' AND '.join(clauses)}{filter_sql} "
-            "ORDER BY m.date_iso DESC, m.id DESC LIMIT ?",
-            params + filter_params + [fetch_limit]).fetchall()
+        case_count = ensure_filter()
+        if (case_count is not None
+                and case_count <= self._CASE_DRIVEN_MAX):
+            diag["path"] = "絞り込み案件から"
+            rows = conn.execute(
+                self._case_driven_sql(" AND ".join(clauses))
+                + " LIMIT ?",
+                params + [fetch_limit]).fetchall()
+        else:
+            diag["path"] = "全体走査"
+            rows = conn.execute(
+                f"SELECT m.id, m.case_id FROM messages m "
+                f"WHERE {' AND '.join(clauses)}"
+                f"{filter_state['sql']} "
+                "ORDER BY m.date_iso DESC, m.id DESC LIMIT ?",
+                params + filter_state["params"]
+                + [fetch_limit]).fetchall()
         return capped(rows, False)
 
     def get_case(self, case_id: int) -> sqlite3.Row | None:
@@ -9412,8 +9913,11 @@ def render_body_html(body: str, fold_quotes: bool = True) -> str:
 
 _ORIGINAL_SEPARATOR = re.compile(
     r"^\s*[-_=*]{2,}\s*"
-    r"(original message|forwarded message|begin forwarded message|"
-    r"元のメッセージ|転送メッセージ|転送メール)"
+    r"(original\s+message|forwarded\s+message|"
+    r"begin\s+forwarded\s+message|"
+    r"オリジナル\s*・?\s*メッセージ|元のメッセージ|元のメール|"
+    r"転送されたメッセージ|転送されたメール|"
+    r"転送メッセージ|転送メール)"
     r"\s*[-_=*]*\s*$", re.IGNORECASE)
 _WROTE_LINE = re.compile(
     r"^\s*(on\b.+\bwrote:\s*$|.+さんは書きました:\s*$|"
