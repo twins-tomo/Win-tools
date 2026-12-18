@@ -61,7 +61,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.23"
+VERSION = "0.9.24"
 # Database schema version, recorded in PRAGMA user_version.
 # Bump when a release changes the schema in a way older
 # releases cannot safely read; a database newer than this is
@@ -9129,6 +9129,149 @@ class Store:
                     [(tag,) for tag in wanted])
             return len(wanted)
 
+    def rename_tag(self, old: str, new: str) -> dict:
+        """Rename one tag everywhere its name is stored.
+
+        Cases carry tags as a comma-joined string, so the
+        rewrite runs per distinct tag string containing the
+        old name instead of per case.  Auto-tag rules, the
+        group membership, and the pinned top-page tags follow
+        in the same transaction.  Renaming onto a tag that
+        already exists merges the two: cases carrying both
+        end up with one copy, and the merged tag keeps the
+        destination tag's group when it has one, otherwise
+        the old tag's group.  Returns what changed, including
+        whether it was a merge."""
+        old = old or ""
+        new = (new or "").strip()
+        if not old or parse_tags(old) != [old]:
+            raise ValueError("変更元のタグが不正です")
+        if not new or parse_tags(new) != [new] \
+                or any(ord(c) < 32 for c in new) \
+                or new.startswith(TAG_GROUP_VALUE_PREFIX):
+            raise ValueError(
+                "新しいタグ名を指定してください。"
+                "カンマやセミコロンで区切る形や、"
+                f"{TAG_GROUP_VALUE_PREFIX} で始まる名前は"
+                "使えません")
+        if len(new) > 200:
+            raise ValueError("タグ名は200文字以内にしてください")
+        if new == old:
+            raise ValueError("新しいタグ名が今と同じです")
+
+        def replaced(tags):
+            return parse_tags(
+                [new if tag == old else tag for tag in tags])
+
+        with self._exclusive_operation():
+            with self.lock:
+                stale_before = (self.conn.total_changes
+                                != self._agg_cache_changes)
+                try:
+                    case_strings = [
+                        (value, count) for value, count
+                        in self.conn.execute(
+                            "SELECT tags, COUNT(*) FROM cases "
+                            "WHERE tags LIKE ? ESCAPE '\\' "
+                            "GROUP BY tags",
+                            ("%" + old.replace("\\", "\\\\")
+                             .replace("%", "\\%")
+                             .replace("_", "\\_") + "%",))
+                        if old in parse_tags(value)]
+                    rules = [
+                        row for row in self.conn.execute(
+                            "SELECT id, tag FROM tag_rules")
+                        if old in parse_tags(row[1])]
+                    members = {
+                        r[0]: int(r[1]) for r in self.conn.execute(
+                            "SELECT tag, group_id "
+                            "FROM tag_group_tags "
+                            "WHERE tag IN (?, ?)", (old, new))}
+                    top_tags = parse_tags(
+                        self._stored_setting("top_tags"))
+                    if not case_strings and not rules \
+                            and old not in members \
+                            and old not in top_tags:
+                        raise ValueError(
+                            "そのタグが見つかりません。"
+                            "すでに名前が変わっている"
+                            "可能性があります")
+                    merged = (
+                        new in members or new in top_tags
+                        or any(new in parse_tags(value)
+                               for value, _count in
+                               self.conn.execute(
+                                   "SELECT DISTINCT tags "
+                                   "FROM cases WHERE tags LIKE ? "
+                                   "ESCAPE '\\'",
+                                   ("%" + new.replace(
+                                       "\\", "\\\\")
+                                    .replace("%", "\\%")
+                                    .replace("_", "\\_") + "%",)))
+                        or any(new in parse_tags(row[0])
+                               for row in self.conn.execute(
+                                   "SELECT tag FROM tag_rules")))
+                    changed_cases = 0
+                    now = now_iso()
+                    for value, count in case_strings:
+                        updated = format_tags(
+                            replaced(parse_tags(value)))
+                        if updated == value:
+                            continue
+                        cur = self.conn.execute(
+                            "UPDATE cases SET tags = ?, "
+                            "updated_at = ? WHERE tags = ?",
+                            (updated, now, value))
+                        changed_cases += cur.rowcount
+                    for rule_id, value in rules:
+                        self.conn.execute(
+                            "UPDATE tag_rules SET tag = ? "
+                            "WHERE id = ?",
+                            (format_tags(
+                                replaced(parse_tags(value))),
+                             rule_id))
+                    if old in members:
+                        if new in members:
+                            self.conn.execute(
+                                "DELETE FROM tag_group_tags "
+                                "WHERE tag = ?", (old,))
+                        else:
+                            self.conn.execute(
+                                "UPDATE tag_group_tags "
+                                "SET tag = ? WHERE tag = ?",
+                                (new, old))
+                    updated_top = None
+                    if old in top_tags:
+                        updated_top = format_tags(
+                            replaced(top_tags))
+                        self.conn.execute(
+                            "INSERT INTO settings(key, value) "
+                            "VALUES (?, ?) ON CONFLICT(key) "
+                            "DO UPDATE SET value = ?",
+                            ("top_tags", updated_top,
+                             updated_top))
+                    self.conn.commit()
+                    if updated_top is not None \
+                            and self._settings_cache is not None:
+                        self._settings_cache["top_tags"] = \
+                            updated_top
+                except BaseException:
+                    self.conn.rollback()
+                    raise
+                self._tag_rules_cache = None
+                self._clear_search_cache()
+                self._after_bulk_write(
+                    stale_before,
+                    drop=lambda key: key[0] in (
+                        "all_tags", "tag_counts", "tags_by_use",
+                        "tag_status_counts", "tag_ids")
+                    or (key[0] == "count" and len(key) > 11
+                        and (key[11]
+                             or (len(key) > 13 and key[13]))))
+                return {"cases": changed_cases,
+                        "rules": len(rules),
+                        "merged": bool(merged)}
+
     def bulk_update_tags(self, case_ids: list[int], tags,
                          remove: bool = False,
                          progress=None) -> int:
@@ -9966,6 +10109,7 @@ class Store:
 
 CSS = """
 *{box-sizing:border-box}
+[hidden]{display:none !important}
 body{font-family:"Segoe UI","Hiragino Sans","Noto Sans JP",sans-serif;margin:0;
  background:#f6f7f9;color:#1c2430}
 header{background:var(--accent);color:#fff;padding:10px 18px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
@@ -10026,9 +10170,9 @@ td.col-title:hover{background:#eef2f8}
  box-shadow:0 4px 16px rgba(0,0,0,.18);padding:8px;
  min-width:240px;max-width:min(340px,92vw);max-height:340px;overflow:auto}
 .tag-tree-panel .tag-filter{width:100%;margin-bottom:6px}
-.tag-group-node{margin:1px 0}
-.tag-group-children{margin-left:16px;border-left:1px solid #dde2ea;
- padding-left:6px}
+.tag-group-node{display:block;margin:1px 0}
+.tag-group-children{display:block;margin-left:16px;
+ border-left:1px solid #dde2ea;padding-left:6px}
 button.tag-group-toggle,button.tag-leaf{display:block;width:100%;
  background:none;color:#1c2430;text-align:left;padding:4px 6px;
  font-size:13px;border-radius:4px}
@@ -10142,7 +10286,14 @@ def _tag_tree_html(tags, groups, members, mode: str,
     case counts.  Groups are ordered by the total case count
     of the tags under them.  Filtering matches tag names and
     group names; checked and selected tags always stay
-    visible, with their groups opened."""
+    visible, with their groups opened.
+
+    Group nodes are spans styled as blocks, never divs: the
+    pickers sit inside paragraphs on several pages, and a div
+    start tag makes the HTML parser close the paragraph and
+    pop every open ancestor -- including the hidden dropdown
+    panel -- so the whole candidate list landed outside the
+    panel, always visible, on the top page."""
     tags = list(tags)
     checked = list(checked)
     known = {tag for tag, _count in tags}
@@ -10272,16 +10423,17 @@ def _tag_tree_html(tags, groups, members, mode: str,
             parts.append(
                 "<span class='small'>タグはまだありません</span>")
         return (
-            f"<div class='tag-group-node{' open' if is_open else ''}' "
+            f"<span class='tag-group-node"
+            f"{' open' if is_open else ''}' "
             f"data-group-id='{gid}'>"
             f"<button type='button' class='tag-group-toggle' "
             f"aria-expanded='{'true' if is_open else 'false'}'>"
             f"{'▼' if is_open else '▶'} {esc(group['name'])} "
             f"<span class='small'>({group_tag_count(gid)}タグ)</span>"
             f"{checked_note}</button>"
-            f"<div class='tag-group-children'"
+            f"<span class='tag-group-children'"
             f"{'' if is_open else ' hidden'}>"
-            + "".join(parts) + "</div></div>")
+            + "".join(parts) + "</span></span>")
 
     if root_group_id and root_group_id in by_id:
         root = by_id[root_group_id]
@@ -11522,11 +11674,11 @@ document.addEventListener('keydown', function(event){{
 <option value="Return-Path"><option value="Authentication-Results">
 <option value="X-Spam-Status"><option value="Message-ID">
 </datalist></p>
-<p><label>日付 <input type="date" name="date_from" value="{esc(cond['date_from'])}">
+<div style="margin:1em 0"><label>日付 <input type="date" name="date_from" value="{esc(cond['date_from'])}">
  〜 <input type="date" name="date_to" value="{esc(cond['date_to'])}"></label>
  <label>ステータス <select name="status">{status_options}</select></label>
  <span>タグ {tag_select}</span>
- <select name="tag_mode" title="タグの有無">{tag_mode_options}</select></p>
+ <select name="tag_mode" title="タグの有無">{tag_mode_options}</select></div>
 <p>{check('has_attachment', '添付ありのみ')} {check('only_new', '新着ありのみ')}
  {check('only_missing', '原本なしのみ')}</p>
 <p><label>条件の組み合わせ <select name="joiner">{joiner_options}</select></label>
@@ -12033,9 +12185,9 @@ document.addEventListener('keydown', function(event){{
                     f"<a href='{esc(tag_pick_url(''))}'>"
                     f"タグ絞り込みを解除</a></span>")
             top_tags_html = (
-                f"<p style='margin:8px 0'>{top_tag_chips}"
+                f"<div style='margin:8px 0'>{top_tag_chips}"
                 f"{top_group_chips}"
-                f"{tag_pick_html}{tag_filter_note}</p>"
+                f"{tag_pick_html}{tag_filter_note}</div>"
                 if top_tag_chips or top_group_chips
                 or tag_pick_html else "")
             content = f"""
@@ -13291,7 +13443,7 @@ pollScan();
  <option value="0">グループから外す</option>
  {''.join(f"<option value='{g['id']}'>{esc(group_path(g['id']))}</option>" for g in sorted(tag_groups, key=lambda g: group_path(g['id'])))}
  </select></label></p>
- <p>タグを選ぶ {assign_checks}</p>
+ <div style="margin:1em 0">タグを選ぶ {assign_checks}</div>
  <button type="submit" class="sub">選んだタグを移動</button>
  <span class="small">すでに別のグループに入っているタグは、そちらから移ります。</span>
 </form></div>"""
@@ -13313,15 +13465,39 @@ pollScan();
                 top_group_checks = (
                     "<span class='small'>グループはまだありません"
                     "</span>")
-            counts = [(tag, count) for tag, count in tags_by_use
-                      if count]
+            # Every known tag is listed, including rule-only
+            # and group-only tags with no cases yet, so each
+            # one can be renamed from here.
+            listed_tags = list(tags_by_use)
+            known_listed = {tag for tag, _count in listed_tags}
+            for tag in sorted(
+                    set(tag_group_members)
+                    | set(parse_tags(store.get_setting(
+                        "top_tags", "")))):
+                if tag not in known_listed:
+                    listed_tags.append((tag, 0))
             tag_rows = "".join(
                 f"<tr><td>{esc(tag)}</td>"
                 f"<td>{esc(group_path(tag_group_members[tag])) if tag in tag_group_members else ''}</td>"
                 f"<td>{fmt_num(count)} 件</td>"
                 f"<td><a href='/?tag={urllib.parse.quote(tag)}'>"
-                f"このタグの案件を見る</a></td></tr>"
-                for tag, count in counts)
+                f"このタグの案件を見る</a></td>"
+                f"<td><form method='post' action='/tags/rename' "
+                f"class='inline' onsubmit=\"return confirm("
+                f"'タグ名を変更します。案件・グループ・トップ表示・"
+                f"自動タグ付け条件のすべてに反映されます。"
+                f"同名のタグがすでにある場合は統合されます。"
+                f"よろしいですか?')\">"
+                f"<input type='hidden' name='csrf' "
+                f"value='{app.csrf}'>"
+                f"<input type='hidden' name='old_tag' "
+                f"value=\"{esc(tag)}\">"
+                f"<input name='new_tag' size='16' "
+                f"placeholder='新しいタグ名' "
+                f"aria-label='{esc(tag)}の新しいタグ名'> "
+                f"<button type='submit' class='sub'>"
+                f"名前を変更</button></form></td></tr>"
+                for tag, count in listed_tags)
             rules = store.list_tag_rules()
             rule_rows = "".join(
                 f"<tr><td>{esc(r['tag'])}"
@@ -13383,7 +13559,7 @@ pollScan();
 名前の横の▼からはグループ内のタグを選んで絞り込めます。</p>
 <form method="post" action="/tags/top">
  <input type="hidden" name="csrf" value="{app.csrf}">
- <p>タグ {top_tag_checks}</p>
+ <div style="margin:1em 0">タグ {top_tag_checks}</div>
  <span>ドロップダウンから追加 {top_tag_select}</span>
  <label>追加 <input name="top_tags_new" placeholder="カンマ区切りで複数可" size="24"></label>
  <p>グループ {top_group_checks}</p>
@@ -13391,8 +13567,8 @@ pollScan();
 </form></div>
 {group_card}
 <div class="card"><h3 style="margin-top:0">タグ一覧</h3>
-<div class="table-wrap"><table><tr><th>タグ</th><th>グループ</th><th>案件数</th><th></th></tr>
-{tag_rows or '<tr><td colspan="4">タグはまだありません。案件画面や案件一覧の一括タグ付けで付けられます。</td></tr>'}
+<div class="table-wrap"><table><tr><th>タグ</th><th>グループ</th><th>案件数</th><th></th><th>名前の変更</th></tr>
+{tag_rows or '<tr><td colspan="5">タグはまだありません。案件画面や案件一覧の一括タグ付けで付けられます。</td></tr>'}
 </table></div></div>
 <div class="card"><h3 style="margin-top:0">スキャン時の自動タグ付け</h3>
 <p class="small">条件に合う新しいメールを取り込んだとき、その案件へ自動でタグを付けます。
@@ -13416,7 +13592,7 @@ pollScan();
 <form method="post" action="/tags/rules/apply" style="margin-top:12px"
  onsubmit="return confirm('登録した条件を既存メールへ適用しますか?')">
  <input type="hidden" name="csrf" value="{app.csrf}">
- <p>適用するタグ {apply_tag_checks}</p>
+ <div style="margin:1em 0">適用するタグ {apply_tag_checks}</div>
  <label>メール日付 <input type="date" name="date_from" value="{esc(kept_value('apply', 'date_from'))}"> 〜
  <input type="date" name="date_to" value="{esc(kept_value('apply', 'date_to'))}"></label>
  <label>ステータス <select name="status">{status_options_for('apply')}</select></label>
@@ -13922,6 +14098,7 @@ CIDR表記(例: 192.168.1.0/24)も使えます。IPv6アドレスも登録でき
             r"|/message/\d+/delete-missing"
             r"|/case/\d+/split|/cases/merge"
             r"|/tags/rules/apply|/tags/remove-by-condition"
+            r"|/tags/rename"
             r"|/cases/clear-new-by-condition"
             r"|/cases/bulk-status-by-date"
             r"|/cases/clear-new-by-period")
@@ -14520,6 +14697,28 @@ pollBulk();
                 self.redirect("/tags?msg=" + urllib.parse.quote(
                     "トップページに表示するタグとグループを"
                     "保存しました"))
+            elif path == "/tags/rename":
+                old_tag = form.get("old_tag", "")
+                new_tag = form.get("new_tag", "").strip()
+                try:
+                    result = store.rename_tag(old_tag, new_tag)
+                    message = (
+                        f"タグ「{old_tag}」を「{new_tag}」に"
+                        f"変更しました"
+                        f"({fmt_num(result['cases'])} 件の案件"
+                        + (f"、自動タグ付け条件 "
+                           f"{fmt_num(result['rules'])} 件"
+                           if result["rules"] else "")
+                        + "に反映"
+                        + ("、同名タグと統合" if result["merged"]
+                           else "")
+                        + ")")
+                except BusyOperationError:
+                    raise
+                except ValueError as exc:
+                    message = f"変更できませんでした: {exc}"
+                self.redirect("/tags?msg="
+                              + urllib.parse.quote(message))
             elif path == "/tags/groups/add":
                 try:
                     store.create_tag_group(
