@@ -17,14 +17,14 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("Title Database")]
 [assembly: AssemblyCompany("Win-tools")]
 [assembly: AssemblyDescription("Episode and title lists in SQLite, with import, search and display.")]
-[assembly: AssemblyVersion("0.3.0.0")]
-[assembly: AssemblyFileVersion("0.3.0.0")]
+[assembly: AssemblyVersion("0.4.0.0")]
+[assembly: AssemblyFileVersion("0.4.0.0")]
 
 namespace TitleDatabaseApp
 {
     internal static class Program
     {
-        public const string Version = "0.3.0";
+        public const string Version = "0.4.0";
         private static Mutex singleInstance;
 
         [STAThread]
@@ -338,6 +338,17 @@ namespace TitleDatabaseApp
         public long SortOrder;
     }
 
+    internal sealed class SortItem
+    {
+        public string Label;
+        public string Name;
+        public string FolderPath;    // set for folders
+        public string DatabaseName;  // set for databases
+        public long SortOrder;
+        public string EarliestDate = "";
+        public override string ToString() { return Label; }
+    }
+
     internal sealed class FolderInfo
     {
         public string Path;
@@ -606,6 +617,8 @@ namespace TitleDatabaseApp
         private CheckBox showEditedCheck;
         private Button crossTargetButton;
         private HashSet<string> crossTargets; // null = all databases
+        private CheckBox selectModeCheck;
+        private TreeNode lastCheckedNode;
         private List<string> displayedColumns = new List<string>();
         private System.Windows.Forms.Timer searchTimer;
 
@@ -720,6 +733,18 @@ namespace TitleDatabaseApp
             folderPanel.Controls.Add(moveDownButton);
             folderPanel.Controls.Add(MakeButton("フォルダへ移動",
                 delegate { MoveSelectedToFolder(); }));
+            folderPanel.Controls.Add(MakeButton("まとめて並べ替え",
+                delegate { SortFolderContents(); }));
+            selectModeCheck = new CheckBox();
+            selectModeCheck.Text = "複数選択";
+            selectModeCheck.AutoSize = true;
+            selectModeCheck.Margin = new Padding(8, 7, 3, 3);
+            selectModeCheck.CheckedChanged += delegate
+            {
+                databaseTree.CheckBoxes = selectModeCheck.Checked;
+                if (!selectModeCheck.Checked) ClearChecked(databaseTree.Nodes);
+            };
+            folderPanel.Controls.Add(selectModeCheck);
             split.Panel1.Controls.Add(folderPanel);
 
             databaseTree = new TreeView();
@@ -735,6 +760,24 @@ namespace TitleDatabaseApp
             {
                 if (e.Button == MouseButtons.Right)
                     databaseTree.SelectedNode = e.Node;
+                if (e.Button == MouseButtons.Left && databaseTree.CheckBoxes &&
+                    (Control.ModifierKeys & Keys.Shift) == Keys.Shift &&
+                    lastCheckedNode != null)
+                {
+                    List<TreeNode> visible = new List<TreeNode>();
+                    CollectVisible(databaseTree.Nodes, visible);
+                    int from = visible.IndexOf(lastCheckedNode);
+                    int to = visible.IndexOf(e.Node);
+                    if (from >= 0 && to >= 0)
+                    {
+                        bool check = !e.Node.Checked;
+                        for (int i = Math.Min(from, to);
+                             i <= Math.Max(from, to); i++)
+                            visible[i].Checked = check;
+                    }
+                }
+                if (e.Button == MouseButtons.Left)
+                    lastCheckedNode = e.Node;
             };
             ContextMenuStrip treeMenu = new ContextMenuStrip();
             treeMenu.Items.Add("新規フォルダ", null, delegate { CreateFolder(); });
@@ -1394,101 +1437,336 @@ namespace TitleDatabaseApp
                 parent.Length > 0 ? parent : null);
         }
 
+        private static void ClearChecked(TreeNodeCollection nodes)
+        {
+            foreach (TreeNode node in nodes)
+            {
+                node.Checked = false;
+                ClearChecked(node.Nodes);
+            }
+        }
+
+        private static void CollectVisible(TreeNodeCollection nodes,
+            List<TreeNode> visible)
+        {
+            foreach (TreeNode node in nodes)
+            {
+                visible.Add(node);
+                if (node.IsExpanded) CollectVisible(node.Nodes, visible);
+            }
+        }
+
+        private static void CollectChecked(TreeNodeCollection nodes,
+            List<TreeNode> checkedNodes)
+        {
+            foreach (TreeNode node in nodes)
+            {
+                if (node.Checked) checkedNodes.Add(node);
+                CollectChecked(node.Nodes, checkedNodes);
+            }
+        }
+
+        // Checked nodes when multi-select is on, otherwise the selected node.
+        // Descendants of a checked folder are dropped: they move with it.
+        private List<TreeNode> TargetNodes()
+        {
+            List<TreeNode> nodes = new List<TreeNode>();
+            if (databaseTree.CheckBoxes)
+                CollectChecked(databaseTree.Nodes, nodes);
+            if (nodes.Count == 0 && databaseTree.SelectedNode != null)
+                nodes.Add(databaseTree.SelectedNode);
+            List<TreeNode> result = new List<TreeNode>();
+            foreach (TreeNode node in nodes)
+            {
+                bool covered = false;
+                foreach (TreeNode other in nodes)
+                {
+                    if (other != node && other.Tag is FolderInfo &&
+                        IsDescendant(node, other))
+                        covered = true;
+                }
+                if (!covered) result.Add(node);
+            }
+            return result;
+        }
+
+        private static bool IsDescendant(TreeNode node, TreeNode ancestor)
+        {
+            TreeNode parent = node.Parent;
+            while (parent != null)
+            {
+                if (parent == ancestor) return true;
+                parent = parent.Parent;
+            }
+            return false;
+        }
+
+        private void SortFolderContents()
+        {
+            string folderPath = TargetFolderPath();
+            List<SortItem> items = new List<SortItem>();
+            foreach (FolderInfo folder in LoadFolders())
+            {
+                if (ParentPath(folder.Path) != folderPath) continue;
+                SortItem item = new SortItem();
+                item.Label = "[フォルダ] " + FolderName(folder.Path);
+                item.Name = FolderName(folder.Path);
+                item.FolderPath = folder.Path;
+                item.SortOrder = folder.SortOrder;
+                item.EarliestDate = "";
+                items.Add(item);
+            }
+            foreach (DatabaseInfo info in LoadDatabaseInfos())
+            {
+                if ((info.FolderPath ?? "") != folderPath) continue;
+                SortItem item = new SortItem();
+                item.Label = info.Name;
+                item.Name = info.Name;
+                item.DatabaseName = info.Name;
+                item.SortOrder = info.SortOrder;
+                item.EarliestDate = EarliestDate(info);
+                items.Add(item);
+            }
+            if (items.Count < 2)
+            {
+                MessageBox.Show("並べ替えるものが二つ以上ありません。",
+                    "まとめて並べ替え", MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+                return;
+            }
+            using (SortOrderDialog dialog = new SortOrderDialog(
+                folderPath.Length == 0 ? "一番上" : folderPath, items))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                long folderOrder = 0, databaseOrder = 0;
+                foreach (SortItem item in dialog.Items)
+                {
+                    if (item.FolderPath != null)
+                    {
+                        db.Execute("UPDATE \"_title_folders\" " +
+                            "SET \"sort_order\" = ? WHERE \"path\" = ?",
+                            new string[] { folderOrder.ToString(
+                                CultureInfo.InvariantCulture), item.FolderPath });
+                        folderOrder++;
+                    }
+                    else
+                    {
+                        db.Execute("UPDATE \"_title_databases\" " +
+                            "SET \"sort_order\" = ? WHERE \"name\" = ?",
+                            new string[] { databaseOrder.ToString(
+                                CultureInfo.InvariantCulture), item.DatabaseName });
+                        databaseOrder++;
+                    }
+                }
+                RefreshDatabases(current != null ? current.Name : null,
+                    folderPath.Length > 0 ? folderPath : null);
+            }
+        }
+
+        private string EarliestDate(DatabaseInfo info)
+        {
+            List<string> columns = GetColumns(info.TableName);
+            string dateColumn = null;
+            foreach (string candidate in new string[] { "放送日", "公開日" })
+            {
+                if (columns.Contains(candidate)) dateColumn = candidate;
+            }
+            if (dateColumn == null) return "";
+            string earliest = "";
+            foreach (string[] row in db.Query("SELECT " +
+                SqliteDb.QuoteIdent(dateColumn) + " FROM " +
+                SqliteDb.QuoteIdent(info.TableName) +
+                " WHERE COALESCE(\"_deleted\", 0) = 0", null))
+            {
+                if (row.Length == 0 || row[0].Length == 0) continue;
+                if (earliest.Length == 0 ||
+                    CompareValues(row[0], earliest) < 0)
+                    earliest = row[0];
+            }
+            return earliest;
+        }
+
         private void MoveSelected(int delta)
         {
-            TreeNode node = databaseTree.SelectedNode;
-            if (node == null) return;
-            FolderInfo folder = node.Tag as FolderInfo;
-            DatabaseInfo info = node.Tag as DatabaseInfo;
-            if (folder != null)
+            List<TreeNode> targets = TargetNodes();
+            if (targets.Count == 0) return;
+            // Group by parent folder and kind; each group moves as a block
+            // within its sibling list.
+            Dictionary<string, List<string>> folderGroups =
+                new Dictionary<string, List<string>>();
+            Dictionary<string, List<string>> databaseGroups =
+                new Dictionary<string, List<string>>();
+            foreach (TreeNode node in targets)
             {
-                string parent = ParentPath(folder.Path);
+                FolderInfo folder = node.Tag as FolderInfo;
+                DatabaseInfo info = node.Tag as DatabaseInfo;
+                if (folder != null)
+                {
+                    string parent = ParentPath(folder.Path);
+                    if (!folderGroups.ContainsKey(parent))
+                        folderGroups[parent] = new List<string>();
+                    folderGroups[parent].Add(folder.Path);
+                }
+                else if (info != null)
+                {
+                    string parent = info.FolderPath ?? "";
+                    if (!databaseGroups.ContainsKey(parent))
+                        databaseGroups[parent] = new List<string>();
+                    databaseGroups[parent].Add(info.Name);
+                }
+            }
+            foreach (KeyValuePair<string, List<string>> group in folderGroups)
+            {
                 List<FolderInfo> siblings = new List<FolderInfo>();
                 foreach (FolderInfo f in LoadFolders())
-                    if (ParentPath(f.Path) == parent) siblings.Add(f);
+                    if (ParentPath(f.Path) == group.Key) siblings.Add(f);
                 siblings.Sort(delegate(FolderInfo a, FolderInfo b)
                 {
                     int order = a.SortOrder.CompareTo(b.SortOrder);
                     return order != 0 ? order : string.Compare(a.Path, b.Path,
                         StringComparison.CurrentCulture);
                 });
-                int index = siblings.FindIndex(delegate(FolderInfo f)
-                    { return f.Path == folder.Path; });
-                int target = index + delta;
-                if (index < 0 || target < 0 || target >= siblings.Count) return;
-                FolderInfo swap = siblings[index];
-                siblings[index] = siblings[target];
-                siblings[target] = swap;
-                for (int i = 0; i < siblings.Count; i++)
+                List<string> order = new List<string>();
+                foreach (FolderInfo f in siblings) order.Add(f.Path);
+                order = MoveBlock(order, group.Value, delta);
+                for (int i = 0; i < order.Count; i++)
                 {
                     db.Execute("UPDATE \"_title_folders\" SET \"sort_order\" = ? " +
                         "WHERE \"path\" = ?",
                         new string[] { i.ToString(CultureInfo.InvariantCulture),
-                            siblings[i].Path });
+                            order[i] });
                 }
-                RefreshDatabases(null, folder.Path);
             }
-            else if (info != null)
+            foreach (KeyValuePair<string, List<string>> group in databaseGroups)
             {
                 List<DatabaseInfo> siblings = new List<DatabaseInfo>();
                 foreach (DatabaseInfo d in LoadDatabaseInfos())
-                    if ((d.FolderPath ?? "") == (info.FolderPath ?? ""))
-                        siblings.Add(d);
+                    if ((d.FolderPath ?? "") == group.Key) siblings.Add(d);
                 siblings.Sort(delegate(DatabaseInfo a, DatabaseInfo b)
                 {
                     int order = a.SortOrder.CompareTo(b.SortOrder);
                     return order != 0 ? order : string.Compare(a.Name, b.Name,
                         StringComparison.CurrentCulture);
                 });
-                int index = siblings.FindIndex(delegate(DatabaseInfo d)
-                    { return d.Name == info.Name; });
-                int target = index + delta;
-                if (index < 0 || target < 0 || target >= siblings.Count) return;
-                DatabaseInfo swap = siblings[index];
-                siblings[index] = siblings[target];
-                siblings[target] = swap;
-                for (int i = 0; i < siblings.Count; i++)
+                List<string> order = new List<string>();
+                foreach (DatabaseInfo d in siblings) order.Add(d.Name);
+                order = MoveBlock(order, group.Value, delta);
+                for (int i = 0; i < order.Count; i++)
                 {
                     db.Execute("UPDATE \"_title_databases\" " +
                         "SET \"sort_order\" = ? WHERE \"name\" = ?",
                         new string[] { i.ToString(CultureInfo.InvariantCulture),
-                            siblings[i].Name });
+                            order[i] });
                 }
-                RefreshDatabases(info.Name);
             }
+            TreeNode selected = databaseTree.SelectedNode;
+            FolderInfo selectedFolderNode = selected != null
+                ? selected.Tag as FolderInfo : null;
+            RefreshDatabases(current != null ? current.Name : null,
+                selectedFolderNode != null ? selectedFolderNode.Path : null);
+            RestoreChecked(targets);
+        }
+
+        private void RestoreChecked(List<TreeNode> previousTargets)
+        {
+            if (!databaseTree.CheckBoxes) return;
+            HashSet<string> keys = new HashSet<string>();
+            foreach (TreeNode node in previousTargets)
+            {
+                FolderInfo folder = node.Tag as FolderInfo;
+                DatabaseInfo info = node.Tag as DatabaseInfo;
+                if (folder != null) keys.Add("F:" + folder.Path);
+                else if (info != null) keys.Add("D:" + info.Name);
+            }
+            RestoreChecked(databaseTree.Nodes, keys);
+        }
+
+        private static void RestoreChecked(TreeNodeCollection nodes,
+            HashSet<string> keys)
+        {
+            foreach (TreeNode node in nodes)
+            {
+                FolderInfo folder = node.Tag as FolderInfo;
+                DatabaseInfo info = node.Tag as DatabaseInfo;
+                string key = folder != null ? "F:" + folder.Path
+                    : info != null ? "D:" + info.Name : "";
+                node.Checked = keys.Contains(key);
+                RestoreChecked(node.Nodes, keys);
+            }
+        }
+
+        private static List<string> MoveBlock(List<string> order,
+            List<string> moving, int delta)
+        {
+            HashSet<string> movingSet = new HashSet<string>(moving);
+            List<string> result = new List<string>(order);
+            if (delta < 0)
+            {
+                for (int i = 1; i < result.Count; i++)
+                {
+                    if (movingSet.Contains(result[i]) &&
+                        !movingSet.Contains(result[i - 1]))
+                    {
+                        string swap = result[i - 1];
+                        result[i - 1] = result[i];
+                        result[i] = swap;
+                    }
+                }
+            }
+            else if (delta > 0)
+            {
+                for (int i = result.Count - 2; i >= 0; i--)
+                {
+                    if (movingSet.Contains(result[i]) &&
+                        !movingSet.Contains(result[i + 1]))
+                    {
+                        string swap = result[i + 1];
+                        result[i + 1] = result[i];
+                        result[i] = swap;
+                    }
+                }
+            }
+            return result;
         }
 
         private void MoveSelectedToFolder()
         {
-            TreeNode node = databaseTree.SelectedNode;
-            if (node == null) return;
-            FolderInfo folder = node.Tag as FolderInfo;
-            DatabaseInfo info = node.Tag as DatabaseInfo;
+            List<TreeNode> targets = TargetNodes();
+            if (targets.Count == 0) return;
             List<string> paths = new List<string>();
             foreach (FolderInfo f in LoadFolders())
             {
-                if (folder != null && (f.Path == folder.Path ||
-                    f.Path.StartsWith(folder.Path + "/",
-                        StringComparison.Ordinal)))
-                    continue;
-                if (folder != null &&
-                    FolderDepth(f.Path) + FolderDepth(folder.Path) -
-                        FolderDepth(ParentPath(folder.Path)) > 5)
-                    continue;
-                paths.Add(f.Path);
+                bool excluded = false;
+                foreach (TreeNode node in targets)
+                {
+                    FolderInfo folder = node.Tag as FolderInfo;
+                    if (folder != null && (f.Path == folder.Path ||
+                        f.Path.StartsWith(folder.Path + "/",
+                            StringComparison.Ordinal)))
+                        excluded = true;
+                }
+                if (!excluded) paths.Add(f.Path);
             }
             paths.Sort(StringComparer.CurrentCulture);
-            string currentPath = folder != null ? ParentPath(folder.Path)
-                : (info != null ? info.FolderPath ?? "" : "");
             using (FolderPickerDialog dialog =
-                new FolderPickerDialog(paths, currentPath))
+                new FolderPickerDialog(paths, TargetFolderPath()))
             {
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
-                MoveNodeToFolder(node, dialog.SelectedPath);
+                foreach (TreeNode node in targets)
+                    MoveNodeToFolder(node, dialog.SelectedPath, false);
+                RefreshDatabases(current != null ? current.Name : null,
+                    dialog.SelectedPath.Length > 0
+                        ? dialog.SelectedPath : null);
             }
         }
 
         private void MoveNodeToFolder(TreeNode node, string targetFolder)
+        {
+            MoveNodeToFolder(node, targetFolder, true);
+        }
+
+        private void MoveNodeToFolder(TreeNode node, string targetFolder,
+            bool refresh)
         {
             FolderInfo folder = node.Tag as FolderInfo;
             DatabaseInfo info = node.Tag as DatabaseInfo;
@@ -1501,7 +1779,7 @@ namespace TitleDatabaseApp
                         NextDatabaseSortOrder(targetFolder).ToString(
                             CultureInfo.InvariantCulture),
                         info.Name });
-                RefreshDatabases(info.Name);
+                if (refresh) RefreshDatabases(info.Name);
             }
             else if (folder != null)
             {
@@ -1541,7 +1819,7 @@ namespace TitleDatabaseApp
                     "WHERE \"path\" = ?",
                     new string[] { order.ToString(CultureInfo.InvariantCulture),
                         newPath });
-                RefreshDatabases(null, newPath);
+                if (refresh) RefreshDatabases(null, newPath);
             }
         }
 
@@ -1850,6 +2128,11 @@ namespace TitleDatabaseApp
 
         // Natural order: digit runs compare as numbers, so
         // 2 < 10, 劇場版2 < 劇場版10, 2026年9月 < 2026年10月.
+        public static int CompareNatural(string a, string b)
+        {
+            return CompareValues(a, b);
+        }
+
         private static int CompareValues(string a, string b)
         {
             if (string.IsNullOrEmpty(a) && string.IsNullOrEmpty(b)) return 0;
@@ -2763,8 +3046,11 @@ namespace TitleDatabaseApp
                 "同じ名前のデータベースがある場合は、追記か置き換えかを確認します。\n\n" +
                 "左側ではフォルダを5階層まで作ってデータベースを分けられます。" +
                 "ドラッグや「フォルダへ移動」で移動し、「上へ」「下へ」で" +
-                "表示順を変えられます。フォルダを選んだ状態で取り込むと、" +
-                "そのフォルダに入ります。\n\n" +
+                "表示順を変えられます。「複数選択」にチェックすると、" +
+                "チェックしたものをまとめて移動・並べ替えできます" +
+                " (Shiftクリックで範囲選択)。「まとめて並べ替え」では" +
+                "名前順や放送日順にもできます。フォルダを選んだ状態で" +
+                "取り込むと、そのフォルダに入ります。\n\n" +
                 "「フォルダごと取り込む」では、選んだフォルダとサブフォルダが" +
                 "アプリ内のフォルダになり、確認は最初に1回だけです。\n\n" +
                 "検索は空白区切りで複数語のAND検索になります。" +
@@ -2777,6 +3063,193 @@ namespace TitleDatabaseApp
                 "データは title-database.sqlite3 に保存されます。" +
                 "バックアップは、アプリを閉じてこのファイルをコピーしてください。",
                 "使い方", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+    }
+
+    internal sealed class SortOrderDialog : Form
+    {
+        private readonly ListBox listBox;
+        public List<SortItem> Items
+        {
+            get
+            {
+                List<SortItem> items = new List<SortItem>();
+                foreach (object item in listBox.Items)
+                    items.Add((SortItem)item);
+                return items;
+            }
+        }
+
+        public SortOrderDialog(string folderLabel, List<SortItem> items)
+        {
+            Text = "まとめて並べ替え: " + folderLabel;
+            Width = 520;
+            Height = 520;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterParent;
+            Font = new Font("Yu Gothic UI", 9.5f);
+
+            Label caption = new Label();
+            caption.Text = "複数選んでまとめて動かせます。" +
+                "フォルダはフォルダ同士、データベースはデータベース同士の" +
+                "順序として保存されます。";
+            caption.Dock = DockStyle.Top;
+            caption.Height = 40;
+            caption.Padding = new Padding(10, 8, 10, 0);
+            Controls.Add(caption);
+
+            listBox = new ListBox();
+            listBox.Dock = DockStyle.Fill;
+            listBox.SelectionMode = SelectionMode.MultiExtended;
+            foreach (SortItem item in items) listBox.Items.Add(item);
+            Controls.Add(listBox);
+
+            FlowLayoutPanel tools = new FlowLayoutPanel();
+            tools.Dock = DockStyle.Bottom;
+            tools.Padding = new Padding(6);
+            tools.WrapContents = true;
+            tools.Controls.Add(MakeToolButton("上へ", delegate { Move(-1); }));
+            tools.Controls.Add(MakeToolButton("下へ", delegate { Move(1); }));
+            tools.Controls.Add(MakeToolButton("先頭へ", delegate { MoveTo(true); }));
+            tools.Controls.Add(MakeToolButton("末尾へ", delegate { MoveTo(false); }));
+            tools.Controls.Add(MakeToolButton("名前順", delegate { SortBy(false); }));
+            tools.Controls.Add(MakeToolButton("放送日順", delegate { SortBy(true); }));
+            Controls.Add(tools);
+
+            FlowLayoutPanel buttons = new FlowLayoutPanel();
+            buttons.Dock = DockStyle.Bottom;
+            buttons.FlowDirection = FlowDirection.RightToLeft;
+            buttons.Padding = new Padding(6);
+            Button ok = new Button();
+            ok.Text = "この順序にする";
+            ok.AutoSize = true;
+            ok.DialogResult = DialogResult.OK;
+            Button cancel = new Button();
+            cancel.Text = "キャンセル";
+            cancel.DialogResult = DialogResult.Cancel;
+            buttons.Controls.Add(ok);
+            buttons.Controls.Add(cancel);
+            Controls.Add(buttons);
+            listBox.BringToFront();
+            AcceptButton = ok;
+            CancelButton = cancel;
+        }
+
+        private Button MakeToolButton(string text, EventHandler handler)
+        {
+            Button button = new Button();
+            button.Text = text;
+            button.AutoSize = true;
+            button.Margin = new Padding(3);
+            button.Click += handler;
+            return button;
+        }
+
+        private List<int> SelectedIndexes()
+        {
+            List<int> indexes = new List<int>();
+            foreach (int index in listBox.SelectedIndices) indexes.Add(index);
+            indexes.Sort();
+            return indexes;
+        }
+
+        private void Reselect(List<SortItem> selected)
+        {
+            listBox.ClearSelected();
+            for (int i = 0; i < listBox.Items.Count; i++)
+            {
+                if (selected.Contains((SortItem)listBox.Items[i]))
+                    listBox.SetSelected(i, true);
+            }
+        }
+
+        private void Move(int delta)
+        {
+            List<int> indexes = SelectedIndexes();
+            if (indexes.Count == 0) return;
+            List<SortItem> selected = new List<SortItem>();
+            foreach (int index in indexes)
+                selected.Add((SortItem)listBox.Items[index]);
+            if (delta < 0)
+            {
+                foreach (int index in indexes)
+                {
+                    if (index > 0 && !indexes.Contains(index - 1))
+                    {
+                        object swap = listBox.Items[index - 1];
+                        listBox.Items[index - 1] = listBox.Items[index];
+                        listBox.Items[index] = swap;
+                    }
+                }
+            }
+            else
+            {
+                for (int i = indexes.Count - 1; i >= 0; i--)
+                {
+                    int index = indexes[i];
+                    if (index < listBox.Items.Count - 1 &&
+                        !indexes.Contains(index + 1))
+                    {
+                        object swap = listBox.Items[index + 1];
+                        listBox.Items[index + 1] = listBox.Items[index];
+                        listBox.Items[index] = swap;
+                    }
+                }
+            }
+            Reselect(selected);
+        }
+
+        private void MoveTo(bool top)
+        {
+            List<int> indexes = SelectedIndexes();
+            if (indexes.Count == 0) return;
+            List<SortItem> selected = new List<SortItem>();
+            List<SortItem> rest = new List<SortItem>();
+            for (int i = 0; i < listBox.Items.Count; i++)
+            {
+                if (indexes.Contains(i))
+                    selected.Add((SortItem)listBox.Items[i]);
+                else
+                    rest.Add((SortItem)listBox.Items[i]);
+            }
+            listBox.Items.Clear();
+            List<SortItem> ordered = top
+                ? new List<SortItem>(selected) : new List<SortItem>(rest);
+            ordered.AddRange(top ? rest : selected);
+            foreach (SortItem item in ordered) listBox.Items.Add(item);
+            Reselect(selected);
+        }
+
+        private void SortBy(bool byDate)
+        {
+            List<SortItem> folders = new List<SortItem>();
+            List<SortItem> databases = new List<SortItem>();
+            foreach (object obj in listBox.Items)
+            {
+                SortItem item = (SortItem)obj;
+                if (item.FolderPath != null) folders.Add(item);
+                else databases.Add(item);
+            }
+            Comparison<SortItem> compare = delegate(SortItem a, SortItem b)
+            {
+                if (byDate)
+                {
+                    bool aEmpty = a.EarliestDate.Length == 0;
+                    bool bEmpty = b.EarliestDate.Length == 0;
+                    if (aEmpty != bEmpty) return aEmpty ? 1 : -1;
+                    int byEarliest = MainForm.CompareNatural(
+                        a.EarliestDate, b.EarliestDate);
+                    if (byEarliest != 0) return byEarliest;
+                }
+                return MainForm.CompareNatural(a.Name, b.Name);
+            };
+            folders.Sort(compare);
+            databases.Sort(compare);
+            listBox.Items.Clear();
+            foreach (SortItem item in folders) listBox.Items.Add(item);
+            foreach (SortItem item in databases) listBox.Items.Add(item);
         }
     }
 
