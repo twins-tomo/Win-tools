@@ -16,14 +16,14 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("Title Database")]
 [assembly: AssemblyCompany("Win-tools")]
 [assembly: AssemblyDescription("Episode and title lists in SQLite, with import, search and display.")]
-[assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0.0")]
+[assembly: AssemblyVersion("0.1.1.0")]
+[assembly: AssemblyFileVersion("0.1.1.0")]
 
 namespace TitleDatabaseApp
 {
     internal static class Program
     {
-        public const string Version = "0.1.0";
+        public const string Version = "0.1.1";
         private static Mutex singleInstance;
 
         [STAThread]
@@ -558,7 +558,7 @@ namespace TitleDatabaseApp
         private Button renameButton;
         private Button deleteDatabaseButton;
         private Button exportButton;
-        private Timer searchTimer;
+        private System.Windows.Forms.Timer searchTimer;
 
         private DatabaseInfo current;
         private List<string> currentColumns = new List<string>();
@@ -736,7 +736,7 @@ namespace TitleDatabaseApp
             grid.DragDrop += OnDragDrop;
             right.Controls.Add(grid, 0, 1);
 
-            searchTimer = new Timer();
+            searchTimer = new System.Windows.Forms.Timer();
             searchTimer.Interval = 300;
             searchTimer.Tick += delegate
             {
