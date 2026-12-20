@@ -17,14 +17,14 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("Title Database")]
 [assembly: AssemblyCompany("Win-tools")]
 [assembly: AssemblyDescription("Episode and title lists in SQLite, with import, search and display.")]
-[assembly: AssemblyVersion("0.4.0.0")]
-[assembly: AssemblyFileVersion("0.4.0.0")]
+[assembly: AssemblyVersion("0.4.1.0")]
+[assembly: AssemblyFileVersion("0.4.1.0")]
 
 namespace TitleDatabaseApp
 {
     internal static class Program
     {
-        public const string Version = "0.4.0";
+        public const string Version = "0.4.1";
         private static Mutex singleInstance;
 
         [STAThread]
@@ -1622,8 +1622,8 @@ namespace TitleDatabaseApp
                     if (ParentPath(f.Path) == group.Key) siblings.Add(f);
                 siblings.Sort(delegate(FolderInfo a, FolderInfo b)
                 {
-                    int order = a.SortOrder.CompareTo(b.SortOrder);
-                    return order != 0 ? order : string.Compare(a.Path, b.Path,
+                    int cmp = a.SortOrder.CompareTo(b.SortOrder);
+                    return cmp != 0 ? cmp : string.Compare(a.Path, b.Path,
                         StringComparison.CurrentCulture);
                 });
                 List<string> order = new List<string>();
@@ -1644,8 +1644,8 @@ namespace TitleDatabaseApp
                     if ((d.FolderPath ?? "") == group.Key) siblings.Add(d);
                 siblings.Sort(delegate(DatabaseInfo a, DatabaseInfo b)
                 {
-                    int order = a.SortOrder.CompareTo(b.SortOrder);
-                    return order != 0 ? order : string.Compare(a.Name, b.Name,
+                    int cmp = a.SortOrder.CompareTo(b.SortOrder);
+                    return cmp != 0 ? cmp : string.Compare(a.Name, b.Name,
                         StringComparison.CurrentCulture);
                 });
                 List<string> order = new List<string>();
@@ -3110,8 +3110,8 @@ namespace TitleDatabaseApp
             tools.Dock = DockStyle.Bottom;
             tools.Padding = new Padding(6);
             tools.WrapContents = true;
-            tools.Controls.Add(MakeToolButton("上へ", delegate { Move(-1); }));
-            tools.Controls.Add(MakeToolButton("下へ", delegate { Move(1); }));
+            tools.Controls.Add(MakeToolButton("上へ", delegate { MoveItems(-1); }));
+            tools.Controls.Add(MakeToolButton("下へ", delegate { MoveItems(1); }));
             tools.Controls.Add(MakeToolButton("先頭へ", delegate { MoveTo(true); }));
             tools.Controls.Add(MakeToolButton("末尾へ", delegate { MoveTo(false); }));
             tools.Controls.Add(MakeToolButton("名前順", delegate { SortBy(false); }));
@@ -3165,7 +3165,7 @@ namespace TitleDatabaseApp
             }
         }
 
-        private void Move(int delta)
+        private void MoveItems(int delta)
         {
             List<int> indexes = SelectedIndexes();
             if (indexes.Count == 0) return;
