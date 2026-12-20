@@ -1,0 +1,2110 @@
+// Title Database - Windows desktop GUI for episode/title lists stored in SQLite.
+// Single-file C# (Windows Forms). Built on first launch by TitleDatabase.bat
+// using the C# compiler that ships with Windows. No downloads, no network.
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+
+[assembly: AssemblyTitle("Title Database")]
+[assembly: AssemblyProduct("Title Database")]
+[assembly: AssemblyCompany("Win-tools")]
+[assembly: AssemblyDescription("Episode and title lists in SQLite, with import, search and display.")]
+[assembly: AssemblyVersion("0.1.0.0")]
+[assembly: AssemblyFileVersion("0.1.0.0")]
+
+namespace TitleDatabaseApp
+{
+    internal static class Program
+    {
+        public const string Version = "0.1.0";
+        private static Mutex singleInstance;
+
+        [STAThread]
+        private static void Main(string[] args)
+        {
+            bool createdNew;
+            singleInstance = new Mutex(true, "TitleDatabaseSingleInstance", out createdNew);
+            if (!createdNew)
+            {
+                MessageBox.Show("タイトルデータベースはすでに起動しています。",
+                    "タイトルデータベース", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            try
+            {
+                Application.Run(new MainForm(args));
+            }
+            catch (DllNotFoundException ex)
+            {
+                Logger.Write("SQLite library not found: " + ex);
+                MessageBox.Show(
+                    "Windows標準のSQLite部品 winsqlite3.dll が見つかりませんでした。\n" +
+                    "Windows 10以降の環境で実行してください。\n\n詳細は app.log を確認してください。",
+                    "タイトルデータベース", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            catch (Exception ex)
+            {
+                Logger.Write("Fatal: " + ex);
+                MessageBox.Show("起動に失敗しました。\n\n" + ex.Message +
+                    "\n\n詳細は app.log を確認してください。",
+                    "タイトルデータベース", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            GC.KeepAlive(singleInstance);
+        }
+    }
+
+    internal static class Logger
+    {
+        private static readonly string LogPath =
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "app.log");
+
+        public static void Write(string message)
+        {
+            try
+            {
+                File.AppendAllText(LogPath,
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) +
+                    " " + message + Environment.NewLine, Encoding.UTF8);
+            }
+            catch
+            {
+                // Logging must never break the app.
+            }
+        }
+    }
+
+    // Minimal SQLite wrapper over winsqlite3.dll, the SQLite library that
+    // ships with Windows 10 and later. All text is passed as UTF-8.
+    internal sealed class SqliteDb : IDisposable
+    {
+        private IntPtr db;
+
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int sqlite3_open_v2(byte[] filename, out IntPtr db, int flags, IntPtr vfs);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int sqlite3_close(IntPtr db);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int sqlite3_prepare_v2(IntPtr db, byte[] sql, int nByte, out IntPtr stmt, IntPtr tail);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int sqlite3_bind_text(IntPtr stmt, int index, byte[] text, int nByte, IntPtr destructor);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int sqlite3_bind_null(IntPtr stmt, int index);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int sqlite3_step(IntPtr stmt);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int sqlite3_reset(IntPtr stmt);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int sqlite3_clear_bindings(IntPtr stmt);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int sqlite3_column_count(IntPtr stmt);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int sqlite3_column_type(IntPtr stmt, int index);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern IntPtr sqlite3_column_text(IntPtr stmt, int index);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int sqlite3_column_bytes(IntPtr stmt, int index);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int sqlite3_finalize(IntPtr stmt);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern IntPtr sqlite3_errmsg(IntPtr db);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int sqlite3_changes(IntPtr db);
+
+        private const int SqliteOk = 0;
+        private const int SqliteRow = 100;
+        private const int SqliteDone = 101;
+        private const int SqliteNull = 5;
+
+        public SqliteDb(string path)
+        {
+            int flags = 0x00000002 | 0x00000004 | 0x00010000; // READWRITE | CREATE | FULLMUTEX
+            int rc = sqlite3_open_v2(Utf8(path), out db, flags, IntPtr.Zero);
+            if (rc != SqliteOk)
+            {
+                string message = ErrorMessage();
+                if (db != IntPtr.Zero) sqlite3_close(db);
+                db = IntPtr.Zero;
+                throw new InvalidOperationException(
+                    "データベースファイルを開けませんでした: " + path + "\n" + message);
+            }
+            Execute("PRAGMA busy_timeout = 5000", null);
+            Execute("CREATE TABLE IF NOT EXISTS \"_title_databases\" (" +
+                    "\"name\" TEXT PRIMARY KEY, \"table_name\" TEXT NOT NULL UNIQUE, " +
+                    "\"created_at\" TEXT, \"updated_at\" TEXT)", null);
+        }
+
+        private static byte[] Utf8(string text)
+        {
+            return Encoding.UTF8.GetBytes(text + "\0");
+        }
+
+        private string ErrorMessage()
+        {
+            if (db == IntPtr.Zero) return "(no database handle)";
+            IntPtr ptr = sqlite3_errmsg(db);
+            if (ptr == IntPtr.Zero) return "(unknown error)";
+            int length = 0;
+            while (Marshal.ReadByte(ptr, length) != 0) length++;
+            byte[] bytes = new byte[length];
+            Marshal.Copy(ptr, bytes, 0, length);
+            return Encoding.UTF8.GetString(bytes);
+        }
+
+        private void Check(int rc, string sql)
+        {
+            if (rc != SqliteOk && rc != SqliteRow && rc != SqliteDone)
+                throw new InvalidOperationException("SQLiteエラー: " + ErrorMessage() + "\nSQL: " + sql);
+        }
+
+        private IntPtr Prepare(string sql)
+        {
+            IntPtr stmt;
+            byte[] sqlBytes = Encoding.UTF8.GetBytes(sql);
+            int rc = sqlite3_prepare_v2(db, sqlBytes, sqlBytes.Length, out stmt, IntPtr.Zero);
+            Check(rc, sql);
+            if (stmt == IntPtr.Zero)
+                throw new InvalidOperationException("空のSQLです: " + sql);
+            return stmt;
+        }
+
+        private void Bind(IntPtr stmt, string[] parameters, string sql)
+        {
+            if (parameters == null) return;
+            for (int i = 0; i < parameters.Length; i++)
+            {
+                int rc;
+                if (parameters[i] == null)
+                {
+                    rc = sqlite3_bind_null(stmt, i + 1);
+                }
+                else
+                {
+                    // Append a NUL so even an empty string has a non-null
+                    // pointer; the byte count excludes it.
+                    byte[] bytes = Encoding.UTF8.GetBytes(parameters[i] + "\0");
+                    // SQLITE_TRANSIENT is (void*)-1: SQLite copies the text.
+                    rc = sqlite3_bind_text(stmt, i + 1, bytes, bytes.Length - 1, new IntPtr(-1));
+                }
+                Check(rc, sql);
+            }
+        }
+
+        public List<string[]> Query(string sql, string[] parameters)
+        {
+            IntPtr stmt = Prepare(sql);
+            try
+            {
+                Bind(stmt, parameters, sql);
+                List<string[]> rows = new List<string[]>();
+                while (true)
+                {
+                    int rc = sqlite3_step(stmt);
+                    if (rc == SqliteDone) break;
+                    Check(rc, sql);
+                    int count = sqlite3_column_count(stmt);
+                    string[] row = new string[count];
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (sqlite3_column_type(stmt, i) == SqliteNull)
+                        {
+                            row[i] = "";
+                        }
+                        else
+                        {
+                            IntPtr ptr = sqlite3_column_text(stmt, i);
+                            int length = sqlite3_column_bytes(stmt, i);
+                            if (ptr == IntPtr.Zero || length <= 0)
+                            {
+                                row[i] = "";
+                            }
+                            else
+                            {
+                                byte[] bytes = new byte[length];
+                                Marshal.Copy(ptr, bytes, 0, length);
+                                row[i] = Encoding.UTF8.GetString(bytes);
+                            }
+                        }
+                    }
+                    rows.Add(row);
+                }
+                return rows;
+            }
+            finally
+            {
+                sqlite3_finalize(stmt);
+            }
+        }
+
+        public int Execute(string sql, string[] parameters)
+        {
+            IntPtr stmt = Prepare(sql);
+            try
+            {
+                Bind(stmt, parameters, sql);
+                int rc = sqlite3_step(stmt);
+                if (rc != SqliteDone && rc != SqliteRow) Check(rc, sql);
+                // Drain any result rows (PRAGMA etc.).
+                while (rc == SqliteRow) rc = sqlite3_step(stmt);
+                if (rc != SqliteDone) Check(rc, sql);
+                return sqlite3_changes(db);
+            }
+            finally
+            {
+                sqlite3_finalize(stmt);
+            }
+        }
+
+        public void ExecuteMany(string sql, List<string[]> parameterSets)
+        {
+            IntPtr stmt = Prepare(sql);
+            try
+            {
+                foreach (string[] parameters in parameterSets)
+                {
+                    Bind(stmt, parameters, sql);
+                    int rc = sqlite3_step(stmt);
+                    if (rc != SqliteDone && rc != SqliteRow) Check(rc, sql);
+                    sqlite3_reset(stmt);
+                    sqlite3_clear_bindings(stmt);
+                }
+            }
+            finally
+            {
+                sqlite3_finalize(stmt);
+            }
+        }
+
+        public string QuerySingle(string sql, string[] parameters)
+        {
+            List<string[]> rows = Query(sql, parameters);
+            if (rows.Count == 0 || rows[0].Length == 0) return null;
+            return rows[0][0];
+        }
+
+        public static string QuoteIdent(string name)
+        {
+            return "\"" + name.Replace("\"", "\"\"") + "\"";
+        }
+
+        public void Dispose()
+        {
+            if (db != IntPtr.Zero)
+            {
+                sqlite3_close(db);
+                db = IntPtr.Zero;
+            }
+        }
+    }
+
+    internal sealed class DatabaseInfo
+    {
+        public string Name;
+        public string TableName;
+        public string UpdatedAt;
+        public long Count;
+    }
+
+    internal sealed class RowData
+    {
+        public long Id;
+        public string[] Values;
+    }
+
+    internal sealed class ImportData
+    {
+        public string Name;
+        public List<string> Columns = new List<string>();
+        public List<string[]> Rows = new List<string[]>();
+        public bool UseHeader;
+        public int SkippedEmptyLines;
+    }
+
+    internal static class TextImportParser
+    {
+        public const int DelimiterAuto = 0;
+        public const int DelimiterTab = 1;
+        public const int DelimiterComma = 2;
+        public const int DelimiterSemicolon = 3;
+        public const int DelimiterSpace = 4;
+        public const int DelimiterNone = 5;
+
+        public static string ReadFileText(string path)
+        {
+            byte[] bytes = File.ReadAllBytes(path);
+            if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+                return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
+            if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+                return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
+            if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+                return Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
+            try
+            {
+                return new UTF8Encoding(false, true).GetString(bytes);
+            }
+            catch (DecoderFallbackException)
+            {
+                return Encoding.GetEncoding(932).GetString(bytes);
+            }
+        }
+
+        public static List<string> SplitLines(string text)
+        {
+            string normalized = text.Replace("\r\n", "\n").Replace("\r", "\n");
+            List<string> lines = new List<string>(normalized.Split('\n'));
+            while (lines.Count > 0 && lines[lines.Count - 1].Trim().Length == 0)
+                lines.RemoveAt(lines.Count - 1);
+            while (lines.Count > 0 && lines[0].Trim().Length == 0)
+                lines.RemoveAt(0);
+            return lines;
+        }
+
+        public static int DetectDelimiter(List<string> lines)
+        {
+            int tabs = 0, commas = 0, semicolons = 0;
+            int checkedLines = 0;
+            foreach (string line in lines)
+            {
+                if (line.Trim().Length == 0) continue;
+                foreach (char c in line)
+                {
+                    if (c == '\t') tabs++;
+                    else if (c == ',') commas++;
+                    else if (c == ';') semicolons++;
+                }
+                checkedLines++;
+                if (checkedLines >= 20) break;
+            }
+            if (tabs == 0 && commas == 0 && semicolons == 0) return DelimiterNone;
+            if (tabs >= commas && tabs >= semicolons) return DelimiterTab;
+            if (commas >= semicolons) return DelimiterComma;
+            return DelimiterSemicolon;
+        }
+
+        public static string[] ParseLine(string line, int delimiter)
+        {
+            if (delimiter == DelimiterTab)
+            {
+                string[] parts = line.Split('\t');
+                for (int i = 0; i < parts.Length; i++) parts[i] = parts[i].Trim();
+                return parts;
+            }
+            if (delimiter == DelimiterComma) return ParseCsvLine(line, ',');
+            if (delimiter == DelimiterSemicolon) return ParseCsvLine(line, ';');
+            if (delimiter == DelimiterSpace)
+            {
+                string trimmed = line.Trim();
+                int i = 0;
+                while (i < trimmed.Length && !char.IsWhiteSpace(trimmed[i])) i++;
+                if (i >= trimmed.Length) return new string[] { trimmed };
+                string first = trimmed.Substring(0, i);
+                string rest = trimmed.Substring(i).Trim();
+                return new string[] { first, rest };
+            }
+            return new string[] { line.Trim() };
+        }
+
+        private static string[] ParseCsvLine(string line, char separator)
+        {
+            List<string> fields = new List<string>();
+            StringBuilder current = new StringBuilder();
+            bool inQuotes = false;
+            for (int i = 0; i < line.Length; i++)
+            {
+                char c = line[i];
+                if (inQuotes)
+                {
+                    if (c == '"')
+                    {
+                        if (i + 1 < line.Length && line[i + 1] == '"')
+                        {
+                            current.Append('"');
+                            i++;
+                        }
+                        else
+                        {
+                            inQuotes = false;
+                        }
+                    }
+                    else
+                    {
+                        current.Append(c);
+                    }
+                }
+                else if (c == '"' && current.ToString().Trim().Length == 0)
+                {
+                    inQuotes = true;
+                    current.Length = 0;
+                }
+                else if (c == separator)
+                {
+                    fields.Add(current.ToString().Trim());
+                    current.Length = 0;
+                }
+                else
+                {
+                    current.Append(c);
+                }
+            }
+            fields.Add(current.ToString().Trim());
+            return fields.ToArray();
+        }
+
+        public static List<string> NormalizeColumns(IList<string> raw, int width)
+        {
+            List<string> columns = new List<string>();
+            HashSet<string> used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < width; i++)
+            {
+                string name = (raw != null && i < raw.Count) ? raw[i].Trim() : "";
+                if (name.Length == 0) name = "項目" + (i + 1).ToString(CultureInfo.InvariantCulture);
+                if (string.Equals(name, "rowid", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, "oid", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, "_rowid_", StringComparison.OrdinalIgnoreCase))
+                    name = name + "_項目";
+                string candidate = name;
+                int suffix = 2;
+                while (used.Contains(candidate))
+                {
+                    candidate = name + " (" + suffix.ToString(CultureInfo.InvariantCulture) + ")";
+                    suffix++;
+                }
+                used.Add(candidate);
+                columns.Add(candidate);
+            }
+            return columns;
+        }
+
+        // Line 1 is the database name (or is dropped when useFirstLineAsName is
+        // false and a manual name is given). Line 2 is the header when
+        // useHeader is true, otherwise it is the first data row.
+        public static ImportData Parse(string text, bool useFirstLineAsName,
+            string manualName, bool useHeader, int delimiterChoice)
+        {
+            List<string> lines = SplitLines(text);
+            if (lines.Count == 0)
+                throw new InvalidOperationException("取り込む内容がありません。");
+
+            ImportData data = new ImportData();
+            data.UseHeader = useHeader;
+            data.Name = useFirstLineAsName ? lines[0].Trim() : (manualName ?? "").Trim();
+            if (data.Name.Length == 0)
+                throw new InvalidOperationException("データベース名を入力してください。");
+
+            List<string> rest = lines.GetRange(1, lines.Count - 1);
+            int delimiter = delimiterChoice == DelimiterAuto
+                ? DetectDelimiter(rest) : delimiterChoice;
+
+            List<string> rawColumns = new List<string>();
+            List<string> dataLines = rest;
+            if (useHeader && rest.Count > 0)
+            {
+                rawColumns = new List<string>(ParseLine(rest[0], delimiter));
+                dataLines = rest.GetRange(1, rest.Count - 1);
+            }
+
+            List<string[]> rows = new List<string[]>();
+            int width = rawColumns.Count;
+            foreach (string line in dataLines)
+            {
+                if (line.Trim().Length == 0)
+                {
+                    data.SkippedEmptyLines++;
+                    continue;
+                }
+                string[] fields = ParseLine(line, delimiter);
+                if (fields.Length > width) width = fields.Length;
+                rows.Add(fields);
+            }
+            if (width == 0) width = 1;
+
+            data.Columns = NormalizeColumns(rawColumns, width);
+            foreach (string[] fields in rows)
+            {
+                string[] padded = new string[width];
+                for (int i = 0; i < width; i++)
+                    padded[i] = i < fields.Length ? fields[i] : "";
+                data.Rows.Add(padded);
+            }
+            return data;
+        }
+    }
+
+    internal sealed class MainForm : Form
+    {
+        private readonly SqliteDb db;
+        private readonly string dbPath;
+        private readonly string[] startupFiles;
+        private bool startupImportDone;
+
+        private ListView databaseList;
+        private DataGridView grid;
+        private TextBox searchBox;
+        private ComboBox targetCombo;
+        private Label countLabel;
+        private Label statusLabel;
+        private Button addRowButton;
+        private Button editRowButton;
+        private Button deleteRowButton;
+        private Button renameButton;
+        private Button deleteDatabaseButton;
+        private Button exportButton;
+        private Timer searchTimer;
+
+        private DatabaseInfo current;
+        private List<string> currentColumns = new List<string>();
+        private List<RowData> displayedRows = new List<RowData>();
+        private int sortColumn = -1;
+        private bool sortAscending = true;
+
+        public MainForm(string[] args)
+        {
+            startupFiles = args ?? new string[0];
+            dbPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
+                "title-database.sqlite3");
+            db = new SqliteDb(dbPath);
+            Logger.Write("Started. Database: " + dbPath);
+            BuildUi();
+            RefreshDatabases(null);
+        }
+
+        private Button MakeButton(string text, EventHandler handler)
+        {
+            Button button = new Button();
+            button.Text = text;
+            button.AutoSize = true;
+            button.Margin = new Padding(3);
+            button.Click += handler;
+            return button;
+        }
+
+        private void BuildUi()
+        {
+            Text = "タイトルデータベース " + Program.Version;
+            Icon = SystemIcons.Application;
+            Width = 1120;
+            Height = 720;
+            MinimumSize = new Size(820, 520);
+            StartPosition = FormStartPosition.CenterScreen;
+            Font = new Font("Yu Gothic UI", 9.5f);
+            AllowDrop = true;
+            DragEnter += OnDragEnter;
+            DragDrop += OnDragDrop;
+            KeyPreview = true;
+            KeyDown += OnFormKeyDown;
+            Shown += OnShown;
+            FormClosed += delegate { db.Dispose(); };
+
+            FlowLayoutPanel toolbar = new FlowLayoutPanel();
+            toolbar.Dock = DockStyle.Top;
+            toolbar.AutoSize = true;
+            toolbar.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            toolbar.Padding = new Padding(4);
+            toolbar.WrapContents = true;
+            toolbar.Controls.Add(MakeButton("ファイルを取り込む", delegate { ImportFromFiles(); }));
+            toolbar.Controls.Add(MakeButton("貼り付けて取り込む", delegate { ImportFromPaste(); }));
+            toolbar.Controls.Add(MakeButton("新規データベース", delegate { CreateDatabase(); }));
+            addRowButton = MakeButton("行を追加", delegate { AddRow(); });
+            editRowButton = MakeButton("行を編集", delegate { EditRow(); });
+            deleteRowButton = MakeButton("行を削除", delegate { DeleteRow(); });
+            renameButton = MakeButton("名前を変更", delegate { RenameDatabase(); });
+            deleteDatabaseButton = MakeButton("データベースを削除", delegate { DeleteDatabase(); });
+            exportButton = MakeButton("CSV書き出し", delegate { ExportCsv(); });
+            toolbar.Controls.Add(addRowButton);
+            toolbar.Controls.Add(editRowButton);
+            toolbar.Controls.Add(deleteRowButton);
+            toolbar.Controls.Add(renameButton);
+            toolbar.Controls.Add(deleteDatabaseButton);
+            toolbar.Controls.Add(exportButton);
+            toolbar.Controls.Add(MakeButton("使い方", delegate { ShowHelp(); }));
+            Controls.Add(toolbar);
+
+            statusLabel = new Label();
+            statusLabel.Dock = DockStyle.Bottom;
+            statusLabel.Height = 24;
+            statusLabel.Padding = new Padding(6, 4, 6, 0);
+            statusLabel.Text = dbPath;
+            Controls.Add(statusLabel);
+
+            SplitContainer split = new SplitContainer();
+            split.Size = new Size(1100, 640);
+            split.Dock = DockStyle.Fill;
+            split.Orientation = Orientation.Vertical;
+            split.SplitterDistance = 270;
+            split.Panel1MinSize = 180;
+            split.Panel2MinSize = 420;
+            Controls.Add(split);
+            split.BringToFront();
+
+            Label listLabel = new Label();
+            listLabel.Text = "データベース";
+            listLabel.Dock = DockStyle.Top;
+            listLabel.Height = 24;
+            listLabel.Padding = new Padding(6, 4, 0, 0);
+            split.Panel1.Controls.Add(listLabel);
+
+            databaseList = new ListView();
+            databaseList.Dock = DockStyle.Fill;
+            databaseList.View = View.Details;
+            databaseList.FullRowSelect = true;
+            databaseList.MultiSelect = false;
+            databaseList.HideSelection = false;
+            databaseList.Columns.Add("名前", 185);
+            databaseList.Columns.Add("件数", 60, HorizontalAlignment.Right);
+            databaseList.SelectedIndexChanged += delegate
+            {
+                if (databaseList.SelectedItems.Count > 0)
+                {
+                    current = (DatabaseInfo)databaseList.SelectedItems[0].Tag;
+                    sortColumn = -1;
+                    LoadCurrent();
+                }
+            };
+            split.Panel1.Controls.Add(databaseList);
+            databaseList.BringToFront();
+
+            TableLayoutPanel right = new TableLayoutPanel();
+            right.Dock = DockStyle.Fill;
+            right.ColumnCount = 1;
+            right.RowCount = 2;
+            right.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+            right.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            split.Panel2.Controls.Add(right);
+
+            FlowLayoutPanel searchPanel = new FlowLayoutPanel();
+            searchPanel.Dock = DockStyle.Fill;
+            searchPanel.Padding = new Padding(4);
+            searchPanel.WrapContents = false;
+            Label searchLabel = new Label();
+            searchLabel.Text = "検索";
+            searchLabel.AutoSize = true;
+            searchLabel.Margin = new Padding(3, 7, 3, 3);
+            searchPanel.Controls.Add(searchLabel);
+            searchBox = new TextBox();
+            searchBox.Width = 300;
+            searchBox.Margin = new Padding(3, 4, 3, 3);
+            searchBox.TextChanged += delegate
+            {
+                searchTimer.Stop();
+                searchTimer.Start();
+            };
+            searchPanel.Controls.Add(searchBox);
+            targetCombo = new ComboBox();
+            targetCombo.Width = 160;
+            targetCombo.DropDownStyle = ComboBoxStyle.DropDownList;
+            targetCombo.Margin = new Padding(3, 4, 3, 3);
+            targetCombo.Items.Add("全項目");
+            targetCombo.SelectedIndex = 0;
+            targetCombo.SelectedIndexChanged += delegate { SearchAndDisplay(); };
+            searchPanel.Controls.Add(targetCombo);
+            searchPanel.Controls.Add(MakeButton("クリア", delegate
+            {
+                searchBox.Text = "";
+                SearchAndDisplay();
+            }));
+            countLabel = new Label();
+            countLabel.AutoSize = true;
+            countLabel.Margin = new Padding(10, 7, 3, 3);
+            searchPanel.Controls.Add(countLabel);
+            right.Controls.Add(searchPanel, 0, 0);
+
+            grid = new DataGridView();
+            grid.Dock = DockStyle.Fill;
+            grid.ReadOnly = true;
+            grid.AllowUserToAddRows = false;
+            grid.AllowUserToDeleteRows = false;
+            grid.AllowUserToResizeRows = false;
+            grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            grid.MultiSelect = false;
+            grid.RowHeadersVisible = false;
+            grid.AutoGenerateColumns = false;
+            grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize;
+            grid.CellDoubleClick += delegate { EditRow(); };
+            grid.ColumnHeaderMouseClick += OnColumnHeaderClick;
+            grid.KeyDown += OnGridKeyDown;
+            grid.AllowDrop = true;
+            grid.DragEnter += OnDragEnter;
+            grid.DragDrop += OnDragDrop;
+            right.Controls.Add(grid, 0, 1);
+
+            searchTimer = new Timer();
+            searchTimer.Interval = 300;
+            searchTimer.Tick += delegate
+            {
+                searchTimer.Stop();
+                SearchAndDisplay();
+            };
+
+            UpdateButtons();
+        }
+
+        private void OnShown(object sender, EventArgs e)
+        {
+            if (startupImportDone) return;
+            startupImportDone = true;
+            foreach (string path in startupFiles)
+            {
+                if (File.Exists(path)) ImportFromFile(path);
+            }
+        }
+
+        private void OnFormKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Control && e.KeyCode == Keys.F)
+            {
+                searchBox.Focus();
+                searchBox.SelectAll();
+                e.SuppressKeyPress = true;
+            }
+            else if (e.Control && e.KeyCode == Keys.O)
+            {
+                ImportFromFiles();
+                e.SuppressKeyPress = true;
+            }
+        }
+
+        private void OnGridKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Delete)
+            {
+                DeleteRow();
+                e.SuppressKeyPress = true;
+            }
+            else if (e.KeyCode == Keys.Enter)
+            {
+                EditRow();
+                e.SuppressKeyPress = true;
+            }
+        }
+
+        private void OnDragEnter(object sender, DragEventArgs e)
+        {
+            if (e.Data.GetDataPresent(DataFormats.FileDrop))
+                e.Effect = DragDropEffects.Copy;
+        }
+
+        private void OnDragDrop(object sender, DragEventArgs e)
+        {
+            string[] files = e.Data.GetData(DataFormats.FileDrop) as string[];
+            if (files == null) return;
+            foreach (string path in files)
+            {
+                if (File.Exists(path)) ImportFromFile(path);
+            }
+        }
+
+        private void UpdateButtons()
+        {
+            bool hasDatabase = current != null;
+            bool hasRow = hasDatabase && grid.SelectedRows.Count > 0;
+            addRowButton.Enabled = hasDatabase;
+            editRowButton.Enabled = hasRow;
+            deleteRowButton.Enabled = hasRow;
+            renameButton.Enabled = hasDatabase;
+            deleteDatabaseButton.Enabled = hasDatabase;
+            exportButton.Enabled = hasDatabase;
+            searchBox.Enabled = hasDatabase;
+            targetCombo.Enabled = hasDatabase;
+        }
+
+        private List<DatabaseInfo> LoadDatabaseInfos()
+        {
+            List<DatabaseInfo> infos = new List<DatabaseInfo>();
+            List<string[]> rows = db.Query(
+                "SELECT \"name\", \"table_name\", \"updated_at\" FROM \"_title_databases\" ORDER BY \"name\"",
+                null);
+            foreach (string[] row in rows)
+            {
+                DatabaseInfo info = new DatabaseInfo();
+                info.Name = row[0];
+                info.TableName = row[1];
+                info.UpdatedAt = row[2];
+                try
+                {
+                    string count = db.QuerySingle(
+                        "SELECT COUNT(*) FROM " + SqliteDb.QuoteIdent(info.TableName), null);
+                    long.TryParse(count, out info.Count);
+                }
+                catch
+                {
+                    info.Count = 0;
+                }
+                infos.Add(info);
+            }
+            return infos;
+        }
+
+        private void RefreshDatabases(string selectName)
+        {
+            List<DatabaseInfo> infos = LoadDatabaseInfos();
+            databaseList.BeginUpdate();
+            databaseList.Items.Clear();
+            DatabaseInfo toSelect = null;
+            foreach (DatabaseInfo info in infos)
+            {
+                ListViewItem item = new ListViewItem(info.Name);
+                item.SubItems.Add(info.Count.ToString("N0", CultureInfo.CurrentCulture));
+                item.Tag = info;
+                databaseList.Items.Add(item);
+                if (selectName != null &&
+                    string.Equals(info.Name, selectName, StringComparison.OrdinalIgnoreCase))
+                    toSelect = info;
+            }
+            databaseList.EndUpdate();
+
+            if (toSelect == null && infos.Count > 0)
+            {
+                if (current != null)
+                {
+                    foreach (DatabaseInfo info in infos)
+                    {
+                        if (string.Equals(info.Name, current.Name,
+                                StringComparison.OrdinalIgnoreCase))
+                            toSelect = info;
+                    }
+                }
+                if (toSelect == null) toSelect = infos[0];
+            }
+
+            current = toSelect;
+            if (toSelect != null)
+            {
+                foreach (ListViewItem item in databaseList.Items)
+                {
+                    if (item.Tag == toSelect)
+                    {
+                        item.Selected = true;
+                        item.EnsureVisible();
+                        break;
+                    }
+                }
+            }
+            LoadCurrent();
+        }
+
+        private List<string> GetColumns(string tableName)
+        {
+            List<string> columns = new List<string>();
+            List<string[]> rows = db.Query(
+                "PRAGMA table_info(" + SqliteDb.QuoteIdent(tableName) + ")", null);
+            foreach (string[] row in rows)
+            {
+                if (row.Length > 1) columns.Add(row[1]);
+            }
+            return columns;
+        }
+
+        private void LoadCurrent()
+        {
+            if (current == null)
+            {
+                currentColumns = new List<string>();
+                displayedRows = new List<RowData>();
+                grid.Columns.Clear();
+                grid.Rows.Clear();
+                countLabel.Text = "データベースがありません";
+                statusLabel.Text = dbPath;
+                UpdateButtons();
+                return;
+            }
+            currentColumns = GetColumns(current.TableName);
+            string selectedTarget = targetCombo.SelectedItem as string;
+            targetCombo.Items.Clear();
+            targetCombo.Items.Add("全項目");
+            foreach (string column in currentColumns) targetCombo.Items.Add(column);
+            int index = selectedTarget == null ? 0 : targetCombo.Items.IndexOf(selectedTarget);
+            targetCombo.SelectedIndex = index >= 0 ? index : 0;
+            SearchAndDisplay();
+        }
+
+        private static string EscapeLike(string term)
+        {
+            return term.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+        }
+
+        private void SearchAndDisplay()
+        {
+            if (current == null || currentColumns.Count == 0)
+            {
+                if (current != null)
+                {
+                    countLabel.Text = "項目がありません";
+                    statusLabel.Text = current.Name + " / " + dbPath;
+                }
+                UpdateButtons();
+                return;
+            }
+
+            string[] terms = searchBox.Text.Split(
+                new char[] { ' ', '\t', '　' }, StringSplitOptions.RemoveEmptyEntries);
+            int targetIndex = targetCombo.SelectedIndex - 1;
+
+            StringBuilder sql = new StringBuilder();
+            sql.Append("SELECT rowid");
+            foreach (string column in currentColumns)
+                sql.Append(", ").Append(SqliteDb.QuoteIdent(column));
+            sql.Append(" FROM ").Append(SqliteDb.QuoteIdent(current.TableName));
+
+            List<string> parameters = new List<string>();
+            List<string> conditions = new List<string>();
+            foreach (string term in terms)
+            {
+                string pattern = "%" + EscapeLike(term) + "%";
+                if (targetIndex >= 0 && targetIndex < currentColumns.Count)
+                {
+                    conditions.Add(SqliteDb.QuoteIdent(currentColumns[targetIndex]) +
+                        " LIKE ? ESCAPE '\\'");
+                    parameters.Add(pattern);
+                }
+                else
+                {
+                    List<string> parts = new List<string>();
+                    foreach (string column in currentColumns)
+                    {
+                        parts.Add(SqliteDb.QuoteIdent(column) + " LIKE ? ESCAPE '\\'");
+                        parameters.Add(pattern);
+                    }
+                    conditions.Add("(" + string.Join(" OR ", parts.ToArray()) + ")");
+                }
+            }
+            if (conditions.Count > 0)
+                sql.Append(" WHERE ").Append(string.Join(" AND ", conditions.ToArray()));
+            sql.Append(" ORDER BY rowid");
+
+            List<string[]> rows;
+            try
+            {
+                rows = db.Query(sql.ToString(), parameters.ToArray());
+            }
+            catch (Exception ex)
+            {
+                Logger.Write("Search failed: " + ex);
+                MessageBox.Show("検索に失敗しました。\n\n" + ex.Message,
+                    "タイトルデータベース", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            displayedRows = new List<RowData>();
+            foreach (string[] row in rows)
+            {
+                RowData data = new RowData();
+                long.TryParse(row[0], out data.Id);
+                data.Values = new string[currentColumns.Count];
+                for (int i = 0; i < currentColumns.Count; i++)
+                    data.Values[i] = i + 1 < row.Length ? row[i + 1] : "";
+                displayedRows.Add(data);
+            }
+
+            if (sortColumn >= 0 && sortColumn < currentColumns.Count)
+            {
+                int column = sortColumn;
+                bool ascending = sortAscending;
+                displayedRows.Sort(delegate(RowData a, RowData b)
+                {
+                    int result = CompareValues(a.Values[column], b.Values[column]);
+                    return ascending ? result : -result;
+                });
+            }
+
+            PopulateGrid();
+            countLabel.Text = "表示 " + displayedRows.Count.ToString("N0", CultureInfo.CurrentCulture) +
+                "件 / 全" + current.Count.ToString("N0", CultureInfo.CurrentCulture) + "件";
+            statusLabel.Text = current.Name +
+                (string.IsNullOrEmpty(current.UpdatedAt) ? "" : " / 更新 " + current.UpdatedAt) +
+                " / " + dbPath;
+            UpdateButtons();
+        }
+
+        private static int CompareValues(string a, string b)
+        {
+            if (string.IsNullOrEmpty(a) && string.IsNullOrEmpty(b)) return 0;
+            if (string.IsNullOrEmpty(a)) return 1;
+            if (string.IsNullOrEmpty(b)) return -1;
+            double da, dbv;
+            bool na = double.TryParse(a.Replace(",", ""),
+                NumberStyles.Any, CultureInfo.InvariantCulture, out da);
+            bool nb = double.TryParse(b.Replace(",", ""),
+                NumberStyles.Any, CultureInfo.InvariantCulture, out dbv);
+            if (na && nb) return da.CompareTo(dbv);
+            return string.Compare(a, b, CultureInfo.CurrentCulture,
+                CompareOptions.IgnoreCase);
+        }
+
+        private void PopulateGrid()
+        {
+            grid.SuspendLayout();
+            grid.Columns.Clear();
+            grid.Rows.Clear();
+            for (int i = 0; i < currentColumns.Count; i++)
+            {
+                DataGridViewTextBoxColumn column = new DataGridViewTextBoxColumn();
+                column.HeaderText = currentColumns[i];
+                column.Name = "col" + i.ToString(CultureInfo.InvariantCulture);
+                column.SortMode = DataGridViewColumnSortMode.Programmatic;
+                column.Width = EstimateColumnWidth(i);
+                grid.Columns.Add(column);
+                if (i == sortColumn)
+                {
+                    column.HeaderCell.SortGlyphDirection = sortAscending
+                        ? SortOrder.Ascending : SortOrder.Descending;
+                }
+            }
+            foreach (RowData row in displayedRows)
+            {
+                int index = grid.Rows.Add(row.Values);
+                grid.Rows[index].Tag = row;
+            }
+            grid.ResumeLayout();
+            grid.SelectionChanged -= OnGridSelectionChanged;
+            grid.SelectionChanged += OnGridSelectionChanged;
+            UpdateButtons();
+        }
+
+        private void OnGridSelectionChanged(object sender, EventArgs e)
+        {
+            UpdateButtons();
+        }
+
+        private int EstimateColumnWidth(int columnIndex)
+        {
+            int maxLength = currentColumns[columnIndex].Length;
+            int checkedRows = 0;
+            foreach (RowData row in displayedRows)
+            {
+                int length = row.Values[columnIndex].Length;
+                if (length > maxLength) maxLength = length;
+                checkedRows++;
+                if (checkedRows >= 200) break;
+            }
+            int width = 40 + maxLength * 14;
+            if (width < 80) width = 80;
+            if (width > 420) width = 420;
+            return width;
+        }
+
+        private void OnColumnHeaderClick(object sender, DataGridViewCellMouseEventArgs e)
+        {
+            if (e.ColumnIndex < 0) return;
+            if (sortColumn == e.ColumnIndex)
+            {
+                sortAscending = !sortAscending;
+            }
+            else
+            {
+                sortColumn = e.ColumnIndex;
+                sortAscending = true;
+            }
+            SearchAndDisplay();
+        }
+
+        private RowData SelectedRow()
+        {
+            if (grid.SelectedRows.Count == 0) return null;
+            return grid.SelectedRows[0].Tag as RowData;
+        }
+
+        private void ImportFromFiles()
+        {
+            using (OpenFileDialog dialog = new OpenFileDialog())
+            {
+                dialog.Title = "取り込むファイルを選んでください";
+                dialog.Filter = "テキストファイル (*.txt;*.tsv;*.csv)|*.txt;*.tsv;*.csv|すべてのファイル (*.*)|*.*";
+                dialog.Multiselect = true;
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                foreach (string path in dialog.FileNames) ImportFromFile(path);
+            }
+        }
+
+        private void ImportFromFile(string path)
+        {
+            try
+            {
+                string text = TextImportParser.ReadFileText(path);
+                ImportText(text, Path.GetFileName(path),
+                    Path.GetFileNameWithoutExtension(path));
+            }
+            catch (Exception ex)
+            {
+                Logger.Write("Import read failed: " + path + " " + ex);
+                MessageBox.Show("ファイルを読み込めませんでした。\n" + path + "\n\n" + ex.Message,
+                    "タイトルデータベース", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void ImportFromPaste()
+        {
+            using (PasteDialog dialog = new PasteDialog())
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                ImportText(dialog.TextValue, "貼り付け", "");
+            }
+        }
+
+        private void ImportText(string text, string sourceName, string suggestedName)
+        {
+            ImportData data;
+            using (ImportDialog dialog = new ImportDialog(text, sourceName, suggestedName))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                data = dialog.ResultData;
+            }
+
+            DatabaseInfo existing = FindDatabase(data.Name);
+            int mode = 0; // 0=new, 1=append, 2=replace
+            if (existing != null)
+            {
+                using (DuplicateDialog dialog = new DuplicateDialog(existing))
+                {
+                    dialog.ShowDialog(this);
+                    if (dialog.Choice == DuplicateDialog.ChoiceCancel) return;
+                    mode = dialog.Choice == DuplicateDialog.ChoiceAppend ? 1 : 2;
+                }
+                if (mode == 2)
+                {
+                    DialogResult answer = MessageBox.Show(
+                        "「" + existing.Name + "」の既存データ " +
+                        existing.Count.ToString("N0", CultureInfo.CurrentCulture) +
+                        "件を消して、取り込んだ内容に置き換えます。よろしいですか。",
+                        "置き換えの確認", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                    if (answer != DialogResult.Yes) return;
+                }
+            }
+
+            try
+            {
+                ExecuteImport(data, existing, mode);
+            }
+            catch (Exception ex)
+            {
+                Logger.Write("Import failed: " + ex);
+                MessageBox.Show("取り込みに失敗しました。データは変更されていません。\n\n" + ex.Message,
+                    "タイトルデータベース", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            searchBox.Text = "";
+            sortColumn = -1;
+            RefreshDatabases(data.Name);
+            string action = mode == 1 ? "追記" : (mode == 2 ? "置き換え" : "作成");
+            MessageBox.Show("「" + data.Name + "」へ " +
+                data.Rows.Count.ToString("N0", CultureInfo.CurrentCulture) +
+                "件を" + action + "しました。",
+                "取り込み完了", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        private DatabaseInfo FindDatabase(string name)
+        {
+            foreach (DatabaseInfo info in LoadDatabaseInfos())
+            {
+                if (string.Equals(info.Name, name, StringComparison.OrdinalIgnoreCase))
+                    return info;
+            }
+            return null;
+        }
+
+        private string MakeTableName(string databaseName)
+        {
+            string tableName = databaseName.Trim();
+            if (tableName.Length == 0) tableName = "database";
+            if (tableName.StartsWith("sqlite_", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(tableName, "_title_databases", StringComparison.OrdinalIgnoreCase))
+                tableName = "tbl_" + tableName;
+            string candidate = tableName;
+            int suffix = 2;
+            while (true)
+            {
+                string found = db.QuerySingle(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name = ? COLLATE NOCASE",
+                    new string[] { candidate });
+                if (found == null) return candidate;
+                candidate = tableName + "_" + suffix.ToString(CultureInfo.InvariantCulture);
+                suffix++;
+            }
+        }
+
+        private static string NowText()
+        {
+            return DateTime.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+        }
+
+        private void CreateTable(string tableName, List<string> columns)
+        {
+            StringBuilder sql = new StringBuilder();
+            sql.Append("CREATE TABLE ").Append(SqliteDb.QuoteIdent(tableName)).Append(" (");
+            for (int i = 0; i < columns.Count; i++)
+            {
+                if (i > 0) sql.Append(", ");
+                sql.Append(SqliteDb.QuoteIdent(columns[i])).Append(" TEXT");
+            }
+            sql.Append(")");
+            db.Execute(sql.ToString(), null);
+        }
+
+        private void InsertRows(string tableName, List<string> targetColumns,
+            List<string[]> rows, int[] mapping)
+        {
+            if (rows.Count == 0 || targetColumns.Count == 0) return;
+            StringBuilder sql = new StringBuilder();
+            sql.Append("INSERT INTO ").Append(SqliteDb.QuoteIdent(tableName)).Append(" (");
+            for (int i = 0; i < targetColumns.Count; i++)
+            {
+                if (i > 0) sql.Append(", ");
+                sql.Append(SqliteDb.QuoteIdent(targetColumns[i]));
+            }
+            sql.Append(") VALUES (");
+            for (int i = 0; i < targetColumns.Count; i++)
+            {
+                if (i > 0) sql.Append(", ");
+                sql.Append("?");
+            }
+            sql.Append(")");
+
+            List<string[]> parameterSets = new List<string[]>();
+            foreach (string[] row in rows)
+            {
+                string[] parameters = new string[targetColumns.Count];
+                for (int i = 0; i < targetColumns.Count; i++)
+                {
+                    int source = mapping == null ? i : mapping[i];
+                    parameters[i] = source >= 0 && source < row.Length ? row[source] : "";
+                }
+                parameterSets.Add(parameters);
+            }
+            db.ExecuteMany(sql.ToString(), parameterSets);
+        }
+
+        private void ExecuteImport(ImportData data, DatabaseInfo existing, int mode)
+        {
+            db.Execute("BEGIN IMMEDIATE", null);
+            try
+            {
+                if (mode == 1 && existing != null)
+                {
+                    // Append: map by column name when a header was used,
+                    // otherwise by position. Add columns that are missing.
+                    List<string> existingColumns = GetColumns(existing.TableName);
+                    List<string> targetColumns = new List<string>();
+                    List<int> mappingList = new List<int>();
+                    for (int i = 0; i < data.Columns.Count; i++)
+                    {
+                        string columnName;
+                        if (data.UseHeader)
+                        {
+                            columnName = data.Columns[i];
+                        }
+                        else if (i < existingColumns.Count)
+                        {
+                            columnName = existingColumns[i];
+                        }
+                        else
+                        {
+                            columnName = TextImportParser.NormalizeColumns(
+                                new List<string>(existingColumns) { "項目" +
+                                    (i + 1).ToString(CultureInfo.InvariantCulture) },
+                                existingColumns.Count + 1)[existingColumns.Count];
+                        }
+
+                        bool exists = false;
+                        foreach (string c in existingColumns)
+                        {
+                            if (string.Equals(c, columnName,
+                                    StringComparison.OrdinalIgnoreCase))
+                                exists = true;
+                        }
+                        if (!exists)
+                        {
+                            db.Execute("ALTER TABLE " + SqliteDb.QuoteIdent(existing.TableName) +
+                                " ADD COLUMN " + SqliteDb.QuoteIdent(columnName) + " TEXT", null);
+                            existingColumns.Add(columnName);
+                        }
+                        targetColumns.Add(columnName);
+                        mappingList.Add(i);
+                    }
+                    InsertRows(existing.TableName, targetColumns, data.Rows,
+                        mappingList.ToArray());
+                    db.Execute("UPDATE \"_title_databases\" SET \"updated_at\" = ? WHERE \"name\" = ?",
+                        new string[] { NowText(), existing.Name });
+                }
+                else
+                {
+                    if (mode == 2 && existing != null)
+                    {
+                        db.Execute("DROP TABLE IF EXISTS " +
+                            SqliteDb.QuoteIdent(existing.TableName), null);
+                        db.Execute("DELETE FROM \"_title_databases\" WHERE \"name\" = ?",
+                            new string[] { existing.Name });
+                    }
+                    string tableName = MakeTableName(data.Name);
+                    CreateTable(tableName, data.Columns);
+                    db.Execute("INSERT INTO \"_title_databases\" " +
+                        "(\"name\", \"table_name\", \"created_at\", \"updated_at\") VALUES (?, ?, ?, ?)",
+                        new string[] { data.Name, tableName, NowText(), NowText() });
+                    InsertRows(tableName, data.Columns, data.Rows, null);
+                }
+                db.Execute("COMMIT", null);
+            }
+            catch
+            {
+                try { db.Execute("ROLLBACK", null); } catch { }
+                throw;
+            }
+        }
+
+        private void CreateDatabase()
+        {
+            using (NameColumnsDialog dialog = new NameColumnsDialog(true, "", "話数, 題名"))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                if (FindDatabase(dialog.DatabaseName) != null)
+                {
+                    MessageBox.Show("同じ名前のデータベースがすでにあります。",
+                        "タイトルデータベース", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                try
+                {
+                    db.Execute("BEGIN IMMEDIATE", null);
+                    try
+                    {
+                        string tableName = MakeTableName(dialog.DatabaseName);
+                        CreateTable(tableName, dialog.Columns);
+                        db.Execute("INSERT INTO \"_title_databases\" " +
+                            "(\"name\", \"table_name\", \"created_at\", \"updated_at\") VALUES (?, ?, ?, ?)",
+                            new string[] { dialog.DatabaseName, tableName, NowText(), NowText() });
+                        db.Execute("COMMIT", null);
+                    }
+                    catch
+                    {
+                        try { db.Execute("ROLLBACK", null); } catch { }
+                        throw;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Write("Create database failed: " + ex);
+                    MessageBox.Show("作成に失敗しました。\n\n" + ex.Message,
+                        "タイトルデータベース", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                RefreshDatabases(dialog.DatabaseName);
+            }
+        }
+
+        private void RenameDatabase()
+        {
+            if (current == null) return;
+            using (NameColumnsDialog dialog =
+                new NameColumnsDialog(false, current.Name, ""))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                string newName = dialog.DatabaseName;
+                if (string.Equals(newName, current.Name, StringComparison.Ordinal)) return;
+                DatabaseInfo other = FindDatabase(newName);
+                if (other != null &&
+                    !string.Equals(other.Name, current.Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    MessageBox.Show("同じ名前のデータベースがすでにあります。",
+                        "タイトルデータベース", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                try
+                {
+                    db.Execute("BEGIN IMMEDIATE", null);
+                    try
+                    {
+                        string newTable = MakeTableName(newName);
+                        db.Execute("ALTER TABLE " + SqliteDb.QuoteIdent(current.TableName) +
+                            " RENAME TO " + SqliteDb.QuoteIdent(newTable), null);
+                        db.Execute("UPDATE \"_title_databases\" SET \"name\" = ?, " +
+                            "\"table_name\" = ?, \"updated_at\" = ? WHERE \"name\" = ?",
+                            new string[] { newName, newTable, NowText(), current.Name });
+                        db.Execute("COMMIT", null);
+                    }
+                    catch
+                    {
+                        try { db.Execute("ROLLBACK", null); } catch { }
+                        throw;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Write("Rename failed: " + ex);
+                    MessageBox.Show("名前の変更に失敗しました。\n\n" + ex.Message,
+                        "タイトルデータベース", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                RefreshDatabases(newName);
+            }
+        }
+
+        private void DeleteDatabase()
+        {
+            if (current == null) return;
+            DialogResult answer = MessageBox.Show(
+                "「" + current.Name + "」と、その " +
+                current.Count.ToString("N0", CultureInfo.CurrentCulture) +
+                "件のデータを削除します。元に戻せません。よろしいですか。",
+                "データベースの削除", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (answer != DialogResult.Yes) return;
+            try
+            {
+                db.Execute("BEGIN IMMEDIATE", null);
+                try
+                {
+                    db.Execute("DROP TABLE IF EXISTS " +
+                        SqliteDb.QuoteIdent(current.TableName), null);
+                    db.Execute("DELETE FROM \"_title_databases\" WHERE \"name\" = ?",
+                        new string[] { current.Name });
+                    db.Execute("COMMIT", null);
+                }
+                catch
+                {
+                    try { db.Execute("ROLLBACK", null); } catch { }
+                    throw;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Write("Delete database failed: " + ex);
+                MessageBox.Show("削除に失敗しました。\n\n" + ex.Message,
+                    "タイトルデータベース", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            current = null;
+            RefreshDatabases(null);
+        }
+
+        private void AddRow()
+        {
+            if (current == null) return;
+            string[] empty = new string[currentColumns.Count];
+            for (int i = 0; i < empty.Length; i++) empty[i] = "";
+            using (EditRowDialog dialog = new EditRowDialog(currentColumns, empty, true))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                try
+                {
+                    InsertRows(current.TableName, currentColumns,
+                        new List<string[]> { dialog.Values }, null);
+                    TouchCurrent();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Write("Add row failed: " + ex);
+                    MessageBox.Show("追加に失敗しました。\n\n" + ex.Message,
+                        "タイトルデータベース", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                RefreshDatabases(current.Name);
+            }
+        }
+
+        private void EditRow()
+        {
+            RowData row = SelectedRow();
+            if (current == null || row == null) return;
+            using (EditRowDialog dialog =
+                new EditRowDialog(currentColumns, row.Values, false))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                StringBuilder sql = new StringBuilder();
+                sql.Append("UPDATE ").Append(SqliteDb.QuoteIdent(current.TableName))
+                   .Append(" SET ");
+                List<string> parameters = new List<string>();
+                for (int i = 0; i < currentColumns.Count; i++)
+                {
+                    if (i > 0) sql.Append(", ");
+                    sql.Append(SqliteDb.QuoteIdent(currentColumns[i])).Append(" = ?");
+                    parameters.Add(dialog.Values[i]);
+                }
+                sql.Append(" WHERE rowid = ?");
+                parameters.Add(row.Id.ToString(CultureInfo.InvariantCulture));
+                try
+                {
+                    db.Execute(sql.ToString(), parameters.ToArray());
+                    TouchCurrent();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Write("Edit row failed: " + ex);
+                    MessageBox.Show("保存に失敗しました。\n\n" + ex.Message,
+                        "タイトルデータベース", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                RefreshDatabases(current.Name);
+            }
+        }
+
+        private void DeleteRow()
+        {
+            RowData row = SelectedRow();
+            if (current == null || row == null) return;
+            DialogResult answer = MessageBox.Show(
+                "選択した行を削除します。よろしいですか。\n\n" +
+                string.Join(" / ", row.Values),
+                "行の削除", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (answer != DialogResult.Yes) return;
+            try
+            {
+                db.Execute("DELETE FROM " + SqliteDb.QuoteIdent(current.TableName) +
+                    " WHERE rowid = ?",
+                    new string[] { row.Id.ToString(CultureInfo.InvariantCulture) });
+                TouchCurrent();
+            }
+            catch (Exception ex)
+            {
+                Logger.Write("Delete row failed: " + ex);
+                MessageBox.Show("削除に失敗しました。\n\n" + ex.Message,
+                    "タイトルデータベース", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            RefreshDatabases(current.Name);
+        }
+
+        private void TouchCurrent()
+        {
+            db.Execute("UPDATE \"_title_databases\" SET \"updated_at\" = ? WHERE \"name\" = ?",
+                new string[] { NowText(), current.Name });
+        }
+
+        private void ExportCsv()
+        {
+            if (current == null) return;
+            using (SaveFileDialog dialog = new SaveFileDialog())
+            {
+                dialog.Title = "表示中の内容をCSVに書き出します";
+                dialog.Filter = "CSVファイル (*.csv)|*.csv";
+                dialog.FileName = SanitizeFileName(current.Name) + ".csv";
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                try
+                {
+                    StringBuilder sb = new StringBuilder();
+                    sb.Append(CsvLine(currentColumns.ToArray())).Append("\r\n");
+                    foreach (RowData row in displayedRows)
+                        sb.Append(CsvLine(row.Values)).Append("\r\n");
+                    File.WriteAllText(dialog.FileName, sb.ToString(),
+                        new UTF8Encoding(true));
+                    MessageBox.Show("書き出しました。\n" + dialog.FileName,
+                        "CSV書き出し", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Write("Export failed: " + ex);
+                    MessageBox.Show("書き出しに失敗しました。\n\n" + ex.Message,
+                        "タイトルデータベース", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
+        }
+
+        private static string CsvLine(string[] values)
+        {
+            List<string> escaped = new List<string>();
+            foreach (string value in values)
+            {
+                string v = value ?? "";
+                if (v.IndexOfAny(new char[] { ',', '"', '\r', '\n' }) >= 0)
+                    v = "\"" + v.Replace("\"", "\"\"") + "\"";
+                escaped.Add(v);
+            }
+            return string.Join(",", escaped.ToArray());
+        }
+
+        private static string SanitizeFileName(string name)
+        {
+            foreach (char c in Path.GetInvalidFileNameChars())
+                name = name.Replace(c, '_');
+            return name.Trim().Length == 0 ? "title-database" : name.Trim();
+        }
+
+        private void ShowHelp()
+        {
+            MessageBox.Show(
+                "取り込みファイルの形式\n" +
+                "1行目: データベース名\n" +
+                "2行目: 項目名 (話数、題名など)\n" +
+                "3行目以降: データ\n\n" +
+                "取り込むときに、1行目をデータベース名にするか、" +
+                "2行目を項目名にするかを確認します。" +
+                "同じ名前のデータベースがある場合は、追記か置き換えかを確認します。\n\n" +
+                "検索は空白区切りで複数語のAND検索になります。" +
+                "列見出しのクリックで並べ替え、行のダブルクリックで編集できます。\n\n" +
+                "データは title-database.sqlite3 に保存されます。" +
+                "バックアップは、アプリを閉じてこのファイルをコピーしてください。",
+                "使い方", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+    }
+
+    internal sealed class ImportDialog : Form
+    {
+        private readonly string text;
+        private CheckBox useFirstLineCheck;
+        private TextBox nameBox;
+        private CheckBox useHeaderCheck;
+        private ComboBox delimiterCombo;
+        private DataGridView preview;
+        private Label infoLabel;
+        private Button okButton;
+
+        public ImportData ResultData { get; private set; }
+
+        public ImportDialog(string text, string sourceName, string suggestedName)
+        {
+            this.text = text;
+            Text = "取り込みの確認";
+            Width = 780;
+            Height = 580;
+            MinimumSize = new Size(620, 460);
+            StartPosition = FormStartPosition.CenterParent;
+            Font = new Font("Yu Gothic UI", 9.5f);
+            ShowInTaskbar = false;
+
+            TableLayoutPanel layout = new TableLayoutPanel();
+            layout.Dock = DockStyle.Fill;
+            layout.ColumnCount = 1;
+            layout.RowCount = 4;
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 118));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
+            layout.Padding = new Padding(10);
+            Controls.Add(layout);
+
+            Label sourceLabel = new Label();
+            sourceLabel.Text = "取り込み元: " + sourceName;
+            sourceLabel.Dock = DockStyle.Fill;
+            layout.Controls.Add(sourceLabel, 0, 0);
+
+            TableLayoutPanel options = new TableLayoutPanel();
+            options.Dock = DockStyle.Fill;
+            options.ColumnCount = 2;
+            options.RowCount = 3;
+            options.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55));
+            options.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45));
+            layout.Controls.Add(options, 0, 1);
+
+            useFirstLineCheck = new CheckBox();
+            useFirstLineCheck.Text = "1行目をデータベース名にする";
+            useFirstLineCheck.Checked = true;
+            useFirstLineCheck.AutoSize = true;
+            useFirstLineCheck.CheckedChanged += delegate { UpdatePreview(); };
+            options.Controls.Add(useFirstLineCheck, 0, 0);
+
+            nameBox = new TextBox();
+            nameBox.Dock = DockStyle.Fill;
+            nameBox.Text = suggestedName ?? "";
+            nameBox.TextChanged += delegate { UpdatePreview(); };
+            options.Controls.Add(nameBox, 1, 0);
+
+            useHeaderCheck = new CheckBox();
+            useHeaderCheck.Text = "2行目を項目名にする";
+            useHeaderCheck.Checked = true;
+            useHeaderCheck.AutoSize = true;
+            useHeaderCheck.CheckedChanged += delegate { UpdatePreview(); };
+            options.Controls.Add(useHeaderCheck, 0, 1);
+
+            Label headerNote = new Label();
+            headerNote.Text = "外すと2行目もデータとして取り込みます";
+            headerNote.AutoSize = true;
+            options.Controls.Add(headerNote, 1, 1);
+
+            Label delimiterLabel = new Label();
+            delimiterLabel.Text = "区切り文字";
+            delimiterLabel.AutoSize = true;
+            options.Controls.Add(delimiterLabel, 0, 2);
+
+            delimiterCombo = new ComboBox();
+            delimiterCombo.Dock = DockStyle.Fill;
+            delimiterCombo.DropDownStyle = ComboBoxStyle.DropDownList;
+            delimiterCombo.Items.AddRange(new object[]
+            {
+                "自動判定", "タブ", "カンマ", "セミコロン",
+                "空白 (最初の空白で分割)", "区切らない"
+            });
+            delimiterCombo.SelectedIndex = 0;
+            delimiterCombo.SelectedIndexChanged += delegate { UpdatePreview(); };
+            options.Controls.Add(delimiterCombo, 1, 2);
+
+            preview = new DataGridView();
+            preview.Dock = DockStyle.Fill;
+            preview.ReadOnly = true;
+            preview.AllowUserToAddRows = false;
+            preview.AllowUserToDeleteRows = false;
+            preview.RowHeadersVisible = false;
+            preview.AutoGenerateColumns = false;
+            layout.Controls.Add(preview, 0, 2);
+
+            FlowLayoutPanel bottom = new FlowLayoutPanel();
+            bottom.Dock = DockStyle.Fill;
+            bottom.FlowDirection = FlowDirection.RightToLeft;
+            infoLabel = new Label();
+            infoLabel.AutoSize = true;
+            infoLabel.Margin = new Padding(3, 9, 12, 3);
+            okButton = new Button();
+            okButton.Text = "取り込む";
+            okButton.Width = 110;
+            okButton.Height = 32;
+            okButton.Click += OnOk;
+            Button cancelButton = new Button();
+            cancelButton.Text = "中止";
+            cancelButton.Width = 90;
+            cancelButton.Height = 32;
+            cancelButton.DialogResult = DialogResult.Cancel;
+            bottom.Controls.Add(okButton);
+            bottom.Controls.Add(cancelButton);
+            bottom.Controls.Add(infoLabel);
+            layout.Controls.Add(bottom, 0, 3);
+            CancelButton = cancelButton;
+
+            UpdatePreview();
+        }
+
+        private void UpdatePreview()
+        {
+            nameBox.Enabled = !useFirstLineCheck.Checked;
+            preview.Columns.Clear();
+            preview.Rows.Clear();
+            try
+            {
+                ImportData data = TextImportParser.Parse(text,
+                    useFirstLineCheck.Checked, nameBox.Text,
+                    useHeaderCheck.Checked, delimiterCombo.SelectedIndex);
+                ResultData = data;
+                foreach (string column in data.Columns)
+                {
+                    DataGridViewTextBoxColumn col = new DataGridViewTextBoxColumn();
+                    col.HeaderText = column;
+                    col.Width = 150;
+                    col.SortMode = DataGridViewColumnSortMode.NotSortable;
+                    preview.Columns.Add(col);
+                }
+                int shown = 0;
+                foreach (string[] row in data.Rows)
+                {
+                    if (shown >= 10) break;
+                    preview.Rows.Add(row);
+                    shown++;
+                }
+                infoLabel.ForeColor = SystemColors.ControlText;
+                infoLabel.Text = "「" + data.Name + "」へ " +
+                    data.Rows.Count.ToString("N0", CultureInfo.CurrentCulture) + "件" +
+                    (data.SkippedEmptyLines > 0
+                        ? " (空行" + data.SkippedEmptyLines + "行を除外)" : "");
+                okButton.Enabled = true;
+            }
+            catch (Exception ex)
+            {
+                ResultData = null;
+                infoLabel.ForeColor = Color.DarkRed;
+                infoLabel.Text = ex.Message;
+                okButton.Enabled = false;
+            }
+        }
+
+        private void OnOk(object sender, EventArgs e)
+        {
+            UpdatePreview();
+            if (ResultData == null) return;
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+    }
+
+    internal sealed class PasteDialog : Form
+    {
+        private TextBox textBox;
+        public string TextValue { get { return textBox.Text; } }
+
+        public PasteDialog()
+        {
+            Text = "貼り付けて取り込む";
+            Width = 720;
+            Height = 520;
+            StartPosition = FormStartPosition.CenterParent;
+            Font = new Font("Yu Gothic UI", 9.5f);
+            ShowInTaskbar = false;
+
+            Label label = new Label();
+            label.Text = "1行目にデータベース名、2行目に項目名、3行目以降にデータを貼り付けてください。";
+            label.Dock = DockStyle.Top;
+            label.Height = 28;
+            label.Padding = new Padding(8, 6, 8, 0);
+            Controls.Add(label);
+
+            textBox = new TextBox();
+            textBox.Multiline = true;
+            textBox.ScrollBars = ScrollBars.Both;
+            textBox.AcceptsReturn = true;
+            textBox.AcceptsTab = true;
+            textBox.WordWrap = false;
+            textBox.Dock = DockStyle.Fill;
+            Controls.Add(textBox);
+            textBox.BringToFront();
+
+            FlowLayoutPanel bottom = new FlowLayoutPanel();
+            bottom.Dock = DockStyle.Bottom;
+            bottom.Height = 48;
+            bottom.FlowDirection = FlowDirection.RightToLeft;
+            bottom.Padding = new Padding(6);
+            Button okButton = new Button();
+            okButton.Text = "次へ";
+            okButton.Width = 100;
+            okButton.Height = 32;
+            okButton.Click += delegate
+            {
+                if (textBox.Text.Trim().Length == 0)
+                {
+                    MessageBox.Show("貼り付ける内容がありません。",
+                        "貼り付けて取り込む", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                DialogResult = DialogResult.OK;
+                Close();
+            };
+            Button cancelButton = new Button();
+            cancelButton.Text = "中止";
+            cancelButton.Width = 90;
+            cancelButton.Height = 32;
+            cancelButton.DialogResult = DialogResult.Cancel;
+            bottom.Controls.Add(okButton);
+            bottom.Controls.Add(cancelButton);
+            Controls.Add(bottom);
+            CancelButton = cancelButton;
+        }
+    }
+
+    internal sealed class EditRowDialog : Form
+    {
+        private readonly List<TextBox> boxes = new List<TextBox>();
+        public string[] Values
+        {
+            get
+            {
+                string[] values = new string[boxes.Count];
+                for (int i = 0; i < boxes.Count; i++) values[i] = boxes[i].Text;
+                return values;
+            }
+        }
+
+        public EditRowDialog(List<string> columns, string[] values, bool isNew)
+        {
+            Text = isNew ? "行を追加" : "行を編集";
+            Width = 560;
+            Height = Math.Min(640, 150 + columns.Count * 38);
+            MinimumSize = new Size(420, 240);
+            StartPosition = FormStartPosition.CenterParent;
+            Font = new Font("Yu Gothic UI", 9.5f);
+            ShowInTaskbar = false;
+
+            TableLayoutPanel layout = new TableLayoutPanel();
+            layout.Dock = DockStyle.Fill;
+            layout.ColumnCount = 2;
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150));
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            layout.Padding = new Padding(10);
+            layout.AutoScroll = true;
+            Controls.Add(layout);
+
+            for (int i = 0; i < columns.Count; i++)
+            {
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+                Label label = new Label();
+                label.Text = columns[i];
+                label.Dock = DockStyle.Fill;
+                label.Padding = new Padding(0, 6, 6, 0);
+                layout.Controls.Add(label, 0, i);
+                TextBox box = new TextBox();
+                box.Dock = DockStyle.Fill;
+                box.Text = i < values.Length ? values[i] : "";
+                layout.Controls.Add(box, 1, i);
+                boxes.Add(box);
+            }
+
+            FlowLayoutPanel bottom = new FlowLayoutPanel();
+            bottom.Dock = DockStyle.Bottom;
+            bottom.Height = 48;
+            bottom.FlowDirection = FlowDirection.RightToLeft;
+            bottom.Padding = new Padding(6);
+            Button okButton = new Button();
+            okButton.Text = "保存";
+            okButton.Width = 100;
+            okButton.Height = 32;
+            okButton.DialogResult = DialogResult.OK;
+            Button cancelButton = new Button();
+            cancelButton.Text = "中止";
+            cancelButton.Width = 90;
+            cancelButton.Height = 32;
+            cancelButton.DialogResult = DialogResult.Cancel;
+            bottom.Controls.Add(okButton);
+            bottom.Controls.Add(cancelButton);
+            Controls.Add(bottom);
+            AcceptButton = okButton;
+            CancelButton = cancelButton;
+        }
+    }
+
+    internal sealed class NameColumnsDialog : Form
+    {
+        private TextBox nameBox;
+        private TextBox columnsBox;
+
+        public string DatabaseName { get { return nameBox.Text.Trim(); } }
+        public List<string> Columns
+        {
+            get
+            {
+                string[] raw = columnsBox.Text.Split(
+                    new char[] { ',', '\t', ';', '、' },
+                    StringSplitOptions.RemoveEmptyEntries);
+                List<string> list = new List<string>();
+                foreach (string item in raw) list.Add(item.Trim());
+                if (list.Count == 0) list.Add("題名");
+                return TextImportParser.NormalizeColumns(list, list.Count);
+            }
+        }
+
+        public NameColumnsDialog(bool withColumns, string initialName, string initialColumns)
+        {
+            Text = withColumns ? "新規データベース" : "名前を変更";
+            Width = 520;
+            Height = withColumns ? 260 : 200;
+            StartPosition = FormStartPosition.CenterParent;
+            Font = new Font("Yu Gothic UI", 9.5f);
+            ShowInTaskbar = false;
+
+            TableLayoutPanel layout = new TableLayoutPanel();
+            layout.Dock = DockStyle.Fill;
+            layout.ColumnCount = 2;
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 130));
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            layout.Padding = new Padding(10);
+            Controls.Add(layout);
+
+            Label nameLabel = new Label();
+            nameLabel.Text = "データベース名";
+            nameLabel.Dock = DockStyle.Fill;
+            nameLabel.Padding = new Padding(0, 6, 6, 0);
+            layout.Controls.Add(nameLabel, 0, 0);
+            nameBox = new TextBox();
+            nameBox.Dock = DockStyle.Fill;
+            nameBox.Text = initialName ?? "";
+            layout.Controls.Add(nameBox, 1, 0);
+
+            columnsBox = new TextBox();
+            if (withColumns)
+            {
+                Label columnsLabel = new Label();
+                columnsLabel.Text = "項目名";
+                columnsLabel.Dock = DockStyle.Fill;
+                columnsLabel.Padding = new Padding(0, 6, 6, 0);
+                layout.Controls.Add(columnsLabel, 0, 1);
+                columnsBox.Dock = DockStyle.Fill;
+                columnsBox.Text = initialColumns ?? "";
+                layout.Controls.Add(columnsBox, 1, 1);
+                Label note = new Label();
+                note.Text = "カンマ区切りで入力してください。例: 話数, 題名, 放送日";
+                note.AutoSize = true;
+                layout.Controls.Add(note, 1, 2);
+            }
+
+            FlowLayoutPanel bottom = new FlowLayoutPanel();
+            bottom.Dock = DockStyle.Bottom;
+            bottom.Height = 48;
+            bottom.FlowDirection = FlowDirection.RightToLeft;
+            bottom.Padding = new Padding(6);
+            Button okButton = new Button();
+            okButton.Text = "保存";
+            okButton.Width = 100;
+            okButton.Height = 32;
+            okButton.Click += delegate
+            {
+                if (DatabaseName.Length == 0)
+                {
+                    MessageBox.Show("データベース名を入力してください。",
+                        Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                DialogResult = DialogResult.OK;
+                Close();
+            };
+            Button cancelButton = new Button();
+            cancelButton.Text = "中止";
+            cancelButton.Width = 90;
+            cancelButton.Height = 32;
+            cancelButton.DialogResult = DialogResult.Cancel;
+            bottom.Controls.Add(okButton);
+            bottom.Controls.Add(cancelButton);
+            Controls.Add(bottom);
+            CancelButton = cancelButton;
+        }
+    }
+
+    internal sealed class DuplicateDialog : Form
+    {
+        public const int ChoiceCancel = 0;
+        public const int ChoiceAppend = 1;
+        public const int ChoiceReplace = 2;
+        public int Choice { get; private set; }
+
+        public DuplicateDialog(DatabaseInfo existing)
+        {
+            Choice = ChoiceCancel;
+            Text = "同じ名前のデータベースがあります";
+            Width = 560;
+            Height = 230;
+            StartPosition = FormStartPosition.CenterParent;
+            Font = new Font("Yu Gothic UI", 9.5f);
+            ShowInTaskbar = false;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+
+            Label label = new Label();
+            label.Text = "「" + existing.Name + "」はすでにあります (現在 " +
+                existing.Count.ToString("N0", CultureInfo.CurrentCulture) + "件)。\n" +
+                "取り込んだ内容を追記しますか。";
+            label.Dock = DockStyle.Top;
+            label.Height = 70;
+            label.Padding = new Padding(14, 14, 14, 0);
+            Controls.Add(label);
+
+            FlowLayoutPanel bottom = new FlowLayoutPanel();
+            bottom.Dock = DockStyle.Bottom;
+            bottom.Height = 64;
+            bottom.Padding = new Padding(10);
+            Button appendButton = MakeChoiceButton("追記する", ChoiceAppend);
+            Button replaceButton = MakeChoiceButton("置き換える", ChoiceReplace);
+            Button cancelButton = MakeChoiceButton("中止", ChoiceCancel);
+            bottom.Controls.Add(appendButton);
+            bottom.Controls.Add(replaceButton);
+            bottom.Controls.Add(cancelButton);
+            Controls.Add(bottom);
+            AcceptButton = appendButton;
+            CancelButton = cancelButton;
+        }
+
+        private Button MakeChoiceButton(string text, int choice)
+        {
+            Button button = new Button();
+            button.Text = text;
+            button.Width = 150;
+            button.Height = 38;
+            button.Margin = new Padding(6);
+            button.Click += delegate
+            {
+                Choice = choice;
+                DialogResult = DialogResult.OK;
+                Close();
+            };
+            return button;
+        }
+    }
+}

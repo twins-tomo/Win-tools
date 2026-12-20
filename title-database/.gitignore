@@ -1,0 +1,5 @@
+TitleDatabase.exe
+title-database.sqlite3
+app.log
+compile.log
+.built-version
