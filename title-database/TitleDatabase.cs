@@ -16,14 +16,14 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("Title Database")]
 [assembly: AssemblyCompany("Win-tools")]
 [assembly: AssemblyDescription("Episode and title lists in SQLite, with import, search and display.")]
-[assembly: AssemblyVersion("0.1.1.0")]
-[assembly: AssemblyFileVersion("0.1.1.0")]
+[assembly: AssemblyVersion("0.2.0.0")]
+[assembly: AssemblyFileVersion("0.2.0.0")]
 
 namespace TitleDatabaseApp
 {
     internal static class Program
     {
-        public const string Version = "0.1.1";
+        public const string Version = "0.2.0";
         private static Mutex singleInstance;
 
         [STAThread]
@@ -141,6 +141,27 @@ namespace TitleDatabaseApp
             Execute("CREATE TABLE IF NOT EXISTS \"_title_databases\" (" +
                     "\"name\" TEXT PRIMARY KEY, \"table_name\" TEXT NOT NULL UNIQUE, " +
                     "\"created_at\" TEXT, \"updated_at\" TEXT)", null);
+            Execute("CREATE TABLE IF NOT EXISTS \"_title_folders\" (" +
+                    "\"path\" TEXT PRIMARY KEY, " +
+                    "\"sort_order\" INTEGER NOT NULL DEFAULT 0)", null);
+            EnsureColumn("_title_databases", "folder_path",
+                "TEXT NOT NULL DEFAULT ''");
+            EnsureColumn("_title_databases", "sort_order",
+                "INTEGER NOT NULL DEFAULT 0");
+        }
+
+        private void EnsureColumn(string table, string column, string definition)
+        {
+            List<string[]> rows = Query(
+                "PRAGMA table_info(" + QuoteIdent(table) + ")", null);
+            foreach (string[] row in rows)
+            {
+                if (row.Length > 1 && string.Equals(row[1], column,
+                        StringComparison.OrdinalIgnoreCase))
+                    return;
+            }
+            Execute("ALTER TABLE " + QuoteIdent(table) + " ADD COLUMN " +
+                QuoteIdent(column) + " " + definition, null);
         }
 
         private static byte[] Utf8(string text)
@@ -312,6 +333,14 @@ namespace TitleDatabaseApp
         public string TableName;
         public string UpdatedAt;
         public long Count;
+        public string FolderPath = "";
+        public long SortOrder;
+    }
+
+    internal sealed class FolderInfo
+    {
+        public string Path;
+        public long SortOrder;
     }
 
     internal sealed class RowData
@@ -546,7 +575,12 @@ namespace TitleDatabaseApp
         private readonly string[] startupFiles;
         private bool startupImportDone;
 
-        private ListView databaseList;
+        private TreeView databaseTree;
+        private Button newFolderButton;
+        private Button moveUpButton;
+        private Button moveDownButton;
+        private FolderInfo selectedFolder;
+        private bool refreshingTree;
         private DataGridView grid;
         private TextBox searchBox;
         private ComboBox targetCombo;
@@ -616,8 +650,8 @@ namespace TitleDatabaseApp
             addRowButton = MakeButton("行を追加", delegate { AddRow(); });
             editRowButton = MakeButton("行を編集", delegate { EditRow(); });
             deleteRowButton = MakeButton("行を削除", delegate { DeleteRow(); });
-            renameButton = MakeButton("名前を変更", delegate { RenameDatabase(); });
-            deleteDatabaseButton = MakeButton("データベースを削除", delegate { DeleteDatabase(); });
+            renameButton = MakeButton("名前を変更", delegate { RenameSelected(); });
+            deleteDatabaseButton = MakeButton("削除", delegate { DeleteSelected(); });
             exportButton = MakeButton("CSV書き出し", delegate { ExportCsv(); });
             toolbar.Controls.Add(addRowButton);
             toolbar.Controls.Add(editRowButton);
@@ -652,25 +686,47 @@ namespace TitleDatabaseApp
             listLabel.Padding = new Padding(6, 4, 0, 0);
             split.Panel1.Controls.Add(listLabel);
 
-            databaseList = new ListView();
-            databaseList.Dock = DockStyle.Fill;
-            databaseList.View = View.Details;
-            databaseList.FullRowSelect = true;
-            databaseList.MultiSelect = false;
-            databaseList.HideSelection = false;
-            databaseList.Columns.Add("名前", 185);
-            databaseList.Columns.Add("件数", 60, HorizontalAlignment.Right);
-            databaseList.SelectedIndexChanged += delegate
+            FlowLayoutPanel folderPanel = new FlowLayoutPanel();
+            folderPanel.Dock = DockStyle.Bottom;
+            folderPanel.AutoSize = true;
+            folderPanel.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            folderPanel.Padding = new Padding(4);
+            folderPanel.WrapContents = true;
+            newFolderButton = MakeButton("新規フォルダ", delegate { CreateFolder(); });
+            moveUpButton = MakeButton("上へ", delegate { MoveSelected(-1); });
+            moveDownButton = MakeButton("下へ", delegate { MoveSelected(1); });
+            folderPanel.Controls.Add(newFolderButton);
+            folderPanel.Controls.Add(moveUpButton);
+            folderPanel.Controls.Add(moveDownButton);
+            folderPanel.Controls.Add(MakeButton("フォルダへ移動",
+                delegate { MoveSelectedToFolder(); }));
+            split.Panel1.Controls.Add(folderPanel);
+
+            databaseTree = new TreeView();
+            databaseTree.Dock = DockStyle.Fill;
+            databaseTree.HideSelection = false;
+            databaseTree.AllowDrop = true;
+            databaseTree.AfterSelect += OnTreeAfterSelect;
+            databaseTree.ItemDrag += OnTreeItemDrag;
+            databaseTree.DragEnter += OnTreeDragEnter;
+            databaseTree.DragOver += OnTreeDragOver;
+            databaseTree.DragDrop += OnTreeDragDrop;
+            databaseTree.NodeMouseClick += delegate(object sender, TreeNodeMouseClickEventArgs e)
             {
-                if (databaseList.SelectedItems.Count > 0)
-                {
-                    current = (DatabaseInfo)databaseList.SelectedItems[0].Tag;
-                    sortColumn = -1;
-                    LoadCurrent();
-                }
+                if (e.Button == MouseButtons.Right)
+                    databaseTree.SelectedNode = e.Node;
             };
-            split.Panel1.Controls.Add(databaseList);
-            databaseList.BringToFront();
+            ContextMenuStrip treeMenu = new ContextMenuStrip();
+            treeMenu.Items.Add("新規フォルダ", null, delegate { CreateFolder(); });
+            treeMenu.Items.Add("フォルダへ移動", null, delegate { MoveSelectedToFolder(); });
+            treeMenu.Items.Add("上へ", null, delegate { MoveSelected(-1); });
+            treeMenu.Items.Add("下へ", null, delegate { MoveSelected(1); });
+            treeMenu.Items.Add(new ToolStripSeparator());
+            treeMenu.Items.Add("名前を変更", null, delegate { RenameSelected(); });
+            treeMenu.Items.Add("削除", null, delegate { DeleteSelected(); });
+            databaseTree.ContextMenuStrip = treeMenu;
+            split.Panel1.Controls.Add(databaseTree);
+            databaseTree.BringToFront();
 
             TableLayoutPanel right = new TableLayoutPanel();
             right.Dock = DockStyle.Fill;
@@ -809,8 +865,14 @@ namespace TitleDatabaseApp
             addRowButton.Enabled = hasDatabase;
             editRowButton.Enabled = hasRow;
             deleteRowButton.Enabled = hasRow;
-            renameButton.Enabled = hasDatabase;
-            deleteDatabaseButton.Enabled = hasDatabase;
+            bool hasSelection = databaseTree != null &&
+                databaseTree.SelectedNode != null;
+            renameButton.Enabled = hasSelection;
+            deleteDatabaseButton.Enabled = hasSelection;
+            if (moveUpButton != null) moveUpButton.Enabled = hasSelection;
+            if (moveDownButton != null) moveDownButton.Enabled = hasSelection;
+            if (newFolderButton != null)
+                newFolderButton.Enabled = FolderDepth(TargetFolderPath()) < 5;
             exportButton.Enabled = hasDatabase;
             searchBox.Enabled = hasDatabase;
             targetCombo.Enabled = hasDatabase;
@@ -820,7 +882,9 @@ namespace TitleDatabaseApp
         {
             List<DatabaseInfo> infos = new List<DatabaseInfo>();
             List<string[]> rows = db.Query(
-                "SELECT \"name\", \"table_name\", \"updated_at\" FROM \"_title_databases\" ORDER BY \"name\"",
+                "SELECT \"name\", \"table_name\", \"updated_at\", \"folder_path\", " +
+                "\"sort_order\" FROM \"_title_databases\" " +
+                "ORDER BY \"folder_path\", \"sort_order\", \"name\"",
                 null);
             foreach (string[] row in rows)
             {
@@ -828,6 +892,8 @@ namespace TitleDatabaseApp
                 info.Name = row[0];
                 info.TableName = row[1];
                 info.UpdatedAt = row[2];
+                info.FolderPath = row.Length > 3 && row[3] != null ? row[3] : "";
+                if (row.Length > 4) long.TryParse(row[4], out info.SortOrder);
                 try
                 {
                     string count = db.QuerySingle(
@@ -843,52 +909,633 @@ namespace TitleDatabaseApp
             return infos;
         }
 
+        private List<FolderInfo> LoadFolders()
+        {
+            List<FolderInfo> folders = new List<FolderInfo>();
+            List<string[]> rows = db.Query(
+                "SELECT \"path\", \"sort_order\" FROM \"_title_folders\" " +
+                "ORDER BY \"sort_order\", \"path\"", null);
+            foreach (string[] row in rows)
+            {
+                FolderInfo folder = new FolderInfo();
+                folder.Path = row[0];
+                if (row.Length > 1) long.TryParse(row[1], out folder.SortOrder);
+                folders.Add(folder);
+            }
+            return folders;
+        }
+
+        private static string ParentPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return "";
+            int index = path.LastIndexOf('/');
+            return index < 0 ? "" : path.Substring(0, index);
+        }
+
+        private static string FolderName(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return "";
+            int index = path.LastIndexOf('/');
+            return index < 0 ? path : path.Substring(index + 1);
+        }
+
+        private static int FolderDepth(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return 0;
+            return path.Split('/').Length;
+        }
+
+        private static string JoinPath(string parent, string name)
+        {
+            return string.IsNullOrEmpty(parent) ? name : parent + "/" + name;
+        }
+
+        private string TargetFolderPath()
+        {
+            if (selectedFolder != null) return selectedFolder.Path;
+            if (current != null) return current.FolderPath ?? "";
+            return "";
+        }
+
         private void RefreshDatabases(string selectName)
         {
-            List<DatabaseInfo> infos = LoadDatabaseInfos();
-            databaseList.BeginUpdate();
-            databaseList.Items.Clear();
-            DatabaseInfo toSelect = null;
-            foreach (DatabaseInfo info in infos)
-            {
-                ListViewItem item = new ListViewItem(info.Name);
-                item.SubItems.Add(info.Count.ToString("N0", CultureInfo.CurrentCulture));
-                item.Tag = info;
-                databaseList.Items.Add(item);
-                if (selectName != null &&
-                    string.Equals(info.Name, selectName, StringComparison.OrdinalIgnoreCase))
-                    toSelect = info;
-            }
-            databaseList.EndUpdate();
+            RefreshDatabases(selectName, null);
+        }
 
-            if (toSelect == null && infos.Count > 0)
+        private void RefreshDatabases(string selectName, string selectFolderPath)
+        {
+            HashSet<string> expanded = new HashSet<string>();
+            CollectExpanded(databaseTree.Nodes, expanded);
+            List<FolderInfo> folders = LoadFolders();
+            List<DatabaseInfo> infos = LoadDatabaseInfos();
+
+            refreshingTree = true;
+            try
             {
-                if (current != null)
+                databaseTree.BeginUpdate();
+                databaseTree.Nodes.Clear();
+                Dictionary<string, TreeNode> folderNodes =
+                    new Dictionary<string, TreeNode>();
+                // Parents first, then display order within each parent.
+                folders.Sort(delegate(FolderInfo a, FolderInfo b)
+                {
+                    int depth = FolderDepth(a.Path).CompareTo(FolderDepth(b.Path));
+                    if (depth != 0) return depth;
+                    int order = a.SortOrder.CompareTo(b.SortOrder);
+                    if (order != 0) return order;
+                    return string.Compare(a.Path, b.Path,
+                        StringComparison.CurrentCulture);
+                });
+                foreach (FolderInfo folder in folders)
+                {
+                    TreeNode node = new TreeNode(FolderName(folder.Path));
+                    node.Tag = folder;
+                    node.NodeFont = new Font(Font, FontStyle.Bold);
+                    string parent = ParentPath(folder.Path);
+                    TreeNode parentNode;
+                    if (parent.Length > 0 &&
+                        folderNodes.TryGetValue(parent, out parentNode))
+                        parentNode.Nodes.Add(node);
+                    else
+                        databaseTree.Nodes.Add(node);
+                    folderNodes[folder.Path] = node;
+                    if (expanded.Contains(folder.Path)) node.Expand();
+                }
+                TreeNode toSelect = null;
+                foreach (DatabaseInfo info in infos)
+                {
+                    TreeNode node = new TreeNode(info.Name + " (" +
+                        info.Count.ToString("N0", CultureInfo.CurrentCulture) + ")");
+                    node.Tag = info;
+                    TreeNode parentNode;
+                    if (!string.IsNullOrEmpty(info.FolderPath) &&
+                        folderNodes.TryGetValue(info.FolderPath, out parentNode))
+                        parentNode.Nodes.Add(node);
+                    else
+                        databaseTree.Nodes.Add(node);
+                    if (selectName != null && string.Equals(info.Name, selectName,
+                            StringComparison.OrdinalIgnoreCase))
+                        toSelect = node;
+                }
+                if (toSelect == null && selectFolderPath != null)
+                {
+                    TreeNode folderNode;
+                    if (folderNodes.TryGetValue(selectFolderPath, out folderNode))
+                        toSelect = folderNode;
+                }
+                if (toSelect == null && current != null)
                 {
                     foreach (DatabaseInfo info in infos)
                     {
                         if (string.Equals(info.Name, current.Name,
                                 StringComparison.OrdinalIgnoreCase))
-                            toSelect = info;
+                        {
+                            toSelect = FindNode(databaseTree.Nodes, info);
+                            break;
+                        }
                     }
                 }
-                if (toSelect == null) toSelect = infos[0];
-            }
+                if (toSelect == null && databaseTree.Nodes.Count > 0)
+                    toSelect = databaseTree.Nodes[0];
+                databaseTree.EndUpdate();
 
-            current = toSelect;
-            if (toSelect != null)
-            {
-                foreach (ListViewItem item in databaseList.Items)
+                if (toSelect != null)
                 {
-                    if (item.Tag == toSelect)
+                    TreeNode ancestor = toSelect.Parent;
+                    while (ancestor != null)
                     {
-                        item.Selected = true;
-                        item.EnsureVisible();
-                        break;
+                        ancestor.Expand();
+                        ancestor = ancestor.Parent;
                     }
+                    databaseTree.SelectedNode = toSelect;
+                    toSelect.EnsureVisible();
                 }
             }
-            LoadCurrent();
+            finally
+            {
+                refreshingTree = false;
+            }
+            ApplySelection(databaseTree.SelectedNode);
+        }
+
+        private static void CollectExpanded(TreeNodeCollection nodes,
+            HashSet<string> expanded)
+        {
+            foreach (TreeNode node in nodes)
+            {
+                FolderInfo folder = node.Tag as FolderInfo;
+                if (folder != null && node.IsExpanded) expanded.Add(folder.Path);
+                CollectExpanded(node.Nodes, expanded);
+            }
+        }
+
+        private static TreeNode FindNode(TreeNodeCollection nodes, object tag)
+        {
+            foreach (TreeNode node in nodes)
+            {
+                if (node.Tag == tag) return node;
+                TreeNode found = FindNode(node.Nodes, tag);
+                if (found != null) return found;
+            }
+            return null;
+        }
+
+        private void OnTreeAfterSelect(object sender, TreeViewEventArgs e)
+        {
+            if (!refreshingTree) ApplySelection(e.Node);
+        }
+
+        private void ApplySelection(TreeNode node)
+        {
+            FolderInfo folder = node != null ? node.Tag as FolderInfo : null;
+            DatabaseInfo info = node != null ? node.Tag as DatabaseInfo : null;
+            selectedFolder = folder;
+            if (info != null)
+            {
+                if (current == null || !string.Equals(current.Name, info.Name,
+                        StringComparison.OrdinalIgnoreCase))
+                    sortColumn = -1;
+                current = info;
+                LoadCurrent();
+            }
+            else
+            {
+                UpdateButtons();
+                if (folder != null)
+                    statusLabel.Text = "フォルダ: " + folder.Path + "    " + dbPath;
+                else if (current == null)
+                {
+                    statusLabel.Text = dbPath;
+                    LoadCurrent();
+                }
+            }
+        }
+
+        private void RenameSelected()
+        {
+            if (selectedFolder != null) RenameFolder();
+            else RenameDatabase();
+        }
+
+        private void DeleteSelected()
+        {
+            if (selectedFolder != null) DeleteFolder();
+            else DeleteDatabase();
+        }
+
+        private static bool ValidFolderName(string name)
+        {
+            return !string.IsNullOrEmpty(name) &&
+                name.IndexOf('/') < 0 && name.IndexOf('\\') < 0;
+        }
+
+        private long NextFolderSortOrder(string parent)
+        {
+            long max = -1;
+            foreach (FolderInfo folder in LoadFolders())
+            {
+                if (ParentPath(folder.Path) == parent &&
+                    folder.SortOrder > max)
+                    max = folder.SortOrder;
+            }
+            return max + 1;
+        }
+
+        private long NextDatabaseSortOrder(string folderPath)
+        {
+            string value = db.QuerySingle(
+                "SELECT COALESCE(MAX(\"sort_order\"), -1) FROM \"_title_databases\" " +
+                "WHERE \"folder_path\" = ?",
+                new string[] { folderPath ?? "" });
+            long max;
+            long.TryParse(value, out max);
+            return max + 1;
+        }
+
+        private void CreateFolder()
+        {
+            string parent = TargetFolderPath();
+            if (FolderDepth(parent) >= 5)
+            {
+                MessageBox.Show("フォルダは5階層までです。",
+                    "タイトルデータベース", MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+                return;
+            }
+            using (InputDialog dialog = new InputDialog("新規フォルダ",
+                (parent.Length == 0 ? "一番上に" : "「" + parent + "」の中に") +
+                "作るフォルダ名", ""))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                string name = dialog.Value.Trim();
+                if (!ValidFolderName(name))
+                {
+                    MessageBox.Show("フォルダ名に / と \\ は使えません。",
+                        "タイトルデータベース", MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                    return;
+                }
+                string path = JoinPath(parent, name);
+                if (db.QuerySingle("SELECT \"path\" FROM \"_title_folders\" " +
+                        "WHERE \"path\" = ?", new string[] { path }) != null)
+                {
+                    MessageBox.Show("同じ名前のフォルダがすでにあります。",
+                        "タイトルデータベース", MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                    return;
+                }
+                db.Execute("INSERT INTO \"_title_folders\" " +
+                    "(\"path\", \"sort_order\") VALUES (?, ?)",
+                    new string[] { path,
+                        NextFolderSortOrder(parent).ToString(
+                            CultureInfo.InvariantCulture) });
+                RefreshDatabases(null, path);
+            }
+        }
+
+        private void RenameFolder()
+        {
+            if (selectedFolder == null) return;
+            string oldPath = selectedFolder.Path;
+            using (InputDialog dialog = new InputDialog("フォルダ名の変更",
+                "新しいフォルダ名", FolderName(oldPath)))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                string name = dialog.Value.Trim();
+                if (!ValidFolderName(name))
+                {
+                    MessageBox.Show("フォルダ名に / と \\ は使えません。",
+                        "タイトルデータベース", MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                    return;
+                }
+                string newPath = JoinPath(ParentPath(oldPath), name);
+                if (newPath == oldPath) return;
+                if (db.QuerySingle("SELECT \"path\" FROM \"_title_folders\" " +
+                        "WHERE \"path\" = ?", new string[] { newPath }) != null)
+                {
+                    MessageBox.Show("同じ名前のフォルダがすでにあります。",
+                        "タイトルデータベース", MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                    return;
+                }
+                MoveFolderPath(oldPath, newPath);
+                RefreshDatabases(null, newPath);
+            }
+        }
+
+        private void MoveFolderPath(string oldPath, string newPath)
+        {
+            db.Execute("BEGIN IMMEDIATE", null);
+            try
+            {
+                foreach (FolderInfo folder in LoadFolders())
+                {
+                    if (folder.Path == oldPath ||
+                        folder.Path.StartsWith(oldPath + "/",
+                            StringComparison.Ordinal))
+                    {
+                        db.Execute("UPDATE \"_title_folders\" SET \"path\" = ? " +
+                            "WHERE \"path\" = ?",
+                            new string[] { newPath +
+                                folder.Path.Substring(oldPath.Length),
+                                folder.Path });
+                    }
+                }
+                foreach (DatabaseInfo info in LoadDatabaseInfos())
+                {
+                    if (info.FolderPath == oldPath ||
+                        (info.FolderPath != null &&
+                         info.FolderPath.StartsWith(oldPath + "/",
+                            StringComparison.Ordinal)))
+                    {
+                        db.Execute("UPDATE \"_title_databases\" " +
+                            "SET \"folder_path\" = ? WHERE \"name\" = ?",
+                            new string[] { newPath +
+                                info.FolderPath.Substring(oldPath.Length),
+                                info.Name });
+                    }
+                }
+                db.Execute("COMMIT", null);
+            }
+            catch
+            {
+                try { db.Execute("ROLLBACK", null); } catch { }
+                throw;
+            }
+        }
+
+        private void DeleteFolder()
+        {
+            if (selectedFolder == null) return;
+            string path = selectedFolder.Path;
+            string parent = ParentPath(path);
+            DialogResult answer = MessageBox.Show(
+                "フォルダ「" + path + "」を削除します。中のフォルダと" +
+                "データベースは一つ上の階層へ移ります。よろしいですか。",
+                "フォルダの削除", MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+            if (answer != DialogResult.Yes) return;
+            db.Execute("BEGIN IMMEDIATE", null);
+            try
+            {
+                foreach (FolderInfo folder in LoadFolders())
+                {
+                    if (ParentPath(folder.Path) == path)
+                    {
+                        string moved = JoinPath(parent, FolderName(folder.Path));
+                        db.Execute("UPDATE \"_title_folders\" SET \"path\" = ?, " +
+                            "\"sort_order\" = ? WHERE \"path\" = ?",
+                            new string[] { moved,
+                                NextFolderSortOrder(parent).ToString(
+                                    CultureInfo.InvariantCulture),
+                                folder.Path });
+                        // Descendants of the moved child follow it.
+                        foreach (FolderInfo sub in LoadFolders())
+                        {
+                            if (sub.Path.StartsWith(folder.Path + "/",
+                                    StringComparison.Ordinal))
+                            {
+                                db.Execute("UPDATE \"_title_folders\" " +
+                                    "SET \"path\" = ? WHERE \"path\" = ?",
+                                    new string[] { moved +
+                                        sub.Path.Substring(folder.Path.Length),
+                                        sub.Path });
+                            }
+                        }
+                        foreach (DatabaseInfo info in LoadDatabaseInfos())
+                        {
+                            if (info.FolderPath != null &&
+                                info.FolderPath.StartsWith(folder.Path + "/",
+                                    StringComparison.Ordinal))
+                            {
+                                db.Execute("UPDATE \"_title_databases\" " +
+                                    "SET \"folder_path\" = ? WHERE \"name\" = ?",
+                                    new string[] { moved +
+                                        info.FolderPath.Substring(
+                                            folder.Path.Length),
+                                        info.Name });
+                            }
+                        }
+                    }
+                }
+                foreach (DatabaseInfo info in LoadDatabaseInfos())
+                {
+                    if (info.FolderPath == path)
+                    {
+                        db.Execute("UPDATE \"_title_databases\" " +
+                            "SET \"folder_path\" = ?, \"sort_order\" = ? " +
+                            "WHERE \"name\" = ?",
+                            new string[] { parent,
+                                NextDatabaseSortOrder(parent).ToString(
+                                    CultureInfo.InvariantCulture),
+                                info.Name });
+                    }
+                }
+                db.Execute("DELETE FROM \"_title_folders\" WHERE \"path\" = ?",
+                    new string[] { path });
+                db.Execute("COMMIT", null);
+            }
+            catch
+            {
+                try { db.Execute("ROLLBACK", null); } catch { }
+                throw;
+            }
+            selectedFolder = null;
+            RefreshDatabases(current != null ? current.Name : null,
+                parent.Length > 0 ? parent : null);
+        }
+
+        private void MoveSelected(int delta)
+        {
+            TreeNode node = databaseTree.SelectedNode;
+            if (node == null) return;
+            FolderInfo folder = node.Tag as FolderInfo;
+            DatabaseInfo info = node.Tag as DatabaseInfo;
+            if (folder != null)
+            {
+                string parent = ParentPath(folder.Path);
+                List<FolderInfo> siblings = new List<FolderInfo>();
+                foreach (FolderInfo f in LoadFolders())
+                    if (ParentPath(f.Path) == parent) siblings.Add(f);
+                siblings.Sort(delegate(FolderInfo a, FolderInfo b)
+                {
+                    int order = a.SortOrder.CompareTo(b.SortOrder);
+                    return order != 0 ? order : string.Compare(a.Path, b.Path,
+                        StringComparison.CurrentCulture);
+                });
+                int index = siblings.FindIndex(delegate(FolderInfo f)
+                    { return f.Path == folder.Path; });
+                int target = index + delta;
+                if (index < 0 || target < 0 || target >= siblings.Count) return;
+                FolderInfo swap = siblings[index];
+                siblings[index] = siblings[target];
+                siblings[target] = swap;
+                for (int i = 0; i < siblings.Count; i++)
+                {
+                    db.Execute("UPDATE \"_title_folders\" SET \"sort_order\" = ? " +
+                        "WHERE \"path\" = ?",
+                        new string[] { i.ToString(CultureInfo.InvariantCulture),
+                            siblings[i].Path });
+                }
+                RefreshDatabases(null, folder.Path);
+            }
+            else if (info != null)
+            {
+                List<DatabaseInfo> siblings = new List<DatabaseInfo>();
+                foreach (DatabaseInfo d in LoadDatabaseInfos())
+                    if ((d.FolderPath ?? "") == (info.FolderPath ?? ""))
+                        siblings.Add(d);
+                siblings.Sort(delegate(DatabaseInfo a, DatabaseInfo b)
+                {
+                    int order = a.SortOrder.CompareTo(b.SortOrder);
+                    return order != 0 ? order : string.Compare(a.Name, b.Name,
+                        StringComparison.CurrentCulture);
+                });
+                int index = siblings.FindIndex(delegate(DatabaseInfo d)
+                    { return d.Name == info.Name; });
+                int target = index + delta;
+                if (index < 0 || target < 0 || target >= siblings.Count) return;
+                DatabaseInfo swap = siblings[index];
+                siblings[index] = siblings[target];
+                siblings[target] = swap;
+                for (int i = 0; i < siblings.Count; i++)
+                {
+                    db.Execute("UPDATE \"_title_databases\" " +
+                        "SET \"sort_order\" = ? WHERE \"name\" = ?",
+                        new string[] { i.ToString(CultureInfo.InvariantCulture),
+                            siblings[i].Name });
+                }
+                RefreshDatabases(info.Name);
+            }
+        }
+
+        private void MoveSelectedToFolder()
+        {
+            TreeNode node = databaseTree.SelectedNode;
+            if (node == null) return;
+            FolderInfo folder = node.Tag as FolderInfo;
+            DatabaseInfo info = node.Tag as DatabaseInfo;
+            List<string> paths = new List<string>();
+            foreach (FolderInfo f in LoadFolders())
+            {
+                if (folder != null && (f.Path == folder.Path ||
+                    f.Path.StartsWith(folder.Path + "/",
+                        StringComparison.Ordinal)))
+                    continue;
+                if (folder != null &&
+                    FolderDepth(f.Path) + FolderDepth(folder.Path) -
+                        FolderDepth(ParentPath(folder.Path)) > 5)
+                    continue;
+                paths.Add(f.Path);
+            }
+            paths.Sort(StringComparer.CurrentCulture);
+            string currentPath = folder != null ? ParentPath(folder.Path)
+                : (info != null ? info.FolderPath ?? "" : "");
+            using (FolderPickerDialog dialog =
+                new FolderPickerDialog(paths, currentPath))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                MoveNodeToFolder(node, dialog.SelectedPath);
+            }
+        }
+
+        private void MoveNodeToFolder(TreeNode node, string targetFolder)
+        {
+            FolderInfo folder = node.Tag as FolderInfo;
+            DatabaseInfo info = node.Tag as DatabaseInfo;
+            if (info != null)
+            {
+                if ((info.FolderPath ?? "") == targetFolder) return;
+                db.Execute("UPDATE \"_title_databases\" SET \"folder_path\" = ?, " +
+                    "\"sort_order\" = ? WHERE \"name\" = ?",
+                    new string[] { targetFolder,
+                        NextDatabaseSortOrder(targetFolder).ToString(
+                            CultureInfo.InvariantCulture),
+                        info.Name });
+                RefreshDatabases(info.Name);
+            }
+            else if (folder != null)
+            {
+                if (targetFolder == folder.Path ||
+                    targetFolder.StartsWith(folder.Path + "/",
+                        StringComparison.Ordinal))
+                    return;
+                int subtreeDepth = 0;
+                foreach (FolderInfo f in LoadFolders())
+                {
+                    if (f.Path == folder.Path ||
+                        f.Path.StartsWith(folder.Path + "/",
+                            StringComparison.Ordinal))
+                        subtreeDepth = Math.Max(subtreeDepth,
+                            FolderDepth(f.Path) - FolderDepth(folder.Path) + 1);
+                }
+                if (FolderDepth(targetFolder) + subtreeDepth > 5)
+                {
+                    MessageBox.Show("フォルダは5階層までです。",
+                        "タイトルデータベース", MessageBoxButtons.OK,
+                        MessageBoxIcon.Information);
+                    return;
+                }
+                string newPath = JoinPath(targetFolder, FolderName(folder.Path));
+                if (newPath == folder.Path) return;
+                if (db.QuerySingle("SELECT \"path\" FROM \"_title_folders\" " +
+                        "WHERE \"path\" = ?", new string[] { newPath }) != null)
+                {
+                    MessageBox.Show("移動先に同じ名前のフォルダがあります。",
+                        "タイトルデータベース", MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                    return;
+                }
+                long order = NextFolderSortOrder(targetFolder);
+                MoveFolderPath(folder.Path, newPath);
+                db.Execute("UPDATE \"_title_folders\" SET \"sort_order\" = ? " +
+                    "WHERE \"path\" = ?",
+                    new string[] { order.ToString(CultureInfo.InvariantCulture),
+                        newPath });
+                RefreshDatabases(null, newPath);
+            }
+        }
+
+        private void OnTreeItemDrag(object sender, ItemDragEventArgs e)
+        {
+            TreeNode node = e.Item as TreeNode;
+            if (node == null) return;
+            databaseTree.SelectedNode = node;
+            databaseTree.DoDragDrop(node, DragDropEffects.Move);
+        }
+
+        private void OnTreeDragEnter(object sender, DragEventArgs e)
+        {
+            e.Effect = e.Data.GetDataPresent(typeof(TreeNode))
+                ? DragDropEffects.Move : DragDropEffects.None;
+        }
+
+        private void OnTreeDragOver(object sender, DragEventArgs e)
+        {
+            if (!e.Data.GetDataPresent(typeof(TreeNode)))
+            {
+                e.Effect = DragDropEffects.None;
+                return;
+            }
+            e.Effect = DragDropEffects.Move;
+        }
+
+        private void OnTreeDragDrop(object sender, DragEventArgs e)
+        {
+            TreeNode dragged = e.Data.GetData(typeof(TreeNode)) as TreeNode;
+            if (dragged == null) return;
+            Point point = databaseTree.PointToClient(new Point(e.X, e.Y));
+            TreeNode target = databaseTree.GetNodeAt(point);
+            string targetFolder = "";
+            if (target != null)
+            {
+                FolderInfo folder = target.Tag as FolderInfo;
+                DatabaseInfo info = target.Tag as DatabaseInfo;
+                if (folder != null) targetFolder = folder.Path;
+                else if (info != null) targetFolder = info.FolderPath ?? "";
+            }
+            MoveNodeToFolder(dragged, targetFolder);
         }
 
         private List<string> GetColumns(string tableName)
@@ -1345,9 +1992,17 @@ namespace TitleDatabaseApp
                     }
                     string tableName = MakeTableName(data.Name);
                     CreateTable(tableName, data.Columns);
+                    string folderPath = existing != null
+                        ? existing.FolderPath ?? "" : TargetFolderPath();
+                    long sortOrder = existing != null
+                        ? existing.SortOrder
+                        : NextDatabaseSortOrder(folderPath);
                     db.Execute("INSERT INTO \"_title_databases\" " +
-                        "(\"name\", \"table_name\", \"created_at\", \"updated_at\") VALUES (?, ?, ?, ?)",
-                        new string[] { data.Name, tableName, NowText(), NowText() });
+                        "(\"name\", \"table_name\", \"created_at\", \"updated_at\", " +
+                        "\"folder_path\", \"sort_order\") VALUES (?, ?, ?, ?, ?, ?)",
+                        new string[] { data.Name, tableName, NowText(), NowText(),
+                            folderPath,
+                            sortOrder.ToString(CultureInfo.InvariantCulture) });
                     InsertRows(tableName, data.Columns, data.Rows, null);
                 }
                 db.Execute("COMMIT", null);
@@ -1377,9 +2032,14 @@ namespace TitleDatabaseApp
                     {
                         string tableName = MakeTableName(dialog.DatabaseName);
                         CreateTable(tableName, dialog.Columns);
+                        string folderPath = TargetFolderPath();
                         db.Execute("INSERT INTO \"_title_databases\" " +
-                            "(\"name\", \"table_name\", \"created_at\", \"updated_at\") VALUES (?, ?, ?, ?)",
-                            new string[] { dialog.DatabaseName, tableName, NowText(), NowText() });
+                            "(\"name\", \"table_name\", \"created_at\", \"updated_at\", " +
+                            "\"folder_path\", \"sort_order\") VALUES (?, ?, ?, ?, ?, ?)",
+                            new string[] { dialog.DatabaseName, tableName,
+                                NowText(), NowText(), folderPath,
+                                NextDatabaseSortOrder(folderPath).ToString(
+                                    CultureInfo.InvariantCulture) });
                         db.Execute("COMMIT", null);
                     }
                     catch
@@ -1635,11 +2295,125 @@ namespace TitleDatabaseApp
                 "取り込むときに、1行目をデータベース名にするか、" +
                 "2行目を項目名にするかを確認します。" +
                 "同じ名前のデータベースがある場合は、追記か置き換えかを確認します。\n\n" +
+                "左側ではフォルダを5階層まで作ってデータベースを分けられます。" +
+                "ドラッグや「フォルダへ移動」で移動し、「上へ」「下へ」で" +
+                "表示順を変えられます。フォルダを選んだ状態で取り込むと、" +
+                "そのフォルダに入ります。\n\n" +
                 "検索は空白区切りで複数語のAND検索になります。" +
                 "列見出しのクリックで並べ替え、行のダブルクリックで編集できます。\n\n" +
                 "データは title-database.sqlite3 に保存されます。" +
                 "バックアップは、アプリを閉じてこのファイルをコピーしてください。",
                 "使い方", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+    }
+
+    internal sealed class InputDialog : Form
+    {
+        private readonly TextBox inputBox;
+        public string Value { get { return inputBox.Text; } }
+
+        public InputDialog(string title, string label, string initial)
+        {
+            Text = title;
+            Width = 420;
+            Height = 170;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterParent;
+            Font = new Font("Yu Gothic UI", 9.5f);
+
+            Label caption = new Label();
+            caption.Text = label;
+            caption.Dock = DockStyle.Top;
+            caption.Height = 28;
+            caption.Padding = new Padding(10, 8, 10, 0);
+            Controls.Add(caption);
+
+            inputBox = new TextBox();
+            inputBox.Text = initial ?? "";
+            inputBox.Dock = DockStyle.Top;
+            inputBox.Margin = new Padding(10);
+            Controls.Add(inputBox);
+            inputBox.BringToFront();
+
+            FlowLayoutPanel buttons = new FlowLayoutPanel();
+            buttons.Dock = DockStyle.Bottom;
+            buttons.FlowDirection = FlowDirection.RightToLeft;
+            buttons.Padding = new Padding(6);
+            Button ok = new Button();
+            ok.Text = "OK";
+            ok.DialogResult = DialogResult.OK;
+            Button cancel = new Button();
+            cancel.Text = "キャンセル";
+            cancel.DialogResult = DialogResult.Cancel;
+            buttons.Controls.Add(ok);
+            buttons.Controls.Add(cancel);
+            Controls.Add(buttons);
+            AcceptButton = ok;
+            CancelButton = cancel;
+            Shown += delegate { inputBox.Focus(); inputBox.SelectAll(); };
+        }
+    }
+
+    internal sealed class FolderPickerDialog : Form
+    {
+        private readonly ListBox listBox;
+        private readonly List<string> paths;
+        public string SelectedPath
+        {
+            get
+            {
+                int index = listBox.SelectedIndex;
+                return index <= 0 ? "" : paths[index - 1];
+            }
+        }
+
+        public FolderPickerDialog(List<string> folderPaths, string currentPath)
+        {
+            paths = folderPaths;
+            Text = "フォルダへ移動";
+            Width = 440;
+            Height = 420;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterParent;
+            Font = new Font("Yu Gothic UI", 9.5f);
+
+            listBox = new ListBox();
+            listBox.Dock = DockStyle.Fill;
+            listBox.Items.Add("(一番上)");
+            foreach (string path in paths)
+            {
+                int depth = path.Split('/').Length;
+                listBox.Items.Add(new string(' ', (depth - 1) * 2) + path);
+            }
+            int selected = paths.IndexOf(currentPath ?? "");
+            listBox.SelectedIndex = selected >= 0 ? selected + 1 : 0;
+            listBox.DoubleClick += delegate
+            {
+                DialogResult = DialogResult.OK;
+                Close();
+            };
+            Controls.Add(listBox);
+
+            FlowLayoutPanel buttons = new FlowLayoutPanel();
+            buttons.Dock = DockStyle.Bottom;
+            buttons.FlowDirection = FlowDirection.RightToLeft;
+            buttons.Padding = new Padding(6);
+            Button ok = new Button();
+            ok.Text = "移動";
+            ok.DialogResult = DialogResult.OK;
+            Button cancel = new Button();
+            cancel.Text = "キャンセル";
+            cancel.DialogResult = DialogResult.Cancel;
+            buttons.Controls.Add(ok);
+            buttons.Controls.Add(cancel);
+            Controls.Add(buttons);
+            listBox.BringToFront();
+            AcceptButton = ok;
+            CancelButton = cancel;
         }
     }
 
