@@ -61,7 +61,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.30"
+VERSION = "0.9.31"
 # Database schema version, recorded in PRAGMA user_version.
 # Bump when a release changes the schema in a way older
 # releases cannot safely read; a database newer than this is
@@ -11041,6 +11041,19 @@ hr.settings-sep{border:0;border-top:1px solid #dde2ea;margin:10px 0 2px}
 .memo-rendered blockquote{margin:6px 0;padding:2px 12px;
  border-left:3px solid #c4ccd8;color:#3c4657}
 .memo-rendered table{width:auto}
+.memo-rendered kbd{background:#eef2f8;border:1px solid #c4ccd8;border-bottom-width:2px;
+ border-radius:4px;padding:0 5px;font-family:inherit;font-size:.92em}
+.memo-rendered dt{font-weight:700;margin-top:6px}
+.memo-rendered dd{margin:2px 0 6px 1.2em}
+.memo-rendered details{margin:6px 0}
+.memo-rendered summary{cursor:pointer;font-weight:600}
+.memo-rendered figure{margin:6px 0}
+.memo-cards{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-start;margin:8px 0}
+.memo-cards>.memo-card{flex:1 1 100%;margin-bottom:0}
+.memo-cards>details.memo-empty-card{flex:0 1 auto;max-width:100%;padding:8px 12px}
+.memo-cards>details.memo-empty-card[open]{flex:1 1 100%}
+details.memo-empty-card>summary{cursor:pointer;white-space:nowrap;overflow:hidden;
+ text-overflow:ellipsis;max-width:calc(100vw - 80px)}
 .tag-memo-form textarea,.tag-memo-editor textarea,.tag-group-memo-editor textarea{width:100%;max-width:560px;box-sizing:border-box}
 .tag-memo-editor,.tag-group-memo-editor{margin:6px 0}
 .memo-view{display:block}
@@ -11173,15 +11186,21 @@ def esc(value) -> str:
 # Memo Markdown (small, safe subset; no external library)
 # --------------------------------------------------------------------------
 # Memos are user-typed text shown back in the browser, so raw
-# HTML in a memo must never become live markup: every piece of
-# memo text is escaped, and only the tags generated here are
-# emitted.  Links are limited to http, https, and mailto.
-# Supported: headings, paragraphs and line breaks, bold,
-# italic, strikethrough, inline code, fenced code blocks,
-# block quotes, ordered and unordered lists (nested by
-# indentation, with task checkboxes), tables, horizontal
-# rules, links, and bare http/https URLs.  Images and raw
-# HTML are not supported and show as plain text.
+# HTML in a memo must never become live markup as written:
+# every piece of memo text is escaped, and only tags
+# generated here, plus a fixed allowlist of common HTML tags
+# rebuilt here without their attributes, are emitted.
+# Attributes are dropped except a few safe ones (link href
+# limited to http, https, and mailto, details open, table
+# cell spans and alignment, list numbering, a checkbox input
+# forced disabled, and the like); style, class, id, and
+# event handlers never pass.  Supported Markdown: headings,
+# paragraphs and line breaks, bold, italic, strikethrough,
+# inline code, fenced code blocks, block quotes, ordered
+# and unordered lists (nested by indentation, with task
+# checkboxes), tables, horizontal rules, links, and bare
+# http/https URLs.  Images, scripts, and tags outside the
+# allowlist are not supported and show as plain text.
 
 _MARKDOWN_LINK_RE = re.compile(
     r"\[([^\]\n]+)\]\(\s*"
@@ -11208,6 +11227,161 @@ def _markdown_link_url(url: str) -> str | None:
     return None
 
 
+# Common HTML tags a memo may use in Markdown display.
+# Anything else (script, style, iframe, form controls other
+# than a disabled checkbox, img, and so on) stays visible
+# text.  The tags are rebuilt from scratch in
+# _markdown_tag_html, so no attribute written in the memo
+# reaches the page unless it is listed there as safe.
+_MARKDOWN_INLINE_TAGS = frozenset(
+    "a abbr b bdi bdo br cite code data dfn em i ins del kbd "
+    "mark q rp rt ruby s samp small span strong sub sup time "
+    "u var wbr".split())
+_MARKDOWN_BLOCK_TAGS = frozenset(
+    "address article aside blockquote caption col colgroup dd "
+    "details div dl dt figcaption figure footer h1 h2 h3 h4 "
+    "h5 h6 header hgroup hr li main nav ol p pre section "
+    "summary table tbody td tfoot th thead tr ul".split())
+_MARKDOWN_TAGS = (_MARKDOWN_INLINE_TAGS | _MARKDOWN_BLOCK_TAGS
+                  | {"input"})
+_MARKDOWN_VOID_TAGS = frozenset("br col hr input wbr".split())
+_MARKDOWN_TAG_RE = re.compile(
+    r"<\s*(/?)\s*([A-Za-z][A-Za-z0-9-]*)\b"
+    r"((?:[^>\"']|\"[^\"]*\"|'[^']*')*?)(/?)>")
+_MARKDOWN_ATTR_RE = re.compile(
+    r"([A-Za-z_:][A-Za-z0-9_:.-]*)"
+    r"(?:\s*=\s*(?:\"([^\"]*)\"|'([^']*)'"
+    r"|([^\s\"'`=<>]+)))?")
+_MARKDOWN_AUTOLINK_TAG_RE = re.compile(
+    r"<((?:https?://|mailto:)[^>\s]+)>")
+
+
+def _markdown_tag_attrs(attr_text: str) -> dict:
+    attrs = {}
+    for match in _MARKDOWN_ATTR_RE.finditer(attr_text or ""):
+        name = match.group(1).lower()
+        if name in attrs:
+            continue
+        value = match.group(2)
+        if value is None:
+            value = match.group(3)
+        if value is None:
+            value = match.group(4)
+        attrs[name] = html.unescape(value) \
+            if value is not None else None
+    return attrs
+
+
+def _markdown_attr_int(attrs: dict, name: str,
+                       low: int, high: int) -> str:
+    value = (attrs.get(name) or "").strip()
+    if re.fullmatch(r"-?\d+", value):
+        number = int(value)
+        if low <= number <= high:
+            return f" {name}='{number}'"
+    return ""
+
+
+def _markdown_tag_html(match) -> str | None:
+    """One allowlisted tag rebuilt with safe attributes.
+
+    Returns None for a tag outside the allowlist, which the
+    caller then shows as text.  A closing void tag is
+    dropped, except a closing br, which browsers read as a
+    line break and so becomes one here too."""
+    closing = bool(match.group(1))
+    name = match.group(2).lower()
+    if name not in _MARKDOWN_TAGS:
+        return None
+    if closing:
+        if name in _MARKDOWN_VOID_TAGS:
+            return "<br>" if name == "br" else ""
+        return f"</{name}>"
+    attrs = _markdown_tag_attrs(match.group(3))
+    parts = []
+    if name == "input":
+        # Only a task checkbox, always disabled, so a memo
+        # can show state but never take input.
+        if (attrs.get("type") or "").strip().lower() \
+                != "checkbox":
+            return None
+        parts.append(" type='checkbox' disabled")
+        if "checked" in attrs:
+            parts.append(" checked")
+    elif name == "a":
+        # Entities are already decoded, so a disguised
+        # scheme cannot slip past; whitespace and control
+        # characters go before the scheme is judged.
+        href = re.sub(r"[\x00-\x20\x7f]", "",
+                      attrs.get("href") or "")
+        url = _markdown_link_url(href)
+        if url:
+            parts.append(
+                f" href='{_markdown_esc(url)}'"
+                " rel='noopener noreferrer'")
+        if attrs.get("title"):
+            parts.append(
+                f" title='{_markdown_esc(attrs['title'])}'")
+    elif name in ("blockquote", "q"):
+        cite = re.sub(r"[\x00-\x20\x7f]", "",
+                      attrs.get("cite") or "")
+        url = _markdown_link_url(cite)
+        if url:
+            parts.append(f" cite='{_markdown_esc(url)}'")
+    elif name in ("abbr", "dfn"):
+        if attrs.get("title"):
+            parts.append(
+                f" title='{_markdown_esc(attrs['title'])}'")
+    elif name == "data":
+        if attrs.get("value"):
+            parts.append(
+                f" value='{_markdown_esc(attrs['value'])}'")
+    elif name == "time":
+        datetime = (attrs.get("datetime") or "").strip()
+        if re.fullmatch(r"[\w:+\-. ]+", datetime):
+            parts.append(f" datetime='{esc(datetime)}'")
+    elif name == "details":
+        if "open" in attrs:
+            parts.append(" open")
+    elif name in ("td", "th"):
+        parts.append(_markdown_attr_int(attrs, "colspan", 1, 100))
+        parts.append(_markdown_attr_int(attrs, "rowspan", 1, 100))
+        align = (attrs.get("align") or "").strip().lower()
+        if align in ("left", "right", "center", "justify"):
+            parts.append(f" align='{align}'")
+    elif name in ("col", "colgroup"):
+        parts.append(_markdown_attr_int(attrs, "span", 1, 100))
+    elif name == "ol":
+        parts.append(_markdown_attr_int(
+            attrs, "start", -100000, 100000))
+        if (attrs.get("type") or "").strip() in (
+                "1", "a", "A", "i", "I"):
+            parts.append(
+                f" type='{attrs['type'].strip()}'")
+        if "reversed" in attrs:
+            parts.append(" reversed")
+    elif name == "li":
+        parts.append(_markdown_attr_int(
+            attrs, "value", -100000, 100000))
+    elif name == "code":
+        klass = (attrs.get("class") or "").strip()
+        if re.fullmatch(r"language-[\w+-]+", klass):
+            parts.append(f" class='{esc(klass)}'")
+    return f"<{name}{''.join(parts)}>"
+
+
+def _markdown_block_tag(line: str):
+    """The block tag a line starts with, as (name, closing),
+    or None.  Used to keep HTML blocks out of paragraphs."""
+    match = _MARKDOWN_TAG_RE.match(line.strip())
+    if not match:
+        return None
+    name = match.group(2).lower()
+    if name not in _MARKDOWN_BLOCK_TAGS:
+        return None
+    return name, bool(match.group(1))
+
+
 def _markdown_inline(text: str, allow_links: bool = True) -> str:
     """Inline Markdown to HTML, escaping everything else."""
     parts = []
@@ -11215,6 +11389,30 @@ def _markdown_inline(text: str, allow_links: bool = True) -> str:
     length = len(text)
     while pos < length:
         ch = text[pos]
+        # Allowlisted HTML tags pass, rebuilt without unsafe
+        # attributes; any other tag stays visible text.
+        if ch == "<":
+            autolink = _MARKDOWN_AUTOLINK_TAG_RE.match(text, pos) \
+                if allow_links else None
+            if autolink:
+                url = autolink.group(1)
+                parts.append(
+                    f"<a href='{_markdown_esc(url)}' "
+                    f"rel='noopener noreferrer'>"
+                    f"{_markdown_esc(url)}</a>")
+                pos = autolink.end()
+                continue
+            tag = _MARKDOWN_TAG_RE.match(text, pos)
+            if tag:
+                rendered = _markdown_tag_html(tag)
+                if rendered is not None:
+                    parts.append(rendered)
+                else:
+                    # The whole tag is text, so a URL inside
+                    # it does not become a link either.
+                    parts.append(_markdown_esc(tag.group(0)))
+                pos = tag.end()
+                continue
         # Inline code: content is literal.
         if ch == "`":
             end = text.find("`", pos + 1)
@@ -11363,6 +11561,66 @@ def render_markdown(text: str) -> str:
                 "<pre><code>" + _markdown_esc("\n".join(code))
                 + "</code></pre>")
             continue
+        # HTML block: a line starting with an allowlisted
+        # block tag (details, dl, table, and the like).
+        # Lines are taken until the tags balance or a blank
+        # line ends the block, so Markdown after a blank
+        # line inside details still renders as Markdown and
+        # the closing tag is its own block.  Each line goes
+        # through the inline renderer, which rebuilds the
+        # tags safely and renders Markdown between them.
+        block_tag = _markdown_block_tag(line)
+        if block_tag:
+            name, closing = block_tag
+            if name == "pre" and not closing:
+                # Preformatted text is literal, like a fenced
+                # code block, until the closing tag.
+                first = _MARKDOWN_TAG_RE.match(line.strip())
+                rest = line.strip()[first.end():]
+                pre_lines = []
+                closed = False
+                if "</pre" in rest.lower():
+                    pre_lines.append(
+                        rest[:rest.lower().index("</pre")])
+                    closed = True
+                else:
+                    if rest:
+                        pre_lines.append(rest)
+                    index += 1
+                    while index < total:
+                        current = lines[index]
+                        if "</pre" in current.lower():
+                            pre_lines.append(current[
+                                :current.lower().index("</pre")])
+                            closed = True
+                            break
+                        pre_lines.append(current)
+                        index += 1
+                blocks.append(
+                    "<pre>" + _markdown_esc(
+                        "\n".join(pre_lines)) + "</pre>")
+                if closed:
+                    index += 1
+                continue
+            html_lines = []
+            depth = 0
+            while index < total and lines[index].strip():
+                current = lines[index].strip()
+                html_lines.append(current)
+                for tag_match in _MARKDOWN_TAG_RE.finditer(
+                        current):
+                    tag_name = tag_match.group(2).lower()
+                    if tag_name in _MARKDOWN_BLOCK_TAGS \
+                            and tag_name not in \
+                            _MARKDOWN_VOID_TAGS \
+                            and not tag_match.group(4):
+                        depth += -1 if tag_match.group(1) else 1
+                index += 1
+                if depth <= 0:
+                    break
+            blocks.append("\n".join(
+                _markdown_inline(part) for part in html_lines))
+            continue
         heading = heading_re.match(line)
         if heading:
             level = len(heading.group(1))
@@ -11467,6 +11725,7 @@ def render_markdown(text: str) -> str:
                 and not heading_re.match(lines[index]) \
                 and not rule_re.match(lines[index]) \
                 and not list_re.match(lines[index]) \
+                and not _markdown_block_tag(lines[index]) \
                 and not lines[index].lstrip().startswith(">") \
                 and not lines[index].strip().startswith("```"):
             para.append(lines[index].strip())
@@ -11551,6 +11810,33 @@ def memo_edit_html(memo: str, csrf: str, name: str = "memo",
                or "<div class='memo-rendered memo-plain'>"
                   "メモは空です</div>")
             + "</span></span>")
+
+
+def memo_frame_html(label_html: str, editor_html: str,
+                    memo: str, card: bool = False) -> str:
+    """One tag or group memo frame in a row of frames.
+
+    A memo with text shows in full, as before.  An empty
+    memo collapses to its menu line only, so several empty
+    memos sit side by side instead of stacking tall empty
+    editors; clicking the menu opens it across the full
+    width of the row (the .memo-cards CSS), where it can
+    be written and saved in place like any other."""
+    if clean_text(memo).strip():
+        return (f"<div class='{'card ' if card else ''}"
+                f"memo-card'>{label_html}{editor_html}</div>")
+    return ("<details class='card memo-card memo-empty-card'>"
+            f"<summary>{label_html} "
+            "<span class='small'>メモを書く</span></summary>"
+            f"{editor_html}</details>")
+
+
+def memo_cards_html(frames: str) -> str:
+    """A row of memo frames: empty ones side by side as
+    menus, open or filled ones across the full width."""
+    if not frames:
+        return ""
+    return f"<div class='memo-cards'>{frames}</div>"
 
 
 def tag_memo_editor_html(tag: str, memo: str,
@@ -11666,9 +11952,10 @@ def tag_memo_cards_html(store, selections,
     and its descendant groups, then the memos of the tags
     in the group and its subgroups, so a group memo is
     visible from every tag filed under it.  Empty memos
-    show their editor too, and each memo appears once
-    however many selections cover it.  Every card is
-    editable in place."""
+    collapse to side-by-side menu lines that open across
+    the full width, and each memo appears once however
+    many selections cover it.  Every card is editable in
+    place."""
     groups = store.list_tag_groups()
     members = store.tag_group_members()
     group_ids = []
@@ -11697,21 +11984,21 @@ def tag_memo_cards_html(store, selections,
     cards = ""
     for gid in group_ids:
         label = tag_group_path_text(groups, gid)
-        cards += ("<div class='card'>"
-                  f"<strong>グループ「{esc(label)}」のメモ</strong>"
-                  + tag_group_memo_editor_html(
-                      gid, f"グループ「{label}」",
-                      group_memos.get(gid, ""),
-                      group_flags.get(gid, False), csrf)
-                  + "</div>")
+        memo = group_memos.get(gid, "")
+        cards += memo_frame_html(
+            f"<strong>グループ「{esc(label)}」のメモ</strong>",
+            tag_group_memo_editor_html(
+                gid, f"グループ「{label}」", memo,
+                group_flags.get(gid, False), csrf),
+            memo, card=True)
     for tag in tags:
-        cards += ("<div class='card'>"
-                  f"<strong>タグ「{esc(tag)}」のメモ</strong>"
-                  + tag_memo_editor_html(
-                      tag, memos.get(tag, ""),
-                      flags.get(tag, False), csrf)
-                  + "</div>")
-    return cards
+        memo = memos.get(tag, "")
+        cards += memo_frame_html(
+            f"<strong>タグ「{esc(tag)}」のメモ</strong>",
+            tag_memo_editor_html(
+                tag, memo, flags.get(tag, False), csrf),
+            memo, card=True)
+    return memo_cards_html(cards)
 
 
 def tag_label(tag: str, count: int) -> str:
@@ -15451,9 +15738,10 @@ pollScan();
                 for key, label in CASE_HEADERS.items())
             # Tag memos for the tags on this case and the
             # group memos of every group above those tags,
-            # empty ones included, each editable in place
-            # with its own Markdown switch.  Saving one
-            # does not submit the case form around it.
+            # empty ones included as collapsed side-by-side
+            # menus, each editable in place with its own
+            # Markdown switch.  Saving one does not submit
+            # the case form around it.
             case_tag_groups = store.list_tag_groups()
             case_group_ids = tag_group_ids_for_tags(
                 case_tag_groups, store.tag_group_members(),
@@ -15461,25 +15749,29 @@ pollScan();
             all_group_memos = store.tag_group_memos()
             group_memo_flags = store.tag_group_memo_markdown()
             group_memo_blocks = "".join(
-                "<div><span class='badge'>グループ「"
-                + esc(tag_group_path_text(
-                    case_tag_groups, gid)) + "」</span>"
-                + tag_group_memo_editor_html(
-                    gid,
-                    "グループ「" + tag_group_path_text(
-                        case_tag_groups, gid) + "」",
-                    all_group_memos.get(gid, ""),
-                    group_memo_flags.get(gid, False), app.csrf)
-                + "</div>"
+                memo_frame_html(
+                    "<span class='badge'>グループ「"
+                    + esc(tag_group_path_text(
+                        case_tag_groups, gid)) + "」</span>",
+                    tag_group_memo_editor_html(
+                        gid,
+                        "グループ「" + tag_group_path_text(
+                            case_tag_groups, gid) + "」",
+                        all_group_memos.get(gid, ""),
+                        group_memo_flags.get(gid, False),
+                        app.csrf),
+                    all_group_memos.get(gid, ""))
                 for gid in case_group_ids)
             all_tag_memos = store.tag_memos()
             tag_memo_flags = store.tag_memo_markdown()
             tag_memo_blocks = "".join(
-                f"<div><span class='badge'>{esc(tag)}</span>"
-                + tag_memo_editor_html(
-                    tag, all_tag_memos.get(tag, ""),
-                    tag_memo_flags.get(tag, False), app.csrf)
-                + "</div>"
+                memo_frame_html(
+                    f"<span class='badge'>{esc(tag)}</span>",
+                    tag_memo_editor_html(
+                        tag, all_tag_memos.get(tag, ""),
+                        tag_memo_flags.get(tag, False),
+                        app.csrf),
+                    all_tag_memos.get(tag, ""))
                 for tag in current_tags)
             case_memo_html = memo_edit_html(
                 shown_memo, app.csrf, rows=4, cols=80,
@@ -15488,7 +15780,9 @@ pollScan();
             tag_memo_html = (
                 "<div style='margin-top:8px'>"
                 "タグごとのメモとグループごとのメモ"
-                + group_memo_blocks + tag_memo_blocks + "</div>"
+                + memo_cards_html(
+                    group_memo_blocks + tag_memo_blocks)
+                + "</div>"
                 if group_memo_blocks or tag_memo_blocks else "")
             msg = params.get("msg", "")
             notice = ""
@@ -15773,7 +16067,8 @@ pollScan();
 グループごとにメモも残せます。グループのメモは、そのグループと
 下位グループに入っている全てのタグで表示されます。名前や親を
 変えてもメモはそのまま残り、タグを別のグループへ移すと、移した先の
-グループのメモが表示されるようになります。空のメモでも枠が表示され、
+グループのメモが表示されるようになります。空のメモは折りたたんで
+横並びのメニューだけが表示され、クリックすると横いっぱいに開きます。
 表示されるどの場所からでもその場で編集できます。</p>
 <form method="post" action="/tags/groups/add">
  <input type="hidden" name="csrf" value="{app.csrf}">
@@ -15836,19 +16131,22 @@ pollScan();
                 memo_summary = "メモあり" if memo.strip() \
                     else "メモを書く"
                 # The memos of every group above this tag
-                # show with the tag memo, empty ones
-                # included, editable in place.
-                group_memo_blocks = "".join(
-                    "<div><span class='badge'>グループ「"
-                    + esc(group_path(gid)) + "」</span>"
-                    + tag_group_memo_editor_html(
-                        gid, "グループ「" + group_path(gid) + "」",
-                        group_memos.get(gid, ""),
-                        group_memo_flags.get(gid, False),
-                        app.csrf)
-                    + "</div>"
+                # show with the tag memo, empty ones as
+                # collapsed side-by-side menus, editable in
+                # place.
+                group_memo_blocks = memo_cards_html("".join(
+                    memo_frame_html(
+                        "<span class='badge'>グループ「"
+                        + esc(group_path(gid)) + "」</span>",
+                        tag_group_memo_editor_html(
+                            gid,
+                            "グループ「" + group_path(gid) + "」",
+                            group_memos.get(gid, ""),
+                            group_memo_flags.get(gid, False),
+                            app.csrf),
+                        group_memos.get(gid, ""))
                     for gid in tag_group_ids_for_tags(
-                        tag_groups, tag_group_members, [tag]))
+                        tag_groups, tag_group_members, [tag])))
                 memo_cell = (
                     f"<details><summary>{memo_summary}</summary>"
                     + f"<form method='post' action='/tags/memo' "
