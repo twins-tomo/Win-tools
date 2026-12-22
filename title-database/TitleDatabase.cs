@@ -17,14 +17,14 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("Title Database")]
 [assembly: AssemblyCompany("Win-tools")]
 [assembly: AssemblyDescription("Episode and title lists in SQLite, with import, search and display.")]
-[assembly: AssemblyVersion("0.5.0.0")]
-[assembly: AssemblyFileVersion("0.5.0.0")]
+[assembly: AssemblyVersion("0.6.0.0")]
+[assembly: AssemblyFileVersion("0.6.0.0")]
 
 namespace TitleDatabaseApp
 {
     internal static class Program
     {
-        public const string Version = "0.5.0";
+        public const string Version = "0.6.0";
         private static Mutex singleInstance;
 
         [STAThread]
@@ -140,15 +140,23 @@ namespace TitleDatabaseApp
             }
             Execute("PRAGMA busy_timeout = 5000", null);
             Execute("CREATE TABLE IF NOT EXISTS \"_title_databases\" (" +
-                    "\"name\" TEXT PRIMARY KEY, \"table_name\" TEXT NOT NULL UNIQUE, " +
-                    "\"created_at\" TEXT, \"updated_at\" TEXT)", null);
+                    "\"uuid\" TEXT PRIMARY KEY, \"name\" TEXT NOT NULL, " +
+                    "\"table_name\" TEXT NOT NULL UNIQUE, " +
+                    "\"created_at\" TEXT, \"updated_at\" TEXT, " +
+                    "\"folder_path\" TEXT NOT NULL DEFAULT '', " +
+                    "\"sort_order\" INTEGER NOT NULL DEFAULT 0, " +
+                    "\"edited_at\" TEXT, " +
+                    "\"deleted\" INTEGER NOT NULL DEFAULT 0)", null);
             Execute("CREATE TABLE IF NOT EXISTS \"_title_folders\" (" +
-                    "\"path\" TEXT PRIMARY KEY, " +
-                    "\"sort_order\" INTEGER NOT NULL DEFAULT 0)", null);
+                    "\"uuid\" TEXT PRIMARY KEY, \"path\" TEXT NOT NULL, " +
+                    "\"sort_order\" INTEGER NOT NULL DEFAULT 0, " +
+                    "\"edited_at\" TEXT, " +
+                    "\"deleted\" INTEGER NOT NULL DEFAULT 0)", null);
             EnsureColumn("_title_databases", "folder_path",
                 "TEXT NOT NULL DEFAULT ''");
             EnsureColumn("_title_databases", "sort_order",
                 "INTEGER NOT NULL DEFAULT 0");
+            MigrateStructureTables();
         }
 
         private void EnsureColumn(string table, string column, string definition)
@@ -163,6 +171,99 @@ namespace TitleDatabaseApp
             }
             Execute("ALTER TABLE " + QuoteIdent(table) + " ADD COLUMN " +
                 QuoteIdent(column) + " " + definition, null);
+        }
+
+        private bool HasColumn(string table, string column)
+        {
+            List<string[]> rows = Query(
+                "PRAGMA table_info(" + QuoteIdent(table) + ")", null);
+            foreach (string[] row in rows)
+            {
+                if (row.Length > 1 && string.Equals(row[1], column,
+                        StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        // Databases and folders carry a stable UUID, an edit timestamp and
+        // a deletion flag, so copies edited on different devices can be
+        // merged later. Older files keyed them by name/path; rebuild those
+        // tables once, preserving every row.
+        private void MigrateStructureTables()
+        {
+            if (!HasColumn("_title_databases", "uuid"))
+            {
+                Execute("CREATE TABLE \"_title_databases_new\" (" +
+                    "\"uuid\" TEXT PRIMARY KEY, \"name\" TEXT NOT NULL, " +
+                    "\"table_name\" TEXT NOT NULL UNIQUE, " +
+                    "\"created_at\" TEXT, \"updated_at\" TEXT, " +
+                    "\"folder_path\" TEXT NOT NULL DEFAULT '', " +
+                    "\"sort_order\" INTEGER NOT NULL DEFAULT 0, " +
+                    "\"edited_at\" TEXT, " +
+                    "\"deleted\" INTEGER NOT NULL DEFAULT 0)", null);
+                Execute("INSERT INTO \"_title_databases_new\" " +
+                    "(\"uuid\", \"name\", \"table_name\", \"created_at\", " +
+                    "\"updated_at\", \"folder_path\", \"sort_order\", " +
+                    "\"edited_at\", \"deleted\") " +
+                    "SELECT 'migrating-' || rowid, \"name\", \"table_name\", \"created_at\", " +
+                    "\"updated_at\", \"folder_path\", \"sort_order\", " +
+                    "\"updated_at\", 0 FROM \"_title_databases\"", null);
+                Execute("DROP TABLE \"_title_databases\"", null);
+                Execute("ALTER TABLE \"_title_databases_new\" " +
+                    "RENAME TO \"_title_databases\"", null);
+            }
+            if (!HasColumn("_title_folders", "uuid"))
+            {
+                Execute("CREATE TABLE \"_title_folders_new\" (" +
+                    "\"uuid\" TEXT PRIMARY KEY, \"path\" TEXT NOT NULL, " +
+                    "\"sort_order\" INTEGER NOT NULL DEFAULT 0, " +
+                    "\"edited_at\" TEXT, " +
+                    "\"deleted\" INTEGER NOT NULL DEFAULT 0)", null);
+                Execute("INSERT INTO \"_title_folders_new\" " +
+                    "(\"uuid\", \"path\", \"sort_order\", \"edited_at\", " +
+                    "\"deleted\") SELECT 'migrating-' || rowid, \"path\", \"sort_order\", " +
+                    "NULL, 0 FROM \"_title_folders\"", null);
+                Execute("DROP TABLE \"_title_folders\"", null);
+                Execute("ALTER TABLE \"_title_folders_new\" " +
+                    "RENAME TO \"_title_folders\"", null);
+            }
+            BackfillStructureUuids("_title_databases");
+            BackfillStructureUuids("_title_folders");
+            Execute("CREATE UNIQUE INDEX IF NOT EXISTS " +
+                "\"_title_databases_name_idx\" ON \"_title_databases\" " +
+                "(\"name\") WHERE COALESCE(\"deleted\", 0) = 0", null);
+            Execute("CREATE UNIQUE INDEX IF NOT EXISTS " +
+                "\"_title_folders_path_idx\" ON \"_title_folders\" " +
+                "(\"path\") WHERE COALESCE(\"deleted\", 0) = 0", null);
+            // Any structural change refreshes edited_at, unless the update
+            // sets edited_at itself.
+            Execute("CREATE TRIGGER IF NOT EXISTS " +
+                "\"_title_databases_touch\" AFTER UPDATE ON " +
+                "\"_title_databases\" WHEN NEW.\"edited_at\" IS " +
+                "OLD.\"edited_at\" BEGIN UPDATE \"_title_databases\" " +
+                "SET \"edited_at\" = strftime('%Y-%m-%d %H:%M:%S', " +
+                "'now', 'localtime') WHERE rowid = NEW.rowid; END", null);
+            Execute("CREATE TRIGGER IF NOT EXISTS " +
+                "\"_title_folders_touch\" AFTER UPDATE ON " +
+                "\"_title_folders\" WHEN NEW.\"edited_at\" IS " +
+                "OLD.\"edited_at\" BEGIN UPDATE \"_title_folders\" " +
+                "SET \"edited_at\" = strftime('%Y-%m-%d %H:%M:%S', " +
+                "'now', 'localtime') WHERE rowid = NEW.rowid; END", null);
+        }
+
+        private void BackfillStructureUuids(string table)
+        {
+            List<string[]> rows = Query("SELECT rowid FROM " +
+                QuoteIdent(table) +
+                " WHERE \"uuid\" IS NULL OR \"uuid\" = '' " +
+                "OR \"uuid\" LIKE 'migrating-%'", null);
+            foreach (string[] row in rows)
+            {
+                Execute("UPDATE " + QuoteIdent(table) +
+                    " SET \"uuid\" = ? WHERE rowid = ?",
+                    new string[] { Guid.NewGuid().ToString("D"), row[0] });
+            }
         }
 
         private static byte[] Utf8(string text)
@@ -336,6 +437,8 @@ namespace TitleDatabaseApp
         public long Count;
         public string FolderPath = "";
         public long SortOrder;
+        public string Uuid;
+        public string EditedAt;
     }
 
     internal sealed class SortItem
@@ -353,6 +456,8 @@ namespace TitleDatabaseApp
     {
         public string Path;
         public long SortOrder;
+        public string Uuid;
+        public string EditedAt;
     }
 
     internal sealed class RowData
@@ -973,7 +1078,9 @@ namespace TitleDatabaseApp
             List<DatabaseInfo> infos = new List<DatabaseInfo>();
             List<string[]> rows = db.Query(
                 "SELECT \"name\", \"table_name\", \"updated_at\", \"folder_path\", " +
-                "\"sort_order\" FROM \"_title_databases\" " +
+                "\"sort_order\", \"uuid\", \"edited_at\" " +
+                "FROM \"_title_databases\" " +
+                "WHERE COALESCE(\"deleted\", 0) = 0 " +
                 "ORDER BY \"folder_path\", \"sort_order\", \"name\"",
                 null);
             foreach (string[] row in rows)
@@ -984,6 +1091,8 @@ namespace TitleDatabaseApp
                 info.UpdatedAt = row[2];
                 info.FolderPath = row.Length > 3 && row[3] != null ? row[3] : "";
                 if (row.Length > 4) long.TryParse(row[4], out info.SortOrder);
+                if (row.Length > 5) info.Uuid = row[5];
+                if (row.Length > 6) info.EditedAt = row[6];
                 try
                 {
                     EnsureRecordColumns(info.TableName);
@@ -1005,13 +1114,17 @@ namespace TitleDatabaseApp
         {
             List<FolderInfo> folders = new List<FolderInfo>();
             List<string[]> rows = db.Query(
-                "SELECT \"path\", \"sort_order\" FROM \"_title_folders\" " +
+                "SELECT \"path\", \"sort_order\", \"uuid\", \"edited_at\" " +
+                "FROM \"_title_folders\" " +
+                "WHERE COALESCE(\"deleted\", 0) = 0 " +
                 "ORDER BY \"sort_order\", \"path\"", null);
             foreach (string[] row in rows)
             {
                 FolderInfo folder = new FolderInfo();
                 folder.Path = row[0];
                 if (row.Length > 1) long.TryParse(row[1], out folder.SortOrder);
+                if (row.Length > 2) folder.Uuid = row[2];
+                if (row.Length > 3) folder.EditedAt = row[3];
                 folders.Add(folder);
             }
             return folders;
@@ -1269,7 +1382,7 @@ namespace TitleDatabaseApp
                 }
                 string path = JoinPath(parent, name);
                 if (db.QuerySingle("SELECT \"path\" FROM \"_title_folders\" " +
-                        "WHERE \"path\" = ?", new string[] { path }) != null)
+                        "WHERE \"path\" = ? AND COALESCE(\"deleted\", 0) = 0", new string[] { path }) != null)
                 {
                     MessageBox.Show("同じ名前のフォルダがすでにあります。",
                         "タイトルデータベース", MessageBoxButtons.OK,
@@ -1277,10 +1390,11 @@ namespace TitleDatabaseApp
                     return;
                 }
                 db.Execute("INSERT INTO \"_title_folders\" " +
-                    "(\"path\", \"sort_order\") VALUES (?, ?)",
-                    new string[] { path,
+                    "(\"uuid\", \"path\", \"sort_order\", \"edited_at\", " +
+                    "\"deleted\") VALUES (?, ?, ?, ?, 0)",
+                    new string[] { Guid.NewGuid().ToString("D"), path,
                         NextFolderSortOrder(parent).ToString(
-                            CultureInfo.InvariantCulture) });
+                            CultureInfo.InvariantCulture), NowText() });
                 RefreshDatabases(null, path);
             }
         }
@@ -1304,7 +1418,7 @@ namespace TitleDatabaseApp
                 string newPath = JoinPath(ParentPath(oldPath), name);
                 if (newPath == oldPath) return;
                 if (db.QuerySingle("SELECT \"path\" FROM \"_title_folders\" " +
-                        "WHERE \"path\" = ?", new string[] { newPath }) != null)
+                        "WHERE \"path\" = ? AND COALESCE(\"deleted\", 0) = 0", new string[] { newPath }) != null)
                 {
                     MessageBox.Show("同じ名前のフォルダがすでにあります。",
                         "タイトルデータベース", MessageBoxButtons.OK,
@@ -1328,7 +1442,7 @@ namespace TitleDatabaseApp
                             StringComparison.Ordinal))
                     {
                         db.Execute("UPDATE \"_title_folders\" SET \"path\" = ? " +
-                            "WHERE \"path\" = ?",
+                            "WHERE \"path\" = ? AND COALESCE(\"deleted\", 0) = 0",
                             new string[] { newPath +
                                 folder.Path.Substring(oldPath.Length),
                                 folder.Path });
@@ -1342,7 +1456,7 @@ namespace TitleDatabaseApp
                             StringComparison.Ordinal)))
                     {
                         db.Execute("UPDATE \"_title_databases\" " +
-                            "SET \"folder_path\" = ? WHERE \"name\" = ?",
+                            "SET \"folder_path\" = ? WHERE \"name\" = ? AND COALESCE(\"deleted\", 0) = 0",
                             new string[] { newPath +
                                 info.FolderPath.Substring(oldPath.Length),
                                 info.Name });
@@ -1377,7 +1491,7 @@ namespace TitleDatabaseApp
                     {
                         string moved = JoinPath(parent, FolderName(folder.Path));
                         db.Execute("UPDATE \"_title_folders\" SET \"path\" = ?, " +
-                            "\"sort_order\" = ? WHERE \"path\" = ?",
+                            "\"sort_order\" = ? WHERE \"path\" = ? AND COALESCE(\"deleted\", 0) = 0",
                             new string[] { moved,
                                 NextFolderSortOrder(parent).ToString(
                                     CultureInfo.InvariantCulture),
@@ -1389,7 +1503,7 @@ namespace TitleDatabaseApp
                                     StringComparison.Ordinal))
                             {
                                 db.Execute("UPDATE \"_title_folders\" " +
-                                    "SET \"path\" = ? WHERE \"path\" = ?",
+                                    "SET \"path\" = ? WHERE \"path\" = ? AND COALESCE(\"deleted\", 0) = 0",
                                     new string[] { moved +
                                         sub.Path.Substring(folder.Path.Length),
                                         sub.Path });
@@ -1402,7 +1516,7 @@ namespace TitleDatabaseApp
                                     StringComparison.Ordinal))
                             {
                                 db.Execute("UPDATE \"_title_databases\" " +
-                                    "SET \"folder_path\" = ? WHERE \"name\" = ?",
+                                    "SET \"folder_path\" = ? WHERE \"name\" = ? AND COALESCE(\"deleted\", 0) = 0",
                                     new string[] { moved +
                                         info.FolderPath.Substring(
                                             folder.Path.Length),
@@ -1417,15 +1531,17 @@ namespace TitleDatabaseApp
                     {
                         db.Execute("UPDATE \"_title_databases\" " +
                             "SET \"folder_path\" = ?, \"sort_order\" = ? " +
-                            "WHERE \"name\" = ?",
+                            "WHERE \"name\" = ? AND COALESCE(\"deleted\", 0) = 0",
                             new string[] { parent,
                                 NextDatabaseSortOrder(parent).ToString(
                                     CultureInfo.InvariantCulture),
                                 info.Name });
                     }
                 }
-                db.Execute("DELETE FROM \"_title_folders\" WHERE \"path\" = ?",
-                    new string[] { path });
+                db.Execute("UPDATE \"_title_folders\" SET \"deleted\" = 1, " +
+                    "\"edited_at\" = ? WHERE \"path\" = ? " +
+                    "AND COALESCE(\"deleted\", 0) = 0",
+                    new string[] { NowText(), path });
                 db.Execute("COMMIT", null);
             }
             catch
@@ -1545,7 +1661,7 @@ namespace TitleDatabaseApp
                     if (item.FolderPath != null)
                     {
                         db.Execute("UPDATE \"_title_folders\" " +
-                            "SET \"sort_order\" = ? WHERE \"path\" = ?",
+                            "SET \"sort_order\" = ? WHERE \"path\" = ? AND COALESCE(\"deleted\", 0) = 0",
                             new string[] { folderOrder.ToString(
                                 CultureInfo.InvariantCulture), item.FolderPath });
                         folderOrder++;
@@ -1553,7 +1669,7 @@ namespace TitleDatabaseApp
                     else
                     {
                         db.Execute("UPDATE \"_title_databases\" " +
-                            "SET \"sort_order\" = ? WHERE \"name\" = ?",
+                            "SET \"sort_order\" = ? WHERE \"name\" = ? AND COALESCE(\"deleted\", 0) = 0",
                             new string[] { databaseOrder.ToString(
                                 CultureInfo.InvariantCulture), item.DatabaseName });
                         databaseOrder++;
@@ -1633,7 +1749,7 @@ namespace TitleDatabaseApp
                 for (int i = 0; i < order.Count; i++)
                 {
                     db.Execute("UPDATE \"_title_folders\" SET \"sort_order\" = ? " +
-                        "WHERE \"path\" = ?",
+                        "WHERE \"path\" = ? AND COALESCE(\"deleted\", 0) = 0",
                         new string[] { i.ToString(CultureInfo.InvariantCulture),
                             order[i] });
                 }
@@ -1655,7 +1771,7 @@ namespace TitleDatabaseApp
                 for (int i = 0; i < order.Count; i++)
                 {
                     db.Execute("UPDATE \"_title_databases\" " +
-                        "SET \"sort_order\" = ? WHERE \"name\" = ?",
+                        "SET \"sort_order\" = ? WHERE \"name\" = ? AND COALESCE(\"deleted\", 0) = 0",
                         new string[] { i.ToString(CultureInfo.InvariantCulture),
                             order[i] });
                 }
@@ -1775,7 +1891,7 @@ namespace TitleDatabaseApp
             {
                 if ((info.FolderPath ?? "") == targetFolder) return;
                 db.Execute("UPDATE \"_title_databases\" SET \"folder_path\" = ?, " +
-                    "\"sort_order\" = ? WHERE \"name\" = ?",
+                    "\"sort_order\" = ? WHERE \"name\" = ? AND COALESCE(\"deleted\", 0) = 0",
                     new string[] { targetFolder,
                         NextDatabaseSortOrder(targetFolder).ToString(
                             CultureInfo.InvariantCulture),
@@ -1807,7 +1923,7 @@ namespace TitleDatabaseApp
                 string newPath = JoinPath(targetFolder, FolderName(folder.Path));
                 if (newPath == folder.Path) return;
                 if (db.QuerySingle("SELECT \"path\" FROM \"_title_folders\" " +
-                        "WHERE \"path\" = ?", new string[] { newPath }) != null)
+                        "WHERE \"path\" = ? AND COALESCE(\"deleted\", 0) = 0", new string[] { newPath }) != null)
                 {
                     MessageBox.Show("移動先に同じ名前のフォルダがあります。",
                         "タイトルデータベース", MessageBoxButtons.OK,
@@ -1817,7 +1933,7 @@ namespace TitleDatabaseApp
                 long order = NextFolderSortOrder(targetFolder);
                 MoveFolderPath(folder.Path, newPath);
                 db.Execute("UPDATE \"_title_folders\" SET \"sort_order\" = ? " +
-                    "WHERE \"path\" = ?",
+                    "WHERE \"path\" = ? AND COALESCE(\"deleted\", 0) = 0",
                     new string[] { order.ToString(CultureInfo.InvariantCulture),
                         newPath });
                 if (refresh) RefreshDatabases(null, newPath);
@@ -2329,13 +2445,14 @@ namespace TitleDatabaseApp
                 string parent = current;
                 current = JoinPath(current, part);
                 if (db.QuerySingle("SELECT \"path\" FROM \"_title_folders\" " +
-                        "WHERE \"path\" = ?", new string[] { current }) == null)
+                        "WHERE \"path\" = ? AND COALESCE(\"deleted\", 0) = 0", new string[] { current }) == null)
                 {
                     db.Execute("INSERT INTO \"_title_folders\" " +
-                        "(\"path\", \"sort_order\") VALUES (?, ?)",
-                        new string[] { current,
+                        "(\"uuid\", \"path\", \"sort_order\", \"edited_at\", " +
+                        "\"deleted\") VALUES (?, ?, ?, ?, 0)",
+                        new string[] { Guid.NewGuid().ToString("D"), current,
                             NextFolderSortOrder(parent).ToString(
-                                CultureInfo.InvariantCulture) });
+                                CultureInfo.InvariantCulture), NowText() });
                 }
             }
         }
@@ -2646,7 +2763,7 @@ namespace TitleDatabaseApp
                     if (folderOverride != null)
                     {
                         db.Execute("UPDATE \"_title_databases\" SET \"updated_at\" = ?, " +
-                            "\"folder_path\" = ?, \"sort_order\" = ? WHERE \"name\" = ?",
+                            "\"folder_path\" = ?, \"sort_order\" = ? WHERE \"name\" = ? AND COALESCE(\"deleted\", 0) = 0",
                             new string[] { NowText(), folderOverride,
                                 NextDatabaseSortOrder(folderOverride).ToString(
                                     CultureInfo.InvariantCulture),
@@ -2654,7 +2771,7 @@ namespace TitleDatabaseApp
                     }
                     else
                     {
-                        db.Execute("UPDATE \"_title_databases\" SET \"updated_at\" = ? WHERE \"name\" = ?",
+                        db.Execute("UPDATE \"_title_databases\" SET \"updated_at\" = ? WHERE \"name\" = ? AND COALESCE(\"deleted\", 0) = 0",
                             new string[] { NowText(), existing.Name });
                     }
                 }
@@ -2662,10 +2779,14 @@ namespace TitleDatabaseApp
                 {
                     if (mode == 2 && existing != null)
                     {
-                        db.Execute("DROP TABLE IF EXISTS " +
-                            SqliteDb.QuoteIdent(existing.TableName), null);
-                        db.Execute("DELETE FROM \"_title_databases\" WHERE \"name\" = ?",
-                            new string[] { existing.Name });
+                        // Keep the old database as a deletion record (its
+                        // table stays until optimize) so a later merge
+                        // knows it was replaced, not merely missing.
+                        db.Execute("UPDATE \"_title_databases\" " +
+                            "SET \"deleted\" = 1, \"edited_at\" = ? " +
+                            "WHERE \"name\" = ? " +
+                            "AND COALESCE(\"deleted\", 0) = 0",
+                            new string[] { NowText(), existing.Name });
                     }
                     string tableName = MakeTableName(data.Name);
                     CreateTable(tableName, data.Columns);
@@ -2677,11 +2798,15 @@ namespace TitleDatabaseApp
                         ? existing.SortOrder
                         : NextDatabaseSortOrder(folderPath);
                     db.Execute("INSERT INTO \"_title_databases\" " +
-                        "(\"name\", \"table_name\", \"created_at\", \"updated_at\", " +
-                        "\"folder_path\", \"sort_order\") VALUES (?, ?, ?, ?, ?, ?)",
-                        new string[] { data.Name, tableName, NowText(), NowText(),
+                        "(\"uuid\", \"name\", \"table_name\", \"created_at\", " +
+                        "\"updated_at\", \"folder_path\", \"sort_order\", " +
+                        "\"edited_at\", \"deleted\") " +
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                        new string[] { Guid.NewGuid().ToString("D"),
+                            data.Name, tableName, NowText(), NowText(),
                             folderPath,
-                            sortOrder.ToString(CultureInfo.InvariantCulture) });
+                            sortOrder.ToString(CultureInfo.InvariantCulture),
+                            NowText() });
                     InsertRows(tableName, data.Columns, data.Rows, null);
                 }
                 db.Execute("COMMIT", null);
@@ -2713,12 +2838,15 @@ namespace TitleDatabaseApp
                         CreateTable(tableName, dialog.Columns);
                         string folderPath = TargetFolderPath();
                         db.Execute("INSERT INTO \"_title_databases\" " +
-                            "(\"name\", \"table_name\", \"created_at\", \"updated_at\", " +
-                            "\"folder_path\", \"sort_order\") VALUES (?, ?, ?, ?, ?, ?)",
-                            new string[] { dialog.DatabaseName, tableName,
+                            "(\"uuid\", \"name\", \"table_name\", \"created_at\", " +
+                            "\"updated_at\", \"folder_path\", \"sort_order\", " +
+                            "\"edited_at\", \"deleted\") " +
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                            new string[] { Guid.NewGuid().ToString("D"),
+                                dialog.DatabaseName, tableName,
                                 NowText(), NowText(), folderPath,
                                 NextDatabaseSortOrder(folderPath).ToString(
-                                    CultureInfo.InvariantCulture) });
+                                    CultureInfo.InvariantCulture), NowText() });
                         db.Execute("COMMIT", null);
                     }
                     catch
@@ -2764,7 +2892,7 @@ namespace TitleDatabaseApp
                         db.Execute("ALTER TABLE " + SqliteDb.QuoteIdent(current.TableName) +
                             " RENAME TO " + SqliteDb.QuoteIdent(newTable), null);
                         db.Execute("UPDATE \"_title_databases\" SET \"name\" = ?, " +
-                            "\"table_name\" = ?, \"updated_at\" = ? WHERE \"name\" = ?",
+                            "\"table_name\" = ?, \"updated_at\" = ? WHERE \"name\" = ? AND COALESCE(\"deleted\", 0) = 0",
                             new string[] { newName, newTable, NowText(), current.Name });
                         db.Execute("COMMIT", null);
                     }
@@ -2791,7 +2919,8 @@ namespace TitleDatabaseApp
             DialogResult answer = MessageBox.Show(
                 "「" + current.Name + "」と、その " +
                 current.Count.ToString("N0", CultureInfo.CurrentCulture) +
-                "件のデータを削除します。元に戻せません。よろしいですか。",
+                "件のデータを削除します。削除の記録は最適化するまで保持されます。" +
+                "よろしいですか。",
                 "データベースの削除", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
             if (answer != DialogResult.Yes) return;
             try
@@ -2799,10 +2928,13 @@ namespace TitleDatabaseApp
                 db.Execute("BEGIN IMMEDIATE", null);
                 try
                 {
-                    db.Execute("DROP TABLE IF EXISTS " +
-                        SqliteDb.QuoteIdent(current.TableName), null);
-                    db.Execute("DELETE FROM \"_title_databases\" WHERE \"name\" = ?",
-                        new string[] { current.Name });
+                    // Keep the table and a deletion record until optimize,
+                    // so merging another copy does not resurrect it.
+                    db.Execute("UPDATE \"_title_databases\" " +
+                        "SET \"deleted\" = 1, \"edited_at\" = ?, " +
+                        "\"updated_at\" = ? WHERE \"name\" = ? " +
+                        "AND COALESCE(\"deleted\", 0) = 0",
+                        new string[] { NowText(), NowText(), current.Name });
                     db.Execute("COMMIT", null);
                 }
                 catch
@@ -2880,9 +3012,22 @@ namespace TitleDatabaseApp
                 long.TryParse(value, out count);
                 deleted += count;
             }
+            long deletedDatabases = 0, deletedFolders = 0;
+            long.TryParse(db.QuerySingle(
+                "SELECT COUNT(*) FROM \"_title_databases\" " +
+                "WHERE COALESCE(\"deleted\", 0) <> 0", null),
+                out deletedDatabases);
+            long.TryParse(db.QuerySingle(
+                "SELECT COUNT(*) FROM \"_title_folders\" " +
+                "WHERE COALESCE(\"deleted\", 0) <> 0", null),
+                out deletedFolders);
             DialogResult answer = MessageBox.Show(
                 "削除済みのレコード " +
                 deleted.ToString("N0", CultureInfo.CurrentCulture) +
+                "件、削除済みのデータベース " +
+                deletedDatabases.ToString("N0", CultureInfo.CurrentCulture) +
+                "件、削除済みのフォルダ " +
+                deletedFolders.ToString("N0", CultureInfo.CurrentCulture) +
                 "件を完全に消し、データベースファイルを最適化します。" +
                 "元に戻せません。複数端末のコピーを統合する予定がある場合は、" +
                 "削除の記録が消えるため実行しないでください。よろしいですか。",
@@ -2896,6 +3041,18 @@ namespace TitleDatabaseApp
                         SqliteDb.QuoteIdent(info.TableName) +
                         " WHERE COALESCE(\"_deleted\", 0) <> 0", null);
                 }
+                List<string[]> tombstoneTables = db.Query(
+                    "SELECT \"table_name\" FROM \"_title_databases\" " +
+                    "WHERE COALESCE(\"deleted\", 0) <> 0", null);
+                foreach (string[] tombstoneTable in tombstoneTables)
+                {
+                    db.Execute("DROP TABLE IF EXISTS " +
+                        SqliteDb.QuoteIdent(tombstoneTable[0]), null);
+                }
+                db.Execute("DELETE FROM \"_title_databases\" " +
+                    "WHERE COALESCE(\"deleted\", 0) <> 0", null);
+                db.Execute("DELETE FROM \"_title_folders\" " +
+                    "WHERE COALESCE(\"deleted\", 0) <> 0", null);
                 db.Execute("VACUUM", null);
             }
             catch (Exception ex)
@@ -3012,7 +3169,7 @@ namespace TitleDatabaseApp
         private void TouchCurrent()
         {
             if (current == null) return;
-            db.Execute("UPDATE \"_title_databases\" SET \"updated_at\" = ? WHERE \"name\" = ?",
+            db.Execute("UPDATE \"_title_databases\" SET \"updated_at\" = ? WHERE \"name\" = ? AND COALESCE(\"deleted\", 0) = 0",
                 new string[] { NowText(), current.Name });
         }
 
