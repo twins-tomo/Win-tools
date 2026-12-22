@@ -1897,6 +1897,109 @@ class TagGroupTest(unittest.TestCase):
             self.store.count_cases(tag_group=empty,
                                    tag_mode="not"), 3)
 
+    def test_tag_and_or_search_with_groups(self):
+        # 請求の件: 請求+見積 / 見積の件: 見積+私用 / 私用の件: 私用
+        self.store.bulk_update_tags(
+            [self.cases["請求の件"]], ["見積"])
+        self.store.bulk_update_tags(
+            [self.cases["見積の件"]], ["私用"])
+
+        def titles(rows):
+            return {r["title"] for r in rows}
+
+        # AND: all of the checked tags.
+        self.assertEqual(
+            titles(self.store.list_cases(tag="請求,見積")),
+            {"請求の件"})
+        self.assertEqual(
+            self.store.count_cases(tag="請求,見積"), 1)
+        # OR: any of them.
+        self.assertEqual(
+            titles(self.store.list_cases(
+                tag="請求,見積", tag_joiner="OR")),
+            {"請求の件", "見積の件"})
+        # Negations: none of them, and not all of them.
+        self.assertEqual(
+            titles(self.store.list_cases(
+                tag="請求,見積", tag_mode="not",
+                tag_joiner="OR")),
+            {"私用の件"})
+        self.assertEqual(
+            titles(self.store.list_cases(
+                tag="請求,見積", tag_mode="not",
+                tag_joiner="AND")),
+            {"見積の件", "私用の件"})
+        # A group is one selection: any tag in it, combined
+        # with the other selections.  仕事 holds 請求 and
+        # 見積 (and the 請求関係 subgroup), so group AND 私用
+        # is the 見積+私用 case, not "all tags in the group".
+        self.assertEqual(
+            titles(self.store.list_cases(
+                tag=f"group:{self.work},私用")),
+            {"見積の件"})
+        self.assertEqual(
+            titles(self.store.list_cases(
+                tag=f"group:{self.billing},私用")),
+            set())
+        self.assertEqual(
+            titles(self.store.list_cases(
+                tag=f"group:{self.work},私用",
+                tag_joiner="OR")),
+            {"請求の件", "見積の件", "私用の件"})
+        # An empty group never holds: AND with it matches
+        # nothing, OR ignores it, none-of-them still works.
+        empty = self.store.create_tag_group("空")
+        self.assertEqual(
+            self.store.count_cases(tag=f"group:{empty},請求"), 0)
+        self.assertEqual(
+            titles(self.store.list_cases(
+                tag=f"group:{empty},請求", tag_joiner="OR")),
+            {"請求の件"})
+        self.assertEqual(
+            titles(self.store.list_cases(
+                tag=f"group:{empty},請求", tag_mode="not",
+                tag_joiner="OR")),
+            {"見積の件", "私用の件"})
+        # Advanced search combines the same way.
+        self.assertEqual(
+            titles(self.store.search_cases(
+                {"tag": "請求,見積"})),
+            {"請求の件"})
+        self.assertEqual(
+            titles(self.store.search_cases(
+                {"tag": f"group:{self.work},私用"})),
+            {"見積の件"})
+        self.assertEqual(
+            titles(self.store.search_cases(
+                {"tag": "請求,見積", "tag_mode": "not",
+                 "tag_joiner": "OR"})),
+            {"私用の件"})
+        # Mode parsing: combined values and legacy ones.
+        self.assertEqual(
+            mcm.parse_tag_search_mode("has_or"),
+            ("has", "OR", "has_or"))
+        self.assertEqual(
+            mcm.parse_tag_search_mode("not"),
+            ("not", "OR", "not_or"))
+        self.assertEqual(
+            mcm.parse_tag_search_mode("has"),
+            ("has", "AND", "has_and"))
+        self.assertEqual(
+            mcm.parse_tag_search_mode("not", "AND"),
+            ("not", "AND", "not_and"))
+        # The multiple-choice picker checks tags and whole
+        # groups and names them on its button.
+        html = mcm.tag_multi_select_html(
+            self.store.tags_by_use(),
+            self.store.list_tag_groups(),
+            self.store.tag_group_members(), name="tag",
+            selected=["請求", f"group:{self.work}"])
+        self.assertIn("tag-multi-picker", html)
+        self.assertIn("value='請求' checked", html)
+        self.assertIn(f"value='group:{self.work}' checked", html)
+        self.assertIn("このグループ全体 (仕事)", html)
+        self.assertIn("請求、仕事", html)
+
     def test_tag_sits_in_one_group_and_can_move_out(self):
         self.store.assign_tags_to_group(["請求"], self.work)
         self.assertEqual(
@@ -2167,7 +2270,7 @@ class TagGroupTest(unittest.TestCase):
         self.assertIn("見積の件", body)
         self.assertNotIn("私用の件", body)
         self.assertIn(
-            "グループ「仕事」のタグが付いている案件を表示中",
+            "グループ「仕事」のタグのどれかが付いている",
             body)
         status, body = request("GET", "/tags")
         self.assertEqual(status, 200)
@@ -2833,7 +2936,8 @@ class PrewarmTest(unittest.TestCase):
             date_from = mcm.previous_fiscal_year_start(today)
             keys = {("stats", today.isoformat()),
                     ("count", "", "", 0, "", False, False, "all",
-                     False, date_from, today.isoformat(), "", "has", 0),
+                     False, date_from, today.isoformat(), "", "has", 0,
+                     "AND"),
                     ("tags_by_use",)}
             self.assertTrue(keys <= set(store._agg_cache))
             self.assertEqual(store.stats()["messages"], 1)
@@ -6314,18 +6418,25 @@ class V0928Test(unittest.TestCase):
     def test_http_settings_popup_row_color_and_memos(self):
         self.store.update_case(
             self.case_id, "対応中", "中", "",
-            "# 案件メモ\n\n**太字**", "請求")
+            "# 案件メモ\n\n**太字**", "請求, 見積")
         self.store.set_tag_memo(
             "請求", "## タグメモ\n\n- 項目")
+        self.store.set_tag_memo("見積", "見積のメモ")
+        work = self.store.create_tag_group("仕事")
+        self.store.assign_tags_to_group(["請求"], work)
         app, port = self.start_server()
         status, body = self.request(port, "GET", "/")
         self.assertEqual(status, 200)
         # Display settings are split into headed sections
-        # with horizontal rules between them.
+        # with horizontal rules between them.  There is no
+        # memo display setting any more: each memo carries
+        # its own Markdown switch.
         self.assertIn("settings-section", body)
         self.assertIn("hr class=\"settings-sep\"", body)
         self.assertIn("<h4>ステータスの背景色</h4>", body)
-        self.assertIn("<h4>メモの表示</h4>", body)
+        self.assertNotIn("<h4>メモの表示</h4>", body)
+        self.assertNotIn("/settings/memo-markdown", body)
+        self.assertNotIn('name="memo_markdown"', body)
         # Whole row carries the status color class, and the
         # in-place status change rewrites it.
         self.assertIn("class='status-row-1'", body)
@@ -6339,39 +6450,99 @@ class V0928Test(unittest.TestCase):
         self.assertIn("scheduleHide", body)
         self.assertNotIn(
             ".snippet[data-tip]:hover::after", mcm.CSS)
-        # Tag filter shows the tag memo above the list.
-        status, body = self.request(
-            port, "GET", "/?tag=" + urllib.parse.quote("請求"))
+        # The search form checks several tags and combines
+        # them all/any, optionally negated.
+        self.assertIn("tag-multi-picker", body)
+        self.assertIn("全て付いている", body)
+        self.assertIn("どれか付いている", body)
+        self.assertIn("どれも付いていない", body)
+        self.assertIn("全ては付いていない", body)
+        # Filtering by several tags shows each tag memo
+        # above the list, plain first with the Markdown
+        # form hidden behind its switch.
+        query = urllib.parse.urlencode(
+            [("tag", "請求"), ("tag", "見積"),
+             ("tag_mode", "has_and")])
+        status, body = self.request(port, "GET", "/?" + query)
         self.assertEqual(status, 200)
         self.assertIn("タグ「請求」のメモ", body)
+        self.assertIn("タグ「見積」のメモ", body)
         self.assertIn("## タグメモ", body)
-        # Markdown off: case memo is not rendered, tag memo
-        # shows as plain text on the case page.
+        self.assertIn("<h2>タグメモ</h2>", body)
+        self.assertIn("memo-markdown-toggle", body)
+        self.assertIn(
+            "<span class='memo-markdown-view' hidden>", body)
+        self.assertIn("その全てに当てはまる案件を表示中", body)
+        # Filtering by a group shows the memos of its tags.
+        status, body = self.request(
+            port, "GET", f"/?tag_group={work}")
+        self.assertEqual(status, 200)
+        self.assertIn("タグ「請求」のメモ", body)
+        self.assertNotIn("タグ「見積」のメモ", body)
+        # An absence filter shows no tag memo.
+        query = urllib.parse.urlencode(
+            [("tag", "請求"), ("tag_mode", "not_or")])
+        status, body = self.request(port, "GET", "/?" + query)
+        self.assertEqual(status, 200)
+        self.assertNotIn("タグ「請求」のメモ", body)
+        # Detailed search: OR combination and tag memos.
+        query = urllib.parse.urlencode(
+            [("run", "1"), ("tag", "請求"), ("tag", "見積"),
+             ("tag_mode", "has_or")])
+        status, body = self.request(
+            port, "GET", "/search?" + query)
+        self.assertEqual(status, 200)
+        self.assertIn("タグ「請求」のメモ", body)
+        self.assertIn("タグ「見積」のメモ", body)
+        self.assertIn("tag-multi-picker", body)
+        # Case page: editing is the plain textarea, the
+        # Markdown form waits hidden behind the switch, and
+        # the attached tags' memos show the same way.
         status, body = self.request(
             port, "GET", f"/case/{self.case_id}")
         self.assertEqual(status, 200)
         self.assertIn("タグごとのメモ", body)
         self.assertIn("## タグメモ", body)
-        self.assertNotIn("<h1>案件メモ</h1>", body)
-        # Turn Markdown on from the case page toggle.
-        status, _body = self.request(
-            port, "POST", "/settings/memo-markdown",
-            form={"csrf": app.csrf, "memo_markdown": "1",
-                  "next": f"/case/{self.case_id}"})
-        self.assertEqual(status, 303)
-        self.assertTrue(self.store.memo_markdown())
-        status, body = self.request(
-            port, "GET", f"/case/{self.case_id}")
+        self.assertIn("見積のメモ", body)
+        self.assertIn(
+            "<textarea name='memo' rows='4' cols='80'>"
+            "# 案件メモ", body)
         self.assertIn("<h1>案件メモ</h1>", body)
-        self.assertIn("<strong>太字</strong>", body)
-        self.assertIn("<h2>タグメモ</h2>", body)
-        self.assertIn("<li>項目</li>", body)
-        # Tags page edits tag memos and shows them rendered.
+        self.assertIn(
+            "<span class='memo-markdown-view' hidden>", body)
+        self.assertIn("マークダウンで表示", body)
+        self.assertNotIn("/settings/memo-markdown", body)
+        # The switch renders the current, unsaved text
+        # through the preview endpoint and stores nothing.
+        status, body = self.request(
+            port, "POST", "/memo/markdown-preview",
+            form={"csrf": app.csrf,
+                  "memo": "# 未保存\n\n**編集中**"})
+        self.assertEqual(status, 200)
+        self.assertIn("<h1>未保存</h1>", body)
+        self.assertIn("<strong>編集中</strong>", body)
+        self.assertIn(
+            "# 案件メモ", self.store.get_case(
+                self.case_id)["memo"])
+        status, body = self.request(
+            port, "POST", "/memo/markdown-preview",
+            form={"csrf": app.csrf, "memo": "  "})
+        self.assertEqual(status, 200)
+        self.assertIn("メモは空です", body)
+        status, _body = self.request(
+            port, "POST", "/memo/markdown-preview",
+            form={"csrf": "wrong", "memo": "# x"})
+        self.assertEqual(status, 403)
+        # Tags page edits tag memos in plain text with the
+        # same switch, including the new-tag memo form.
         status, body = self.request(port, "GET", "/tags")
         self.assertEqual(status, 200)
         self.assertIn("タグ一覧とタグごとのメモ", body)
         self.assertIn("action='/tags/memo'", body)
+        self.assertIn("## タグメモ", body)
         self.assertIn("<h2>タグメモ</h2>", body)
+        self.assertIn("memo-markdown-toggle", body)
+        self.assertNotIn("/settings/memo-markdown", body)
         status, _body = self.request(
             port, "POST", "/tags/memo",
             form={"csrf": app.csrf, "tag": "新規タグ",
@@ -6381,16 +6552,109 @@ class V0928Test(unittest.TestCase):
             self.store.get_tag_memo("新規タグ"), "**新しい**メモ")
         status, body = self.request(port, "GET", "/tags")
         self.assertIn("新規タグ", body)
-        self.assertIn("<strong>新しい</strong>メモ", body)
-        # Turning Markdown off returns to plain text.
-        self.request(
-            port, "POST", "/settings/memo-markdown",
-            form={"csrf": app.csrf, "next": "/tags"})
-        self.assertFalse(self.store.memo_markdown())
-        status, body = self.request(port, "GET", "/tags")
         self.assertIn("**新しい**メモ", body)
-        self.assertNotIn("<strong>新しい</strong>メモ", body)
+        self.assertIn("<strong>新しい</strong>メモ", body)
 
+
+    def test_memo_markdown_switch_is_remembered_per_memo(self):
+        self.store.update_case(
+            self.case_id, "対応中", "中", "",
+            "# 案件メモ", "請求, 見積")
+        self.store.set_tag_memo("請求", "## 請求メモ")
+        self.store.set_tag_memo("見積", "見積メモ")
+        # Defaults are plain; checking one memo does not
+        # affect the others.
+        self.assertEqual(
+            int(self.store.get_case(
+                self.case_id)["memo_markdown"]), 0)
+        self.assertTrue(self.store.set_case_memo_markdown(
+            self.case_id, True))
+        self.assertTrue(self.store.set_tag_memo_markdown(
+            "請求", True))
+        self.assertEqual(
+            self.store.tag_memo_markdown(),
+            {"請求": True, "見積": False})
+        # Saving memo text keeps the remembered state, and
+        # clearing the text keeps a checked switch without
+        # keeping the tag known by itself.
+        self.store.set_tag_memo("請求", "## 書き換え")
+        self.assertTrue(
+            self.store.tag_memo_markdown()["請求"])
+        self.assertFalse(self.store.set_tag_memo("請求", ""))
+        self.assertTrue(
+            self.store.tag_memo_markdown()["請求"])
+        self.assertNotIn("請求", self.store.tag_memos())
+        self.store.set_tag_memo("請求", "## 請求メモ")
+        # Rename carries the state; merging keeps it when
+        # either side was checked.
+        self.store.rename_tag("請求", "経理")
+        self.assertTrue(
+            self.store.tag_memo_markdown()["経理"])
+        self.store.set_tag_memo("見積", "見積メモ")
+        self.store.rename_tag("見積", "経理")
+        self.assertTrue(
+            self.store.tag_memo_markdown()["経理"])
+        self.assertIn("見積メモ",
+                      self.store.get_tag_memo("経理"))
+        # The annotation backup carries both states.
+        payload = self.store.annotation_payload()
+        case_row = [c for c in payload["cases"]
+                    if c["memo"] == "# 案件メモ"][0]
+        self.assertEqual(case_row["memo_markdown"], 1)
+        tag_row = [t for t in payload["tag_memos"]
+                   if t["tag"] == "経理"][0]
+        self.assertEqual(tag_row["markdown"], 1)
+        # Over HTTP: the state endpoint stores the switch,
+        # and pages reopen in the remembered display.
+        app, port = self.start_server()
+        status, _body = self.request(
+            port, "POST", "/memo/markdown-state",
+            form={"csrf": app.csrf, "kind": "tag",
+                  "key": "経理", "checked": "0"})
+        self.assertEqual(status, 200)
+        self.assertFalse(
+            self.store.tag_memo_markdown()["経理"])
+        status, _body = self.request(
+            port, "POST", "/memo/markdown-state",
+            form={"csrf": "wrong", "kind": "case",
+                  "key": str(self.case_id), "checked": "0"})
+        self.assertEqual(status, 403)
+        status, _body = self.request(
+            port, "POST", "/memo/markdown-state",
+            form={"csrf": app.csrf, "kind": "case",
+                  "key": "999999", "checked": "1"})
+        self.assertEqual(status, 404)
+        status, body = self.request(
+            port, "GET", f"/case/{self.case_id}")
+        self.assertEqual(status, 200)
+        # Case memo opens as Markdown: switch checked,
+        # plain editing form hidden, rendered form shown.
+        self.assertIn(
+            "class='memo-markdown-toggle' checked>", body)
+        self.assertIn(
+            "<span class='memo-plain-view' hidden>", body)
+        self.assertIn(
+            "<span class='memo-markdown-view'>"
+            "<div class='memo-rendered'>"
+            "<h1>案件メモ</h1>", body)
+        self.assertIn("data-memo-kind='case'", body)
+        self.assertIn("data-memo-kind='tag'", body)
+        # The new-tag memo form carries its switch with
+        # the save, since the tag is not known beforehand.
+        status, _body = self.request(
+            port, "POST", "/tags/memo",
+            form={"csrf": app.csrf, "tag": "新規",
+                  "memo": "**新規**メモ",
+                  "memo_markdown_present": "1",
+                  "memo_markdown": "1"})
+        self.assertEqual(status, 303)
+        self.assertTrue(
+            self.store.tag_memo_markdown()["新規"])
+        status, body = self.request(port, "GET", "/tags")
+        self.assertEqual(status, 200)
+        self.assertIn(
+            "class='memo-markdown-toggle' checked>", body)
+        self.assertIn("name='memo_markdown'", body)
 
 if __name__ == "__main__":
     unittest.main()
