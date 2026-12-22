@@ -61,14 +61,14 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.29"
+VERSION = "0.9.30"
 # Database schema version, recorded in PRAGMA user_version.
 # Bump when a release changes the schema in a way older
 # releases cannot safely read; a database newer than this is
 # refused instead of being opened (and possibly mangled) by
 # an older release.  Databases from before versioning report
 # 0 and are treated as this baseline.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 # app.log rotation: a few MB each, a few generations, so the
 # log cannot grow without bound on a long-lived install.
 LOG_MAX_BYTES = 5 * 1024 * 1024
@@ -2989,6 +2989,12 @@ CREATE TABLE IF NOT EXISTS tag_memos (
     markdown INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS tag_group_memos (
+    group_id INTEGER PRIMARY KEY REFERENCES tag_groups(id),
+    memo TEXT NOT NULL DEFAULT '',
+    markdown INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS allowed_ips (
     id INTEGER PRIMARY KEY,
     network TEXT NOT NULL UNIQUE,
@@ -4797,6 +4803,9 @@ class Store:
             tag_memos = [dict(r) for r in conn.execute(
                 "SELECT tag, memo, markdown, updated_at FROM tag_memos "
                 "ORDER BY tag")]
+            tag_group_memos = [dict(r) for r in conn.execute(
+                "SELECT group_id, memo, markdown, updated_at "
+                "FROM tag_group_memos ORDER BY group_id")]
             internal = ("agg_epoch", "agg_snapshot",
                         "storage_migration_done",
                         "storage_migration_cursor",
@@ -4820,6 +4829,7 @@ class Store:
             "tag_groups": tag_groups,
             "tag_group_tags": tag_group_tags,
             "tag_memos": tag_memos,
+            "tag_group_memos": tag_group_memos,
             "settings": settings,
         }
 
@@ -9634,6 +9644,118 @@ class Store:
                 (now_iso(), tag), drop=drop)
         return True
 
+    # -- tag group memos --------------------------------------------------
+    # One memo per tag group, shown for every tag filed
+    # under the group, including tags in descendant
+    # groups.  The memo is keyed by group id, so renaming
+    # or reparenting the group keeps it, and moving a tag
+    # changes which group memos show for that tag without
+    # copying or deleting any memo.  Deleting the group
+    # deletes its own memo; descendant groups keep theirs.
+    # The Markdown switch is remembered per group memo,
+    # like the tag and case memos.
+    def tag_group_memos(self) -> dict:
+        """Group id -> memo text, for groups with a memo."""
+        with self.lock:
+            return {int(r[0]): r[1] for r in self.conn.execute(
+                "SELECT group_id, memo FROM tag_group_memos "
+                "WHERE memo <> ''")}
+
+    def tag_group_memo_markdown(self) -> dict:
+        """Group id -> Markdown switch checked, for rows."""
+        with self.lock:
+            return {int(r[0]): bool(r[1])
+                    for r in self.conn.execute(
+                        "SELECT group_id, markdown "
+                        "FROM tag_group_memos")}
+
+    def get_tag_group_memo(self, group_id: int) -> str:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT memo FROM tag_group_memos "
+                "WHERE group_id = ?", (int(group_id),)).fetchone()
+            return row[0] if row else ""
+
+    def _require_tag_group(self, group_id: int) -> int:
+        try:
+            group_id = int(group_id)
+        except (TypeError, ValueError):
+            raise ValueError("グループが見つかりません")
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT 1 FROM tag_groups WHERE id = ?",
+                (group_id,)).fetchone()
+        if row is None:
+            raise ValueError(
+                "グループが見つかりません。"
+                "すでに削除されている可能性があります")
+        return group_id
+
+    def set_tag_group_memo(self, group_id: int, memo: str,
+                           markdown: bool | None = None) -> bool:
+        """Save one tag group memo; blank clears the text.
+
+        Returns True when a memo is stored afterwards.  The
+        Markdown switch state is kept unless markdown is
+        given; clearing the text keeps a checked switch, so
+        the next memo for this group opens the same way."""
+        group_id = self._require_tag_group(group_id)
+        memo = clean_text(memo)
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT markdown FROM tag_group_memos "
+                "WHERE group_id = ?", (group_id,)).fetchone()
+        checked = bool(row[0]) if row else False
+        if markdown is not None:
+            checked = bool(markdown)
+        if memo.strip() or checked:
+            self._write_small(
+                "INSERT INTO tag_group_memos"
+                "(group_id, memo, markdown, updated_at) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(group_id) DO UPDATE "
+                "SET memo = excluded.memo, "
+                "markdown = excluded.markdown, "
+                "updated_at = excluded.updated_at",
+                (group_id, memo if memo.strip() else "",
+                 1 if checked else 0, now_iso()))
+            return bool(memo.strip())
+        self._write_small(
+            "DELETE FROM tag_group_memos WHERE group_id = ?",
+            (group_id,))
+        return False
+
+    def set_tag_group_memo_markdown(self, group_id: int,
+                                    markdown: bool) -> bool:
+        """Remember one group memo's Markdown switch state.
+
+        Returns False when the group does not exist, so the
+        caller can answer not-found instead of storing a
+        switch for a deleted group."""
+        try:
+            group_id = self._require_tag_group(group_id)
+        except ValueError:
+            return False
+        if markdown:
+            self._write_small(
+                "INSERT INTO tag_group_memos"
+                "(group_id, memo, markdown, updated_at) "
+                "VALUES (?, '', 1, ?) "
+                "ON CONFLICT(group_id) DO UPDATE "
+                "SET markdown = 1, "
+                "updated_at = excluded.updated_at",
+                (group_id, now_iso()))
+        else:
+            # Unchecking an empty memo leaves nothing to keep.
+            self._write_small(
+                "DELETE FROM tag_group_memos "
+                "WHERE group_id = ? AND memo = ''", (group_id,))
+            self._write_small(
+                "UPDATE tag_group_memos SET markdown = 0, "
+                "updated_at = ? WHERE group_id = ?",
+                (now_iso(), group_id))
+        return True
+
     def set_case_memo_markdown(self, case_id: int,
                                markdown: bool) -> bool:
         """Remember one case memo's Markdown switch state."""
@@ -9772,8 +9894,10 @@ class Store:
 
         Tags directly in it become ungrouped and child groups
         move up to the deleted group's parent, so organizing
-        work below it is not lost with it.  A pinned entry for
-        the group is removed from the top-page setting."""
+        work below it is not lost with it.  The group's own
+        memo is deleted with it; descendant groups keep
+        theirs.  A pinned entry for the group is removed
+        from the top-page setting."""
         with self.lock, self.conn:
             row = self.conn.execute(
                 "SELECT parent_id FROM tag_groups WHERE id = ?",
@@ -9785,6 +9909,9 @@ class Store:
                 "WHERE parent_id = ?", (row[0], group_id))
             self.conn.execute(
                 "DELETE FROM tag_group_tags WHERE group_id = ?",
+                (group_id,))
+            self.conn.execute(
+                "DELETE FROM tag_group_memos WHERE group_id = ?",
                 (group_id,))
             self.conn.execute(
                 "DELETE FROM tag_groups WHERE id = ?", (group_id,))
@@ -10914,7 +11041,8 @@ hr.settings-sep{border:0;border-top:1px solid #dde2ea;margin:10px 0 2px}
 .memo-rendered blockquote{margin:6px 0;padding:2px 12px;
  border-left:3px solid #c4ccd8;color:#3c4657}
 .memo-rendered table{width:auto}
-.tag-memo-form textarea{width:100%;max-width:560px}
+.tag-memo-form textarea,.tag-memo-editor textarea,.tag-group-memo-editor textarea{width:100%;max-width:560px;box-sizing:border-box}
+.tag-memo-editor,.tag-group-memo-editor{margin:6px 0}
 .memo-view{display:block}
 .memo-markdown-label{display:inline-block;margin:4px 0;font-size:13px}
 .memo-view textarea{display:block}
@@ -11387,35 +11515,6 @@ def memo_toggle_html(markdown: bool = False,
             + "> マークダウンで表示</label>")
 
 
-def _memo_identity_attrs(csrf: str, kind: str, key) -> str:
-    if not kind:
-        return ""
-    return (f" data-csrf='{esc(csrf)}'"
-            f" data-memo-kind='{esc(kind)}'"
-            f" data-memo-key='{esc(str(key))}'")
-
-
-def memo_view_html(memo: str, markdown: bool = False,
-                   csrf: str = "", kind: str = "",
-                   key="") -> str:
-    """A read-only memo with its own Markdown switch.
-
-    Both forms are rendered here; the page script only
-    shows one or the other, starting from the remembered
-    state of this memo."""
-    if not clean_text(memo).strip():
-        return ""
-    return ("<span class='memo-view'"
-            + _memo_identity_attrs(csrf, kind, key) + ">"
-            + memo_toggle_html(markdown)
-            + "<span class='memo-plain-view'"
-            + (" hidden" if markdown else "") + ">"
-            + memo_html(memo, False) + "</span>"
-            + "<span class='memo-markdown-view'"
-            + ("" if markdown else " hidden") + ">"
-            + memo_html(memo, True) + "</span></span>")
-
-
 def memo_edit_html(memo: str, csrf: str, name: str = "memo",
                    rows: int = 4, cols: int = 80,
                    aria_label: str = "",
@@ -11454,38 +11553,164 @@ def memo_edit_html(memo: str, csrf: str, name: str = "memo",
             + "</span></span>")
 
 
+def tag_memo_editor_html(tag: str, memo: str,
+                         markdown: bool, csrf: str) -> str:
+    """One tag memo, editable where it is shown.
+
+    The editor is not a form of its own: memo cards sit
+    inside other forms (the case edit form, the bulk
+    operation form), where a nested form would break.
+    The save button posts through the page script to
+    /tags/memo and stays on the page, so unsaved edits
+    elsewhere on the page are not lost.  The textarea
+    name differs from the case memo field for the same
+    reason.  An empty memo still gets its frame, so a
+    memo can be written from wherever the tag shows."""
+    return ("<div class='tag-memo-editor' "
+            f"data-tag=\"{esc(tag)}\" "
+            f"data-csrf='{esc(csrf)}'>"
+            + memo_edit_html(
+                memo, csrf, name="tag_memo_text", rows=4,
+                cols=80, aria_label=f"{tag}のメモ",
+                markdown=markdown, kind="tag", key=tag)
+            + "<button type='button' class='sub "
+              "tag-memo-save'>メモを保存</button> "
+              "<span class='small'>空欄で保存すると"
+              "メモは消えます。</span> "
+              "<span class='small tag-memo-saved' "
+              "aria-live='polite'></span></div>")
+
+
+def tag_group_memo_editor_html(group_id: int, label: str,
+                               memo: str, markdown: bool,
+                               csrf: str) -> str:
+    """One tag group memo, editable where it is shown.
+
+    Like the tag memo editor, this is not a form of its
+    own: the save button posts through the page script to
+    /tags/groups/memo and stays on the page.  An empty
+    memo still gets its frame."""
+    return ("<div class='tag-group-memo-editor' "
+            f"data-group-id='{int(group_id)}' "
+            f"data-csrf='{esc(csrf)}'>"
+            + memo_edit_html(
+                memo, csrf, name="tag_group_memo_text", rows=4,
+                cols=80, aria_label=f"{label}のメモ",
+                markdown=markdown, kind="tag_group",
+                key=int(group_id))
+            + "<button type='button' class='sub "
+              "tag-group-memo-save'>メモを保存</button> "
+              "<span class='small'>空欄で保存すると"
+              "メモは消えます。</span> "
+              "<span class='small tag-group-memo-saved' "
+              "aria-live='polite'></span></div>")
+
+
+def _tag_group_ancestor_ids(groups, group_id: int) -> list[int]:
+    """Group ids from the root down to group_id itself."""
+    by_id = {g["id"]: g for g in groups or []}
+    result = []
+    current = group_id
+    while current and current in by_id and len(result) <= 100:
+        result.append(current)
+        current = by_id[current]["parent_id"] or 0
+    return list(reversed(result))
+
+
+def _tag_group_descendant_ids(groups, group_id: int) -> list[int]:
+    """Group ids in the subtree, group_id first, then
+    descendants level by level in name order."""
+    groups = list(groups or [])
+    by_id = {g["id"]: g for g in groups}
+    if group_id not in by_id:
+        return []
+    children: dict = {}
+    for group in groups:
+        children.setdefault(group["parent_id"] or 0,
+                            []).append(group)
+    for siblings in children.values():
+        siblings.sort(key=lambda g: (g["name"], g["id"]))
+    result = []
+    queue = [group_id]
+    while queue:
+        current = queue.pop(0)
+        if current in result:
+            continue
+        result.append(current)
+        queue.extend(g["id"]
+                     for g in children.get(current, []))
+    return result
+
+
+def tag_group_ids_for_tags(groups, members, tags) -> list[int]:
+    """Every group whose memo applies to these tags: each
+    tag's group and all of its ancestors, root first,
+    each group once."""
+    result = []
+    for tag in tags:
+        group_id = (members or {}).get(tag, 0)
+        if group_id:
+            for gid in _tag_group_ancestor_ids(groups, group_id):
+                if gid not in result:
+                    result.append(gid)
+    return result
+
+
 def tag_memo_cards_html(store, selections,
                         csrf: str = "") -> str:
-    """Memo cards for the tags a filter selects.
+    """Memo cards for the tags and groups a filter selects.
 
-    Plain selections show their own memo; a group
-    selection shows the memos of the tags in the group
-    and its subgroups.  Tags without a memo show
-    nothing, and each memo appears once however many
-    selections cover it."""
+    A plain tag selection shows the memos of every group
+    above the tag, then the tag's own memo.  A group
+    selection shows the memos of the group, its ancestors
+    and its descendant groups, then the memos of the tags
+    in the group and its subgroups, so a group memo is
+    visible from every tag filed under it.  Empty memos
+    show their editor too, and each memo appears once
+    however many selections cover it.  Every card is
+    editable in place."""
+    groups = store.list_tag_groups()
+    members = store.tag_group_members()
+    group_ids = []
     tags = []
     for selection in selections:
         group_id = parse_tag_group_value(selection)
-        covered = (store.tags_in_tag_group(group_id)
-                   if group_id else [selection])
-        for tag in covered:
+        if group_id:
+            covered_groups = (
+                _tag_group_ancestor_ids(groups, group_id)
+                + _tag_group_descendant_ids(groups, group_id))
+            covered_tags = store.tags_in_tag_group(group_id)
+        else:
+            covered_groups = tag_group_ids_for_tags(
+                groups, members, [selection])
+            covered_tags = [selection]
+        for gid in covered_groups:
+            if gid not in group_ids:
+                group_ids.append(gid)
+        for tag in covered_tags:
             if tag not in tags:
                 tags.append(tag)
     memos = store.tag_memos()
     flags = store.tag_memo_markdown()
+    group_memos = store.tag_group_memos()
+    group_flags = store.tag_group_memo_markdown()
     cards = ""
+    for gid in group_ids:
+        label = tag_group_path_text(groups, gid)
+        cards += ("<div class='card'>"
+                  f"<strong>グループ「{esc(label)}」のメモ</strong>"
+                  + tag_group_memo_editor_html(
+                      gid, f"グループ「{label}」",
+                      group_memos.get(gid, ""),
+                      group_flags.get(gid, False), csrf)
+                  + "</div>")
     for tag in tags:
-        memo = memos.get(tag, "")
-        if not memo.strip():
-            continue
         cards += ("<div class='card'>"
                   f"<strong>タグ「{esc(tag)}」のメモ</strong>"
-                  + memo_view_html(
-                      memo, flags.get(tag, False),
-                      csrf=csrf, kind="tag", key=tag)
-                  + "<span class='small'>編集は"
-                    "<a href='/tags'>タグ画面</a>から"
-                    "できます。</span></div>")
+                  + tag_memo_editor_html(
+                      tag, memos.get(tag, ""),
+                      flags.get(tag, False), csrf)
+                  + "</div>")
     return cards
 
 
@@ -12976,6 +13201,90 @@ document.querySelectorAll('.memo-markdown-toggle').forEach(
       }}
     }});
   }});
+// Tag and tag group memo editors save in place wherever
+// the memo is shown (list filter, detailed search, case
+// page, tags page), so editing one never navigates away
+// or drops unsaved edits around it.  The Markdown switch
+// state is stored separately by the switch handler above
+// and is left alone here.  Unsaved memo text warns
+// before the page goes away, like the case memo does.
+document.querySelectorAll(
+  '.tag-memo-editor, .tag-group-memo-editor').forEach(
+  function(editor){{
+    const isGroup = editor.classList.contains(
+      'tag-group-memo-editor');
+    const textarea = editor.querySelector('textarea');
+    const button = editor.querySelector(
+      '.tag-memo-save, .tag-group-memo-save');
+    const note = editor.querySelector(
+      '.tag-memo-saved, .tag-group-memo-saved');
+    if (!textarea || !button) return;
+    textarea.dataset.savedValue = textarea.value;
+    textarea.addEventListener('input', function(){{
+      if (note) note.textContent = '';
+    }});
+    button.addEventListener('click', async function(){{
+      button.disabled = true;
+      try {{
+        const body = new URLSearchParams();
+        body.set('csrf', editor.dataset.csrf || '');
+        if (isGroup) {{
+          body.set('group_id', editor.dataset.groupId || '');
+        }} else {{
+          body.set('tag', editor.dataset.tag || '');
+        }}
+        body.set('memo', textarea.value);
+        body.set('ajax', '1');
+        const response = await fetch(
+          isGroup ? '/tags/groups/memo' : '/tags/memo',
+          {{method: 'POST', body: body}});
+        const text = await response.text();
+        if (!response.ok || response.redirected) {{
+          throw new Error(text);
+        }}
+        textarea.dataset.savedValue = textarea.value;
+        if (note) note.textContent = text;
+        // The same memo can appear several times on one
+        // page; keep every copy at the saved text.
+        document.querySelectorAll(
+          isGroup ? '.tag-group-memo-editor'
+                  : '.tag-memo-editor').forEach(
+          function(other){{
+            const same = isGroup
+              ? other.dataset.groupId
+                  === editor.dataset.groupId
+              : other.dataset.tag === editor.dataset.tag;
+            if (other !== editor && same) {{
+              const otherText =
+                other.querySelector('textarea');
+              if (otherText) {{
+                otherText.value = textarea.value;
+                otherText.dataset.savedValue =
+                  textarea.value;
+              }}
+            }}
+          }});
+      }} catch (e) {{
+        alert('メモを保存できませんでした: '
+          + e.message);
+      }}
+      button.disabled = false;
+    }});
+  }});
+window.addEventListener('beforeunload', function(event){{
+  const unsaved = Array.from(
+    document.querySelectorAll(
+      '.tag-memo-editor textarea, '
+      + '.tag-group-memo-editor textarea')).some(
+    function(textarea){{
+      return textarea.value
+        !== textarea.dataset.savedValue;
+    }});
+  if (unsaved) {{
+    event.preventDefault();
+    event.returnValue = '';
+  }}
+}});
 </script></body></html>"""
 
         def _content_length(self) -> int:
@@ -15140,30 +15449,47 @@ pollScan();
                 f"<label><input type='checkbox' name='header' value='{key}'"
                 f"{' checked' if key in headers else ''}> {label}</label>"
                 for key, label in CASE_HEADERS.items())
-            # Tag memos for the tags on this case, shown
-            # read-only here with their own Markdown switch;
-            # editing lives on the tags page.
+            # Tag memos for the tags on this case and the
+            # group memos of every group above those tags,
+            # empty ones included, each editable in place
+            # with its own Markdown switch.  Saving one
+            # does not submit the case form around it.
+            case_tag_groups = store.list_tag_groups()
+            case_group_ids = tag_group_ids_for_tags(
+                case_tag_groups, store.tag_group_members(),
+                current_tags)
+            all_group_memos = store.tag_group_memos()
+            group_memo_flags = store.tag_group_memo_markdown()
+            group_memo_blocks = "".join(
+                "<div><span class='badge'>グループ「"
+                + esc(tag_group_path_text(
+                    case_tag_groups, gid)) + "」</span>"
+                + tag_group_memo_editor_html(
+                    gid,
+                    "グループ「" + tag_group_path_text(
+                        case_tag_groups, gid) + "」",
+                    all_group_memos.get(gid, ""),
+                    group_memo_flags.get(gid, False), app.csrf)
+                + "</div>"
+                for gid in case_group_ids)
             all_tag_memos = store.tag_memos()
             tag_memo_flags = store.tag_memo_markdown()
             tag_memo_blocks = "".join(
                 f"<div><span class='badge'>{esc(tag)}</span>"
-                + memo_view_html(
-                    all_tag_memos[tag],
-                    tag_memo_flags.get(tag, False),
-                    csrf=app.csrf, kind="tag", key=tag)
+                + tag_memo_editor_html(
+                    tag, all_tag_memos.get(tag, ""),
+                    tag_memo_flags.get(tag, False), app.csrf)
                 + "</div>"
-                for tag in current_tags
-                if all_tag_memos.get(tag, "").strip())
+                for tag in current_tags)
             case_memo_html = memo_edit_html(
                 shown_memo, app.csrf, rows=4, cols=80,
                 markdown=bool(case["memo_markdown"]),
                 kind="case", key=case_id)
             tag_memo_html = (
-                "<div style='margin-top:8px'>タグごとのメモ"
-                + tag_memo_blocks
-                + "<span class='small'>編集は<a href='/tags'>"
-                  "タグ画面</a>からできます。</span></div>"
-                if tag_memo_blocks else "")
+                "<div style='margin-top:8px'>"
+                "タグごとのメモとグループごとのメモ"
+                + group_memo_blocks + tag_memo_blocks + "</div>"
+                if group_memo_blocks or tag_memo_blocks else "")
             msg = params.get("msg", "")
             notice = ""
             if msg:
@@ -15282,7 +15608,13 @@ pollScan();
     tagBox.addEventListener('input', syncTags);
   }}
   const snapshot = function(){{
-    return new URLSearchParams(new FormData(form)).toString();
+    const data = new FormData(form);
+    // Tag and group memo editors inside this form save
+    // on their own; their text is not an unsaved case
+    // edit.
+    data.delete('tag_memo_text');
+    data.delete('tag_group_memo_text');
+    return new URLSearchParams(data).toString();
   }};
   let initial = snapshot();
   let submitting = false;
@@ -15375,6 +15707,8 @@ pollScan();
                         if (g["parent_id"] or 0) == current)
                 return result
 
+            group_memos = store.tag_group_memos()
+            group_memo_flags = store.tag_group_memo_markdown()
             group_rows = ""
             for group in sorted(
                     tag_groups,
@@ -15406,11 +15740,25 @@ pollScan();
                     f"class='inline' onsubmit=\"return confirm("
                     f"'このグループを削除しますか? タグ自体は"
                     f"消えず、グループに入っていない状態に戻ります。"
-                    f"下位グループは一つ上へ移ります。')\">"
+                    f"下位グループは一つ上へ移ります。"
+                    f"このグループのメモは消えます。')\">"
                     f"<input type='hidden' name='csrf' "
                     f"value='{app.csrf}'>"
                     f"<button type='submit' class='sub'>削除</button>"
-                    f"</form></td></tr>")
+                    f"</form></td>"
+                    + "<td><details><summary>"
+                    + ("メモあり"
+                       if group_memos.get(group["id"], "").strip()
+                       else "メモを書く")
+                    + "</summary>"
+                    + tag_group_memo_editor_html(
+                        group["id"],
+                        "グループ「" + group_path(group["id"])
+                        + "」",
+                        group_memos.get(group["id"], ""),
+                        group_memo_flags.get(group["id"], False),
+                        app.csrf)
+                    + "</details></td></tr>")
             assign_checks = tag_checks_html(
                 tags_by_use, [], "group_tag", tag_groups,
                 tag_group_members)
@@ -15420,7 +15768,13 @@ pollScan();
 グループは{TAG_GROUP_MAX_DEPTH}階層まで入れ子にでき、タグは一つのグループにだけ入ります。
 グループで絞り込むと、下位グループのタグも含めて表示します。
 グループを削除してもタグ自体は消えず、直接入っていたタグはグループなしに戻り、
-下位グループは一つ上へ移ります。</p>
+下位グループは一つ上へ移ります。削除したグループのメモは消えますが、
+下位グループのメモは残ります。
+グループごとにメモも残せます。グループのメモは、そのグループと
+下位グループに入っている全てのタグで表示されます。名前や親を
+変えてもメモはそのまま残り、タグを別のグループへ移すと、移した先の
+グループのメモが表示されるようになります。空のメモでも枠が表示され、
+表示されるどの場所からでもその場で編集できます。</p>
 <form method="post" action="/tags/groups/add">
  <input type="hidden" name="csrf" value="{app.csrf}">
  <label>新しいグループ <input name="name" size="20" placeholder="例: 仕事"></label>
@@ -15428,8 +15782,8 @@ pollScan();
  <button type="submit" class="sub">グループを作る</button>
 </form>
 <div class="table-wrap"><table style="margin-top:12px">
-<tr><th>グループ</th><th>名前・親の変更と削除</th></tr>
-{group_rows or '<tr><td colspan="2">グループはまだありません。</td></tr>'}
+<tr><th>グループ</th><th>名前・親の変更と削除</th><th>グループごとのメモ</th></tr>
+{group_rows or '<tr><td colspan="3">グループはまだありません。</td></tr>'}
 </table></div>
 <form method="post" action="/tags/groups/assign" style="margin-top:12px">
  <input type="hidden" name="csrf" value="{app.csrf}">
@@ -15481,6 +15835,20 @@ pollScan();
                 memo = tag_memos.get(tag, "")
                 memo_summary = "メモあり" if memo.strip() \
                     else "メモを書く"
+                # The memos of every group above this tag
+                # show with the tag memo, empty ones
+                # included, editable in place.
+                group_memo_blocks = "".join(
+                    "<div><span class='badge'>グループ「"
+                    + esc(group_path(gid)) + "」</span>"
+                    + tag_group_memo_editor_html(
+                        gid, "グループ「" + group_path(gid) + "」",
+                        group_memos.get(gid, ""),
+                        group_memo_flags.get(gid, False),
+                        app.csrf)
+                    + "</div>"
+                    for gid in tag_group_ids_for_tags(
+                        tag_groups, tag_group_members, [tag]))
                 memo_cell = (
                     f"<details><summary>{memo_summary}</summary>"
                     + f"<form method='post' action='/tags/memo' "
@@ -15499,7 +15867,8 @@ pollScan();
                       f"メモを保存</button> "
                       f"<span class='small'>空欄で保存すると"
                       f"メモは消えます。</span>"
-                      f"</form></details>")
+                      f"</form>"
+                    + group_memo_blocks + "</details>")
                 return (
                     f"<tr><td>{esc(tag)}</td>"
                     f"<td>{esc(group_path(tag_group_members[tag])) if tag in tag_group_members else ''}</td>"
@@ -15600,10 +15969,14 @@ pollScan();
 タグ名を変更するとメモも新しい名前に移り、同名タグと統合する場合は
 両方のメモが連結されます。案件からタグを外してもメモは消えません。
 メモを空欄で保存すると消えます。
+グループごとのメモも同じように残せます。グループのメモは、
+そのグループと下位グループの全てのタグで、タグごとのメモと
+一緒に表示されます。
 編集は通常表示で行い、メモごとの「マークダウンで表示」に
 チェックすると、そのメモだけマークダウン表示に切り替わります。
 チェックの状態はメモごとに記憶され、次に開いたときも同じ表示に
-なります。</p>
+なります。案件画面やタグ・グループで絞り込んだ一覧・詳細検索でも、
+空のメモを含めて枠が表示され、その場で編集できます。</p>
 <div class="table-wrap"><table><tr><th>タグ</th><th>グループ</th><th>案件数</th><th></th><th>タグごとのメモ</th><th>名前の変更</th></tr>
 {tag_rows or '<tr><td colspan="6">タグはまだありません。案件画面や案件一覧の一括タグ付けで付けられます。</td></tr>'}
 </table></div>
@@ -16765,7 +17138,12 @@ pollBulk();
                 self.redirect("/tags?msg="
                               + urllib.parse.quote(message))
             elif path == "/tags/memo":
+                # The tags page form redirects back there;
+                # the in-place editors elsewhere post with
+                # ajax=1 and stay on their page, so unsaved
+                # edits around them survive the save.
                 tag = form.get("tag", "").strip()
+                ajax = form.get("ajax") == "1"
                 try:
                     saved = store.set_tag_memo(
                         tag, form.get("memo", ""),
@@ -16779,7 +17157,45 @@ pollBulk();
                         if saved else
                         f"タグ「{tag}」のメモを消しました")
                 except ValueError as exc:
+                    if ajax:
+                        self.send_html(
+                            f"保存できませんでした: {exc}",
+                            status=400)
+                        return
                     message = f"保存できませんでした: {exc}"
+                if ajax:
+                    self.send_html(message)
+                    return
+                self.redirect("/tags?msg="
+                              + urllib.parse.quote(message))
+            elif path == "/tags/groups/memo":
+                # Same shape as the tag memo save: the
+                # in-place editors post with ajax=1 and stay
+                # on their page.
+                ajax = form.get("ajax") == "1"
+                try:
+                    group_id = int(form.get("group_id") or 0)
+                except (TypeError, ValueError):
+                    group_id = 0
+                label = store.tag_group_path(group_id)
+                try:
+                    saved = store.set_tag_group_memo(
+                        group_id, form.get("memo", ""))
+                    message = (
+                        f"グループ「{label}」のメモを"
+                        "保存しました" if saved else
+                        f"グループ「{label}」のメモを"
+                        "消しました")
+                except ValueError as exc:
+                    if ajax:
+                        self.send_html(
+                            f"保存できませんでした: {exc}",
+                            status=400)
+                        return
+                    message = f"保存できませんでした: {exc}"
+                if ajax:
+                    self.send_html(message)
+                    return
                 self.redirect("/tags?msg="
                               + urllib.parse.quote(message))
             elif path == "/tags/groups/add":
@@ -16808,7 +17224,8 @@ pollBulk();
                         int(path.split("/")[3])):
                     message = (
                         "タググループを削除しました。タグ自体は"
-                        "残っています")
+                        "残っています。"
+                        "このグループのメモは消えました")
                 else:
                     message = (
                         "グループが見つかりません。すでに削除"
@@ -17118,6 +17535,9 @@ pollBulk();
                     elif kind == "tag":
                         ok = store.set_tag_memo_markdown(
                             key, checked)
+                    elif kind == "tag_group":
+                        ok = store.set_tag_group_memo_markdown(
+                            int(key), checked)
                     else:
                         ok = False
                 except (TypeError, ValueError) as exc:
