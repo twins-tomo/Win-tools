@@ -2148,7 +2148,11 @@ class TagGroupTest(unittest.TestCase):
         self.assertIn("closeTagGroup", body)
         self.assertIn("closeMenuGroup", body)
         self.assertIn("tagMenuPinnedGroups", body)
-        self.assertNotIn("mouseenter", body)
+        # Group hover uses pointer events; the only
+        # mouseenter left is the excerpt popup placement.
+        self.assertIn("snippet.addEventListener('mouseenter'",
+                      body)
+        self.assertIn("tip-flip-x", body)
         # Candidates stay inside the hidden panels: no div
         # group nodes to break out of the paragraph, and the
         # quick picker panel is present and hidden.
@@ -3870,21 +3874,21 @@ class PriorityOneFixTest(unittest.TestCase):
         box = self.mailbox_with("a", [("a1@example.jp", "案件A", "本文A")])
         source = self.add("sylpheed", box)
         self.store.scan_source(source)
-        real_walk = mcm.os.walk
+        real_scandir = mcm.os.scandir
 
-        def broken_walk(root, onerror=None):
-            # A subdirectory that cannot be listed: os.walk
-            # reports it through onerror and skips its contents.
-            if onerror is not None:
-                onerror(PermissionError(
-                    13, "Permission denied", str(box / "inbox")))
-            yield str(root), [], []
+        def broken_scandir(path):
+            # A subdirectory that cannot be listed: the walk
+            # records the error and skips its contents.
+            if str(path).endswith("inbox"):
+                raise PermissionError(
+                    13, "Permission denied", str(path))
+            return real_scandir(path)
 
-        mcm.os.walk = broken_walk
+        mcm.os.scandir = broken_scandir
         try:
             result = self.store.scan_source(source)
         finally:
-            mcm.os.walk = real_walk
+            mcm.os.scandir = real_scandir
         self.assertTrue(result["errors"])
         self.assertEqual(result["missing_locations"], 0)
         self.assertEqual(self.store.count_cases(only_missing=True), 0)
@@ -4035,14 +4039,18 @@ class PriorityOneFixTest(unittest.TestCase):
         app._auto_scan_last = 0.0
         entered = threading.Event()
         release = threading.Event()
-        real_count = mcm.count_source_messages
+        real_scanner = mcm.SCANNERS["sylpheed"]
 
-        def blocking_count(src, since=None):
+        def blocking_scanner(src, errors, since=None,
+                             warnings=None):
+            # A quick scan with a basis no longer pre-counts,
+            # so block in the scanner itself.
             entered.set()
             release.wait(10)
-            return real_count(src, since=since)
+            yield from real_scanner(
+                src, errors, since=since, warnings=warnings)
 
-        mcm.count_source_messages = blocking_count
+        mcm.SCANNERS["sylpheed"] = blocking_scanner
         try:
             self.assertTrue(app.start_scan(quick=True, automatic=True))
             self.assertTrue(entered.wait(10))
@@ -4068,7 +4076,7 @@ class PriorityOneFixTest(unittest.TestCase):
             worker.join(10)
         finally:
             release.set()
-            mcm.count_source_messages = real_count
+            mcm.SCANNERS["sylpheed"] = real_scanner
         self.assertFalse(worker.is_alive())
         self.assertNotIn("error", outcome)
         self.assertEqual(outcome["result"], (0, 0))
@@ -5521,7 +5529,11 @@ class PriorityFourFixTest(unittest.TestCase):
         self.assertIn("並び順・件数・絞り込み結果は再読み込みで"
                       "最新になります", body)
         self.assertIn("markListStale();", body)
-        self.assertIn("button.remove();", body)
+        # Clearing the badge keeps its hidden slot, so the
+        # status column does not shrink and shift the table.
+        self.assertIn("hideNewBadge(button);", body)
+        self.assertIn("badge new new-slot", body)
+        self.assertNotIn("button.remove();", body)
         self.assertIn("clearSearchConditions(this.form)", body)
         self.assertIn("条件を初期値に戻しました。"
                       "検索ボタンで検索します", body)
@@ -5901,6 +5913,258 @@ class PriorityFourFixTest(unittest.TestCase):
         self.assertTrue((self.root / "app.log.1").exists())
 
 
+
+
+class V0927Test(unittest.TestCase):
+    """別対応中 status and colors, quick-scan and top-page
+    speed work, badge slot, and excerpt popup placement."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = mcm.Store(self.root / "data")
+        inbox = self.root / "mail" / "inbox"
+        inbox.mkdir(parents=True)
+        self.inbox = inbox
+        (inbox / "1").write_bytes(make_mail(
+            "v27@example.jp", "案件です", "本文です"))
+        self.source = self.store.get_source(
+            self.store.add_source(
+                "mail", "sylpheed", str(self.root / "mail")))
+        self.store.scan_source(self.source)
+        self.case = self.store.list_cases()[0]
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def start_server(self):
+        app = mcm.App(self.store)
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0), mcm.make_handler(app))
+        threading.Thread(target=server.serve_forever,
+                         daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        return app, server.server_address[1]
+
+    def request(self, port, method, path, form=None):
+        body = (urllib.parse.urlencode(form)
+                if isinstance(form, (dict, list)) else form)
+        headers = {}
+        if body is not None:
+            headers["Content-Type"] = \
+                "application/x-www-form-urlencoded"
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", port, timeout=10)
+        try:
+            conn.request(method, path, body=body,
+                         headers=headers)
+            response = conn.getresponse()
+            return (response.status,
+                    response.read().decode("utf-8", "replace"))
+        finally:
+            conn.close()
+
+    def test_betsu_taiou_status_everywhere(self):
+        self.assertEqual(
+            mcm.STATUSES,
+            ["未対応", "対応中", "別対応中", "保留", "完了"])
+        case_id = int(self.case["id"])
+        self.store.update_case(
+            case_id, "別対応中", "中", "", "", "")
+        self.assertEqual(
+            self.store.get_case(case_id)["status"], "別対応中")
+        self.assertEqual(
+            self.store.count_cases(status="別対応中"), 1)
+        self.assertEqual(
+            self.store.search_cases(
+                {"status": "別対応中"})[0]["id"], case_id)
+        self.store.bulk_update_status([case_id], "保留")
+        self.store.bulk_update_status([case_id], "別対応中")
+        self.assertEqual(
+            self.store.get_case(case_id)["status"], "別対応中")
+        # List order: 対応中, then 別対応中, then 保留.
+        (self.inbox / "2").write_bytes(make_mail(
+            "v27b@example.jp", "別の案件", "本文です"))
+        (self.inbox / "3").write_bytes(make_mail(
+            "v27c@example.jp", "三つ目の案件", "本文です"))
+        self.store.scan_source(
+            self.store.get_source(self.source.id))
+        cases = {c["title"]: c for c in self.store.list_cases()}
+        self.store.update_case(
+            int(cases["別の案件"]["id"]), "保留", "中", "", "", "")
+        self.store.update_case(
+            int(cases["三つ目の案件"]["id"]), "対応中", "中",
+            "", "", "")
+        order = [c["status"] for c in self.store.list_cases()]
+        self.assertEqual(order, ["対応中", "別対応中", "保留"])
+        # The list-order index carries the new status.
+        sql = self.store.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'idx_cases_list_order'").fetchone()[0]
+        self.assertIn("別対応中", sql)
+
+    def test_status_colors_default_and_setting(self):
+        colors = mcm.status_colors_from_setting("")
+        self.assertEqual(colors["対応中"], "#d3e5ff")
+        self.assertEqual(colors["保留"], "#ffe9b8")
+        self.assertEqual(colors["別対応中"], "#d6f0d8")
+        self.assertEqual(
+            mcm.status_colors_from_setting("not json"), colors)
+        self.assertEqual(
+            mcm.status_text_color("#000000"), "#ffffff")
+        app, port = self.start_server()
+        status, body = self.request(port, "GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("--status-2-bg:#d6f0d8", body)
+        self.assertIn("ステータスの背景色", body)
+        self.assertIn("name='status_color_2'", body)
+        form = {"csrf": app.csrf}
+        for index in range(len(mcm.STATUSES)):
+            form[f"status_color_{index}"] = "#aabbcc"
+        status, _body = self.request(
+            port, "POST", "/settings/status-colors", form=form)
+        self.assertEqual(status, 303)
+        status, body = self.request(port, "GET", "/")
+        self.assertIn("--status-1-bg:#aabbcc", body)
+        # A bad color is refused with nothing saved.
+        form["status_color_1"] = "red;evil"
+        self.request(
+            port, "POST", "/settings/status-colors", form=form)
+        status, body = self.request(port, "GET", "/")
+        self.assertIn("--status-1-bg:#aabbcc", body)
+        # Reset returns to the defaults.
+        self.request(
+            port, "POST", "/settings/status-colors",
+            form={"csrf": app.csrf,
+                  "reset_status_colors": "1"})
+        status, body = self.request(port, "GET", "/")
+        self.assertIn("--status-1-bg:#d3e5ff", body)
+
+    def test_status_labels_rename_display_only(self):
+        labels = mcm.status_labels_from_setting(
+            '{"対応中": "作業中", "保留": "保留", "完了": ""}')
+        self.assertEqual(labels["対応中"], "作業中")
+        self.assertEqual(labels["完了"], "完了")
+        self.assertEqual(
+            mcm.status_labels_from_setting("not json")["対応中"],
+            "対応中")
+        # A duplicated name falls back to the default.
+        dup = mcm.status_labels_from_setting(
+            '{"未対応": "同じ", "対応中": "同じ"}')
+        self.assertEqual(dup["未対応"], "同じ")
+        self.assertEqual(dup["対応中"], "対応中")
+        app, port = self.start_server()
+        form = {"csrf": app.csrf}
+        for index, status in enumerate(mcm.STATUSES):
+            form[f"status_label_{index}"] = status
+        form["status_label_1"] = "作業中"
+        form["status_label_4"] = "済み"
+        status, _body = self.request(
+            port, "POST", "/settings/status-labels", form=form)
+        self.assertEqual(status, 303)
+        # List, case, search, and tags pages show the new
+        # names while option values stay internal.
+        case_id = int(self.case["id"])
+        self.store.update_case(
+            case_id, "対応中", "中", "", "", "")
+        for path in ("/", f"/case/{case_id}", "/search", "/tags"):
+            status, body = self.request(port, "GET", path)
+            self.assertEqual(status, 200, path)
+            self.assertIn(
+                "<option value='対応中' selected>作業中</option>"
+                if path in ("/", f"/case/{case_id}")
+                else "作業中", body, path)
+        status, body = self.request(port, "GET", "/")
+        self.assertIn("value='完了'>済み</option>", body)
+        self.assertIn("name='status_label_1'", body)
+        # Internal value, order, and colors are untouched.
+        self.assertEqual(
+            self.store.get_case(case_id)["status"], "対応中")
+        self.assertEqual(self.store.count_cases(status="対応中"), 1)
+        self.assertIn("--status-1-bg:#d3e5ff", body)
+        # Saving a renamed status from the list row works
+        # because the posted value is the internal one.
+        status, _body = self.request(
+            port, "POST", f"/cases/{case_id}/status",
+            form={"csrf": app.csrf, "value": "完了",
+                  "expected": "対応中"})
+        self.assertEqual(
+            self.store.get_case(case_id)["status"], "完了")
+        # Duplicate names are refused with nothing saved.
+        form["status_label_2"] = "作業中"
+        self.request(
+            port, "POST", "/settings/status-labels", form=form)
+        self.assertEqual(
+            self.store.status_labels()["別対応中"], "別対応中")
+        self.assertEqual(
+            self.store.status_labels()["対応中"], "作業中")
+        # Blank returns that one to the default; reset all.
+        form["status_label_2"] = "別対応中"
+        form["status_label_1"] = ""
+        self.request(
+            port, "POST", "/settings/status-labels", form=form)
+        self.assertEqual(
+            self.store.status_labels()["対応中"], "対応中")
+        self.assertEqual(self.store.status_labels()["完了"], "済み")
+        self.request(
+            port, "POST", "/settings/status-labels",
+            form={"csrf": app.csrf,
+                  "reset_status_labels": "1"})
+        self.assertEqual(self.store.status_labels()["完了"], "完了")
+
+    def test_quick_scan_skips_precount_and_keeps_cache(self):
+        # Warm the aggregates, then a quick scan that finds
+        # nothing new must neither pre-count nor drop them.
+        # The basis reaches two minutes back, so age the file
+        # past it first.
+        old = time.time() - 3600
+        mcm.os.utime(self.inbox / "1", (old, old))
+        self.store.stats()
+        self.store.count_cases()
+        self.store.list_cases()
+        cached_keys = set(self.store._agg_cache)
+        self.assertTrue(cached_keys)
+        real_count = mcm.count_source_messages
+        calls = []
+
+        def counting(src, since=None):
+            calls.append(since)
+            return real_count(src, since=since)
+
+        mcm.count_source_messages = counting
+        try:
+            result = self.store.scan_source(
+                self.store.get_source(self.source.id),
+                quick=True)
+        finally:
+            mcm.count_source_messages = real_count
+        self.assertEqual(result["found"], 0)
+        self.assertEqual(calls, [])
+        self.assertTrue(
+            cached_keys.issubset(set(self.store._agg_cache)))
+        # A normal scan still pre-counts.
+        mcm.count_source_messages = counting
+        try:
+            self.store.scan_source(
+                self.store.get_source(self.source.id))
+        finally:
+            mcm.count_source_messages = real_count
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(
+            cached_keys.issubset(set(self.store._agg_cache)))
+
+    def test_badge_slot_and_popup_flip_in_page(self):
+        app, port = self.start_server()
+        status, body = self.request(port, "GET", "/")
+        self.assertEqual(status, 200)
+        # No new flag on the only case: the hidden slot keeps
+        # the status column width.
+        self.assertIn("badge new new-slot", body)
+        self.assertIn("tip-flip-x", body)
+        self.assertIn("tip-flip-y", body)
+        self.assertIn("max-width:calc(100vw - 24px)", body)
 
 
 if __name__ == "__main__":
