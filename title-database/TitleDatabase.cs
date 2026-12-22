@@ -17,14 +17,14 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("Title Database")]
 [assembly: AssemblyCompany("Win-tools")]
 [assembly: AssemblyDescription("Episode and title lists in SQLite, with import, search and display.")]
-[assembly: AssemblyVersion("0.4.1.0")]
-[assembly: AssemblyFileVersion("0.4.1.0")]
+[assembly: AssemblyVersion("0.5.0.0")]
+[assembly: AssemblyFileVersion("0.5.0.0")]
 
 namespace TitleDatabaseApp
 {
     internal static class Program
     {
-        public const string Version = "0.4.1";
+        public const string Version = "0.5.0";
         private static Mutex singleInstance;
 
         [STAThread]
@@ -514,6 +514,7 @@ namespace TitleDatabaseApp
                 if (name.Length == 0) name = "項目" + (i + 1).ToString(CultureInfo.InvariantCulture);
                 if (string.Equals(name, "_edited_at", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(name, "_deleted", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, "_uuid", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(name, "rowid", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(name, "oid", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(name, "_rowid_", StringComparison.OrdinalIgnoreCase))
@@ -1873,6 +1874,33 @@ namespace TitleDatabaseApp
             if (!all.Contains("_deleted"))
                 db.Execute("ALTER TABLE " + SqliteDb.QuoteIdent(tableName) +
                     " ADD COLUMN \"_deleted\" INTEGER NOT NULL DEFAULT 0", null);
+            if (!all.Contains("_uuid"))
+                db.Execute("ALTER TABLE " + SqliteDb.QuoteIdent(tableName) +
+                    " ADD COLUMN \"_uuid\" TEXT", null);
+            // Give every record a stable unique ID (used to merge copies
+            // edited on different devices). Backfill rows that lack one.
+            List<string[]> missingUuidRows = db.Query(
+                "SELECT rowid FROM " + SqliteDb.QuoteIdent(tableName) +
+                " WHERE \"_uuid\" IS NULL OR \"_uuid\" = ''", null);
+            foreach (string[] missingUuidRow in missingUuidRows)
+            {
+                db.Execute("UPDATE " + SqliteDb.QuoteIdent(tableName) +
+                    " SET \"_uuid\" = ? WHERE rowid = ?",
+                    new string[] { Guid.NewGuid().ToString("D"),
+                        missingUuidRow[0] });
+            }
+            try
+            {
+                db.Execute("CREATE UNIQUE INDEX IF NOT EXISTS " +
+                    SqliteDb.QuoteIdent(tableName + "_uuid_idx") +
+                    " ON " + SqliteDb.QuoteIdent(tableName) +
+                    " (\"_uuid\")", null);
+            }
+            catch (Exception uuidIndexError)
+            {
+                Logger.Write("UUID index failed for " + tableName + ": " +
+                    uuidIndexError.Message);
+            }
         }
 
         private List<string> GetAllColumns(string tableName)
@@ -1892,7 +1920,8 @@ namespace TitleDatabaseApp
             List<string> columns = new List<string>();
             foreach (string column in GetAllColumns(tableName))
             {
-                if (column != "_edited_at" && column != "_deleted")
+                if (column != "_edited_at" && column != "_deleted" &&
+                    column != "_uuid")
                     columns.Add(column);
             }
             return columns;
@@ -2501,7 +2530,7 @@ namespace TitleDatabaseApp
 
         private static string NowText()
         {
-            return DateTime.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+            return DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
         }
 
         private void CreateTable(string tableName, List<string> columns)
@@ -2514,9 +2543,14 @@ namespace TitleDatabaseApp
                 sql.Append(SqliteDb.QuoteIdent(columns[i])).Append(" TEXT");
             }
             if (columns.Count > 0) sql.Append(", ");
-            sql.Append("\"_edited_at\" TEXT, \"_deleted\" INTEGER NOT NULL DEFAULT 0");
+            sql.Append("\"_uuid\" TEXT, \"_edited_at\" TEXT, " +
+                "\"_deleted\" INTEGER NOT NULL DEFAULT 0");
             sql.Append(")");
             db.Execute(sql.ToString(), null);
+            db.Execute("CREATE UNIQUE INDEX " +
+                SqliteDb.QuoteIdent(tableName + "_uuid_idx") +
+                " ON " + SqliteDb.QuoteIdent(tableName) +
+                " (\"_uuid\")", null);
         }
 
         private void InsertRows(string tableName, List<string> targetColumns,
@@ -2530,24 +2564,25 @@ namespace TitleDatabaseApp
                 if (i > 0) sql.Append(", ");
                 sql.Append(SqliteDb.QuoteIdent(targetColumns[i]));
             }
-            sql.Append(", \"_edited_at\", \"_deleted\") VALUES (");
+            sql.Append(", \"_uuid\", \"_edited_at\", \"_deleted\") VALUES (");
             for (int i = 0; i < targetColumns.Count; i++)
             {
                 if (i > 0) sql.Append(", ");
                 sql.Append("?");
             }
-            sql.Append(", ?, 0)");
+            sql.Append(", ?, ?, 0)");
 
             List<string[]> parameterSets = new List<string[]>();
             foreach (string[] row in rows)
             {
-                string[] parameters = new string[targetColumns.Count + 1];
+                string[] parameters = new string[targetColumns.Count + 2];
                 for (int i = 0; i < targetColumns.Count; i++)
                 {
                     int source = mapping == null ? i : mapping[i];
                     parameters[i] = source >= 0 && source < row.Length ? row[source] : "";
                 }
-                parameters[targetColumns.Count] = NowText();
+                parameters[targetColumns.Count] = Guid.NewGuid().ToString("D");
+                parameters[targetColumns.Count + 1] = NowText();
                 parameterSets.Add(parameters);
             }
             db.ExecuteMany(sql.ToString(), parameterSets);
@@ -2796,7 +2831,7 @@ namespace TitleDatabaseApp
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
                 string name = dialog.Value.Trim();
                 if (name.Length == 0) return;
-                if (name == "_edited_at" || name == "_deleted" ||
+                if (name == "_edited_at" || name == "_deleted" || name == "_uuid" ||
                     string.Equals(name, "rowid", StringComparison.OrdinalIgnoreCase))
                 {
                     MessageBox.Show("その項目名は使えません。",
@@ -2849,7 +2884,8 @@ namespace TitleDatabaseApp
                 "削除済みのレコード " +
                 deleted.ToString("N0", CultureInfo.CurrentCulture) +
                 "件を完全に消し、データベースファイルを最適化します。" +
-                "元に戻せません。よろしいですか。",
+                "元に戻せません。複数端末のコピーを統合する予定がある場合は、" +
+                "削除の記録が消えるため実行しないでください。よろしいですか。",
                 "最適化", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
             if (answer != DialogResult.Yes) return;
             try
