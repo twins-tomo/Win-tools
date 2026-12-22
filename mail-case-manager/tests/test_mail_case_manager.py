@@ -6368,6 +6368,112 @@ class V0928Test(unittest.TestCase):
         self.assertNotIn("<strong>", plain)
         self.assertEqual(mcm.memo_html("  ", True), "")
 
+    def test_markdown_common_html_tags_sanitized(self):
+        html = mcm.render_markdown(
+            "一行目<br />二行目 "
+            "<kbd>Ctrl</kbd>+<kbd onclick='x()'>C</kbd>\n\n"
+            "<details>\n<summary>開く</summary>\n\n"
+            "**中身**\n\n</details>\n\n"
+            "<details open><summary>題</summary>本文</details>\n\n"
+            "<dl>\n<dt>用語</dt>\n<dd>説明 **太字**</dd>\n"
+            "<dt>次</dt><dd>説明2</dd>\n</dl>\n\n"
+            "<span style='color:red' onmouseover='x'>赤</span> "
+            "<a href='javascript:alert(1)'>危険</a> "
+            "<a href='&#106;avascript:alert(1)'>偽装</a> "
+            "<a href='https://example.jp' target='_blank'>"
+            "安全</a>\n\n"
+            "<pre>\n<b>そのまま</b>\n</pre>\n\n"
+            "<table><tr><th colspan='2' onclick='x'>見出し"
+            "</th></tr><tr><td>1</td><td>2</td></tr></table>\n\n"
+            "`<br>` と <input type='checkbox' checked> と "
+            "<input type='text' value='x'>\n\n"
+            "<img src='https://example.jp/x.png' onerror='x'> "
+            "<iframe src='https://example.jp'></iframe>")
+        self.assertIn("一行目<br>二行目", html)
+        self.assertIn("<kbd>Ctrl</kbd>+<kbd>C</kbd>", html)
+        self.assertIn("<details>\n<summary>開く</summary>", html)
+        self.assertIn("<p><strong>中身</strong></p></details>",
+                      html)
+        self.assertIn(
+            "<details open><summary>題</summary>本文</details>",
+            html)
+        self.assertIn("<dl>\n<dt>用語</dt>", html)
+        self.assertIn("<dd>説明 <strong>太字</strong></dd>", html)
+        self.assertIn("<dt>次</dt><dd>説明2</dd>", html)
+        # Attributes other than the safe few never pass.
+        self.assertIn("<span>赤</span>", html)
+        self.assertNotIn("style=", html)
+        self.assertNotIn("onclick", html)
+        self.assertNotIn("onmouseover", html)
+        self.assertNotIn("onerror='", html)
+        self.assertNotIn("javascript:", html)
+        self.assertIn("<a>危険</a>", html)
+        self.assertIn("<a>偽装</a>", html)
+        self.assertIn(
+            "<a href='https://example.jp' "
+            "rel='noopener noreferrer'>安全</a>", html)
+        self.assertNotIn("target=", html)
+        # Preformatted text and inline code stay literal.
+        self.assertIn("<pre>&lt;b&gt;そのまま&lt;/b&gt;", html)
+        self.assertIn("<code>&lt;br&gt;</code>", html)
+        self.assertIn("<th colspan='2'>見出し</th>", html)
+        self.assertIn(
+            "<input type='checkbox' disabled checked>", html)
+        # Tags outside the allowlist stay visible text, and
+        # a URL inside one does not become a link.
+        self.assertIn("&lt;input type=", html)
+        self.assertIn("&lt;img src=", html)
+        self.assertNotIn("<img", html)
+        self.assertNotIn("<iframe", html)
+        self.assertNotIn("href='https://example.jp/x.png'", html)
+
+    def test_empty_memo_frames_collapse_side_by_side(self):
+        work = self.store.create_tag_group("仕事")
+        self.store.assign_tags_to_group(["請求"], work)
+        self.store.set_tag_memo("見積", "見積のメモ")
+        cards = mcm.tag_memo_cards_html(
+            self.store, ["請求", "見積"], "csrf")
+        # Empty group and tag memos are collapsed menus in
+        # one row; the filled memo shows in full.
+        self.assertIn("<div class='memo-cards'>", cards)
+        self.assertEqual(
+            cards.count(
+                "<details class='card memo-card "
+                "memo-empty-card'>"), 2)
+        self.assertIn(
+            "<summary><strong>グループ「仕事」のメモ</strong> ",
+            cards)
+        self.assertIn(
+            "<summary><strong>タグ「請求」のメモ</strong> ",
+            cards)
+        self.assertIn(
+            "<div class='card memo-card'>"
+            "<strong>タグ「見積」のメモ</strong>", cards)
+        self.assertIn("見積のメモ", cards)
+        # Opening a collapsed menu widens it to the row.
+        self.assertIn(
+            ".memo-cards>details.memo-empty-card{flex:0 1 auto",
+            mcm.CSS)
+        self.assertIn(
+            ".memo-cards>details.memo-empty-card[open]"
+            "{flex:1 1 100%}", mcm.CSS)
+        # The case page uses the same collapsed menus.
+        self.store.update_case(
+            self.case_id, "対応中", "中", "",
+            "案件メモ", "請求, 見積")
+        app, port = self.start_server()
+        status, body = self.request(
+            port, "GET", f"/case/{self.case_id}")
+        self.assertEqual(status, 200)
+        self.assertIn("<div class='memo-cards'>", body)
+        self.assertEqual(
+            body.count(
+                "<details class='card memo-card "
+                "memo-empty-card'>"), 2)
+        self.assertIn(
+            "<summary><span class='badge'>請求</span> ", body)
+        self.assertIn("見積のメモ", body)
+
     def test_tag_memo_lifecycle_and_rename_merge(self):
         self.store.update_case(
             self.case_id, "対応中", "中", "", "案件メモ", "請求")
