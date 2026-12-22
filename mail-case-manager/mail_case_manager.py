@@ -61,14 +61,14 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.27"
+VERSION = "0.9.28"
 # Database schema version, recorded in PRAGMA user_version.
 # Bump when a release changes the schema in a way older
 # releases cannot safely read; a database newer than this is
 # refused instead of being opened (and possibly mangled) by
 # an older release.  Databases from before versioning report
 # 0 and are treated as this baseline.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 # app.log rotation: a few MB each, a few generations, so the
 # log cannot grow without bound on a long-lived install.
 LOG_MAX_BYTES = 5 * 1024 * 1024
@@ -2929,6 +2929,11 @@ CREATE TABLE IF NOT EXISTS tag_group_tags (
 );
 CREATE INDEX IF NOT EXISTS idx_tag_group_tags_group
     ON tag_group_tags(group_id);
+CREATE TABLE IF NOT EXISTS tag_memos (
+    tag TEXT PRIMARY KEY,
+    memo TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS allowed_ips (
     id INTEGER PRIMARY KEY,
     network TEXT NOT NULL UNIQUE,
@@ -4728,6 +4733,9 @@ class Store:
             tag_group_tags = [dict(r) for r in conn.execute(
                 "SELECT tag, group_id FROM tag_group_tags "
                 "ORDER BY tag")]
+            tag_memos = [dict(r) for r in conn.execute(
+                "SELECT tag, memo, updated_at FROM tag_memos "
+                "ORDER BY tag")]
             internal = ("agg_epoch", "agg_snapshot",
                         "storage_migration_done",
                         "storage_migration_cursor",
@@ -4750,6 +4758,7 @@ class Store:
             "allowed_ips": allowed,
             "tag_groups": tag_groups,
             "tag_group_tags": tag_group_tags,
+            "tag_memos": tag_memos,
             "settings": settings,
         }
 
@@ -9300,6 +9309,12 @@ class Store:
             for (value,) in conn.execute(
                     "SELECT DISTINCT tag FROM tag_rules WHERE tag <> ''"):
                 tags.extend(parse_tags(value))
+            # A tag with only a memo is still a known tag, so
+            # the memo cannot be orphaned out of sight when
+            # the last case or rule using the tag goes away.
+            for (value,) in conn.execute(
+                    "SELECT tag FROM tag_memos WHERE memo <> ''"):
+                tags.append(value)
             return sorted(set(tags))
 
     def tag_counts(self) -> list[tuple[str, int]]:
@@ -9339,6 +9354,9 @@ class Store:
                     "SELECT DISTINCT tag FROM tag_rules WHERE tag <> ''"):
                 for tag in parse_tags(value):
                     counts.setdefault(tag, 0)
+            for (value,) in conn.execute(
+                    "SELECT tag FROM tag_memos WHERE memo <> ''"):
+                counts.setdefault(value, 0)
         return sorted(counts.items(),
                       key=lambda item: (-item[1], item[0]))
 
@@ -9382,6 +9400,63 @@ class Store:
         with self.lock:
             return {r[0]: int(r[1]) for r in self.conn.execute(
                 "SELECT tag, group_id FROM tag_group_tags")}
+
+    # -- tag memos --------------------------------------------------------
+    # One memo per tag, beside the per-case memo.  The memo
+    # keeps the tag known (listed, renameable) even when no
+    # case or rule uses it any more; clearing the memo is
+    # what removes that last trace.  Removing the tag from
+    # cases never touches the memo.
+    def tag_memos(self) -> dict:
+        """Tag name -> memo text, for tags with a memo."""
+        with self.lock:
+            return {r[0]: r[1] for r in self.conn.execute(
+                "SELECT tag, memo FROM tag_memos "
+                "WHERE memo <> ''")}
+
+    def get_tag_memo(self, tag: str) -> str:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT memo FROM tag_memos WHERE tag = ?",
+                (tag,)).fetchone()
+            return row[0] if row else ""
+
+    def set_tag_memo(self, tag: str, memo: str) -> bool:
+        """Save one tag memo; blank clears it.
+
+        Returns True when a memo is stored afterwards.  A
+        memo-only tag becomes a known tag, so the tag
+        aggregates are dropped like other tag writes."""
+        tag = (tag or "").strip()
+        if not tag or parse_tags(tag) != [tag] \
+                or any(ord(c) < 32 for c in tag) \
+                or tag.startswith(TAG_GROUP_VALUE_PREFIX):
+            raise ValueError(
+                "タグ名を指定してください。"
+                "カンマやセミコロンで区切る形や、"
+                f"{TAG_GROUP_VALUE_PREFIX} で始まる名前は"
+                "使えません")
+        if len(tag) > 200:
+            raise ValueError("タグ名は200文字以内にしてください")
+        memo = clean_text(memo)
+        drop = lambda key: key[0] in (  # noqa: E731
+            "all_tags", "tags_by_use")
+        if memo.strip():
+            self._write_small(
+                "INSERT INTO tag_memos(tag, memo, updated_at) "
+                "VALUES (?, ?, ?) ON CONFLICT(tag) DO UPDATE "
+                "SET memo = excluded.memo, "
+                "updated_at = excluded.updated_at",
+                (tag, memo, now_iso()), drop=drop)
+            return True
+        self._write_small(
+            "DELETE FROM tag_memos WHERE tag = ?", (tag,),
+            drop=drop)
+        return False
+
+    def memo_markdown(self) -> bool:
+        """Whether memos render as Markdown (display setting)."""
+        return self.get_setting("memo_markdown", "0") == "1"
 
     @staticmethod
     def _group_children(groups) -> dict:
@@ -9579,13 +9654,15 @@ class Store:
         Cases carry tags as a comma-joined string, so the
         rewrite runs per distinct tag string containing the
         old name instead of per case.  Auto-tag rules, the
-        group membership, and the pinned top-page tags follow
-        in the same transaction.  Renaming onto a tag that
-        already exists merges the two: cases carrying both
-        end up with one copy, and the merged tag keeps the
-        destination tag's group when it has one, otherwise
-        the old tag's group.  Returns what changed, including
-        whether it was a merge."""
+        group membership, the pinned top-page tags, and the
+        tag memo follow in the same transaction.  Renaming
+        onto a tag that already exists merges the two: cases
+        carrying both end up with one copy, the merged tag
+        keeps the destination tag's group when it has one
+        (otherwise the old tag's group), and two memos are
+        concatenated destination first, like a case merge,
+        so neither memo is lost.  Returns what changed,
+        including whether it was a merge."""
         old = old or ""
         new = (new or "").strip()
         if not old or parse_tags(old) != [old]:
@@ -9633,15 +9710,22 @@ class Store:
                             "WHERE tag IN (?, ?)", (old, new))}
                     top_tags = parse_tags(
                         self._stored_setting("top_tags"))
+                    memos = {
+                        r[0]: r[1] for r in self.conn.execute(
+                            "SELECT tag, memo FROM tag_memos "
+                            "WHERE tag IN (?, ?) "
+                            "AND memo <> ''", (old, new))}
                     if not case_strings and not rules \
                             and old not in members \
-                            and old not in top_tags:
+                            and old not in top_tags \
+                            and old not in memos:
                         raise ValueError(
                             "そのタグが見つかりません。"
                             "すでに名前が変わっている"
                             "可能性があります")
                     merged = (
                         new in members or new in top_tags
+                        or new in memos
                         or any(new in parse_tags(value)
                                for value, _count in
                                self.conn.execute(
@@ -9684,6 +9768,27 @@ class Store:
                                 "UPDATE tag_group_tags "
                                 "SET tag = ? WHERE tag = ?",
                                 (new, old))
+                    if old in memos:
+                        if new in memos:
+                            combined = memos[new].strip()
+                            extra = memos[old].strip()
+                            if extra and extra != combined:
+                                combined = (combined + "\n\n"
+                                            + extra
+                                            if combined
+                                            else extra)
+                            self.conn.execute(
+                                "UPDATE tag_memos SET memo = ?, "
+                                "updated_at = ? WHERE tag = ?",
+                                (combined, now, new))
+                            self.conn.execute(
+                                "DELETE FROM tag_memos "
+                                "WHERE tag = ?", (old,))
+                        else:
+                            self.conn.execute(
+                                "UPDATE tag_memos SET tag = ?, "
+                                "updated_at = ? WHERE tag = ?",
+                                (new, now, old))
                     updated_top = None
                     if old in top_tags:
                         updated_top = format_tags(
@@ -9714,6 +9819,7 @@ class Store:
                              or (len(key) > 13 and key[13]))))
                 return {"cases": changed_cases,
                         "rules": len(rules),
+                        "memo": old in memos,
                         "merged": bool(merged)}
 
     def bulk_update_tags(self, case_ids: list[int], tags,
@@ -10574,8 +10680,30 @@ th{background:#eef2f8}
 .status-2{background:var(--status-2-bg,#d6f0d8);color:var(--status-2-fg,#1c2430)}
 .status-3{background:var(--status-3-bg,#ffe9b8);color:var(--status-3-fg,#6b5310)}
 .status-4{background:var(--status-4-bg,#e0e0e0);color:var(--status-4-fg,#666)}
-tr.done td{background:#f0f0f0;color:#777}
+tr.status-row-0 td{background:var(--status-0-bg,#ffd9d9);color:var(--status-0-fg,#7a1f1f)}
+tr.status-row-1 td{background:var(--status-1-bg,#d3e5ff);color:var(--status-1-fg,#1d4470)}
+tr.status-row-2 td{background:var(--status-2-bg,#d6f0d8);color:var(--status-2-fg,#1c2430)}
+tr.status-row-3 td{background:var(--status-3-bg,#ffe9b8);color:var(--status-3-fg,#6b5310)}
+tr.status-row-4 td{background:var(--status-4-bg,#e0e0e0);color:var(--status-4-fg,#666)}
+tr[class*='status-row-'] td a{color:inherit}
+tr.done td{color:#777}
 tr.done td a{color:#666}
+.settings-section{padding:8px 0 2px}
+.settings-section:first-of-type{padding-top:2px}
+.settings-section h4{margin:0 0 6px;font-size:13px}
+hr.settings-sep{border:0;border-top:1px solid #dde2ea;margin:10px 0 2px}
+.memo-rendered{background:#fbfcfe;border:1px solid #e5e9f0;border-radius:6px;
+ padding:8px 12px;margin:6px 0;font-size:14px;line-height:1.6;overflow-wrap:anywhere}
+.memo-plain{white-space:pre-wrap;word-break:break-word}
+.memo-rendered>:first-child{margin-top:0}
+.memo-rendered>:last-child{margin-bottom:0}
+.memo-rendered pre{background:#eef2f8;border-radius:6px;padding:8px 10px;overflow:auto}
+.memo-rendered code{background:#eef2f8;border-radius:4px;padding:0 4px}
+.memo-rendered pre code{background:none;padding:0}
+.memo-rendered blockquote{margin:6px 0;padding:2px 12px;
+ border-left:3px solid #c4ccd8;color:#3c4657}
+.memo-rendered table{width:auto}
+.tag-memo-form textarea{width:100%;max-width:560px}
 select.row-status{padding:2px 4px;font-size:13px}
 input,select,textarea{padding:6px 8px;border:1px solid #c4ccd8;border-radius:6px;font-size:14px}
 button{padding:6px 14px;border:0;border-radius:6px;background:var(--accent);color:#fff;cursor:pointer}
@@ -10583,12 +10711,12 @@ button.sub{background:#e8edf5;color:var(--accent)}
 .body{white-space:pre-wrap;word-break:break-word;background:#fbfcfe;border:1px solid #e5e9f0;
  border-radius:6px;padding:12px;font-size:14px;line-height:1.6}
 .small{font-size:12px;color:#5a6577}.snippet{color:#5a6577;font-size:13px;position:relative}
-.snippet[data-tip]:hover::after,.snippet[data-tip]:focus::after{content:attr(data-tip);position:absolute;left:0;top:100%;z-index:20;
+.snippet[data-tip].tip-visible::after{content:attr(data-tip);position:absolute;left:0;top:100%;z-index:20;
  width:480px;max-width:calc(100vw - 24px);max-height:320px;overflow:auto;white-space:pre-wrap;word-break:break-word;
  background:#fff;color:#222;border:1px solid #b9c4d6;border-radius:6px;padding:10px 12px;
  box-shadow:0 4px 16px rgba(0,0,0,.18);font-size:13px;line-height:1.6}
-.snippet[data-tip].tip-flip-x:hover::after,.snippet[data-tip].tip-flip-x:focus::after{left:auto;right:0}
-.snippet[data-tip].tip-flip-y:hover::after,.snippet[data-tip].tip-flip-y:focus::after{top:auto;bottom:100%}
+.snippet[data-tip].tip-flip-x.tip-visible::after{left:auto;right:0}
+.snippet[data-tip].tip-flip-y.tip-visible::after{top:auto;bottom:100%}
 select.row-priority{padding:2px 4px;font-size:13px}
 input.row-due{padding:2px 4px;font-size:13px}
 .due-view{display:block;width:100%;min-height:1.2em;cursor:pointer}
@@ -10697,6 +10825,330 @@ button.due-view{background:none;color:inherit;font:inherit;
 
 def esc(value) -> str:
     return html.escape(clean_text(value), quote=True)
+
+
+# --------------------------------------------------------------------------
+# Memo Markdown (small, safe subset; no external library)
+# --------------------------------------------------------------------------
+# Memos are user-typed text shown back in the browser, so raw
+# HTML in a memo must never become live markup: every piece of
+# memo text is escaped, and only the tags generated here are
+# emitted.  Links are limited to http, https, and mailto.
+# Supported: headings, paragraphs and line breaks, bold,
+# italic, strikethrough, inline code, fenced code blocks,
+# block quotes, ordered and unordered lists (nested by
+# indentation, with task checkboxes), tables, horizontal
+# rules, links, and bare http/https URLs.  Images and raw
+# HTML are not supported and show as plain text.
+
+_MARKDOWN_LINK_RE = re.compile(
+    r"\[([^\]\n]+)\]\(\s*"
+    r"([^)\s]+(?:\([^)\s]*\)[^)\s]*)*)"
+    r"(?:\s+\"[^\"]*\")?\s*\)")
+
+
+def _markdown_esc(value) -> str:
+    """Escape memo text without trimming it: esc() strips,
+    which would eat the spaces around inline markup."""
+    text = str(value or "").replace("\x00", "")
+    text = text.encode("utf-8", "replace").decode(
+        "utf-8", "replace")
+    return html.escape(text, quote=True)
+_MARKDOWN_AUTOLINK_RE = re.compile(
+    r"https?://[^\s<>\"']+")
+
+
+def _markdown_link_url(url: str) -> str | None:
+    url = (url or "").strip()
+    lowered = url.lower()
+    if lowered.startswith(("http://", "https://", "mailto:")):
+        return url
+    return None
+
+
+def _markdown_inline(text: str, allow_links: bool = True) -> str:
+    """Inline Markdown to HTML, escaping everything else."""
+    parts = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        ch = text[pos]
+        # Inline code: content is literal.
+        if ch == "`":
+            end = text.find("`", pos + 1)
+            if end > pos:
+                parts.append(
+                    "<code>" + _markdown_esc(text[pos + 1:end]) + "</code>")
+                pos = end + 1
+                continue
+        # Image syntax is not supported; keep the alt text
+        # visible instead of loading anything external.
+        if allow_links and text.startswith("![", pos):
+            match = _MARKDOWN_LINK_RE.match(text, pos + 1)
+            if match:
+                parts.append(_markdown_esc(match.group(1)))
+                pos = match.end()
+                continue
+        if allow_links and ch == "[":
+            match = _MARKDOWN_LINK_RE.match(text, pos)
+            if match:
+                url = _markdown_link_url(match.group(2))
+                label = _markdown_inline(
+                    match.group(1), allow_links=False)
+                if url:
+                    parts.append(
+                        f"<a href='{_markdown_esc(url)}' "
+                        f"rel='noopener noreferrer'>{label}</a>")
+                else:
+                    parts.append(label)
+                pos = match.end()
+                continue
+        if allow_links and text.startswith(("http://", "https://"),
+                                          pos):
+            match = _MARKDOWN_AUTOLINK_RE.match(text, pos)
+            if match:
+                url = match.group(0).rstrip(".,;:!?。、")
+                trailing = match.group(0)[len(url):]
+                parts.append(
+                    f"<a href='{_markdown_esc(url)}' "
+                    f"rel='noopener noreferrer'>{_markdown_esc(url)}</a>"
+                    + _markdown_esc(trailing))
+                pos = match.end()
+                continue
+        matched = False
+        for marker, tag in (("**", "strong"), ("__", "strong"),
+                            ("~~", "del")):
+            if text.startswith(marker, pos):
+                end = text.find(marker, pos + len(marker))
+                if end > pos + len(marker):
+                    inner = _markdown_inline(
+                        text[pos + len(marker):end],
+                        allow_links=allow_links)
+                    parts.append(f"<{tag}>{inner}</{tag}>")
+                    pos = end + len(marker)
+                    matched = True
+                    break
+        if matched:
+            continue
+        if ch in "*_":
+            end = text.find(ch, pos + 1)
+            if end > pos + 1:
+                inner = _markdown_inline(
+                    text[pos + 1:end], allow_links=allow_links)
+                parts.append(f"<em>{inner}</em>")
+                pos = end + 1
+                continue
+        parts.append(_markdown_esc(ch))
+        pos += 1
+    return "".join(parts)
+
+
+def _markdown_list_html(items, start: int, indent: int):
+    """Render list items from index start at one indent level.
+
+    items: list of (indent, ordered, checked, text) where
+    checked is None, False, or True for task items.  Returns
+    (html, next_index).  Deeper-indented items nest inside
+    the preceding item."""
+    ordered = items[start][1]
+    tag = "ol" if ordered else "ul"
+    parts = [f"<{tag}>"]
+    index = start
+    while index < len(items):
+        item_indent, item_ordered, checked, text = items[index]
+        if item_indent < indent or item_ordered != ordered:
+            break
+        if item_indent > indent:
+            # Deeper items belong to the previous item; the
+            # caller handles them, so this is only a guard.
+            break
+        index += 1
+        body = _markdown_inline(text)
+        if checked is not None:
+            box = ("<input type='checkbox' disabled"
+                   + (" checked" if checked else "") + "> ")
+            body = box + body
+        nested = ""
+        while index < len(items) \
+                and items[index][0] > indent:
+            sub_html, index = _markdown_list_html(
+                items, index, items[index][0])
+            nested += sub_html
+        parts.append(f"<li>{body}{nested}</li>")
+    parts.append(f"</{tag}>")
+    return "".join(parts), index
+
+
+def render_markdown(text: str) -> str:
+    """Render the supported Markdown subset to safe HTML."""
+    lines = clean_text(text).replace("\r\n", "\n") \
+        .replace("\r", "\n").split("\n")
+    blocks = []
+    index = 0
+    total = len(lines)
+    list_re = re.compile(
+        r"^(\s*)([-*+]|\d+[.)])\s+(.*)$")
+    heading_re = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+    rule_re = re.compile(r"^\s*([-*_])(\s*\1){2,}\s*$")
+    task_re = re.compile(r"^\[([ xX])\]\s+(.*)$")
+
+    def is_table_separator(line: str) -> bool:
+        cells = [c.strip() for c in line.strip()
+                 .strip("|").split("|")]
+        return bool(cells) and all(
+            re.fullmatch(r":?-{1,}:?", c) for c in cells)
+
+    def table_cells(line: str) -> list:
+        return [c.strip() for c in line.strip()
+                .strip("|").split("|")]
+
+    while index < total:
+        line = lines[index]
+        if not line.strip():
+            index += 1
+            continue
+        # Fenced code block: literal, escaped.
+        if line.strip().startswith("```"):
+            index += 1
+            code = []
+            while index < total \
+                    and not lines[index].strip().startswith("```"):
+                code.append(lines[index])
+                index += 1
+            if index < total:
+                index += 1
+            blocks.append(
+                "<pre><code>" + _markdown_esc("\n".join(code))
+                + "</code></pre>")
+            continue
+        heading = heading_re.match(line)
+        if heading:
+            level = len(heading.group(1))
+            blocks.append(
+                f"<h{level}>"
+                + _markdown_inline(heading.group(2))
+                + f"</h{level}>")
+            index += 1
+            continue
+        if rule_re.match(line):
+            blocks.append("<hr>")
+            index += 1
+            continue
+        # Table: a pipe row followed by a separator row.
+        if "|" in line and index + 1 < total \
+                and is_table_separator(lines[index + 1]):
+            header = table_cells(line)
+            aligns = []
+            for cell in table_cells(lines[index + 1]):
+                if cell.startswith(":") and cell.endswith(":"):
+                    aligns.append("center")
+                elif cell.endswith(":"):
+                    aligns.append("right")
+                elif cell.startswith(":"):
+                    aligns.append("left")
+                else:
+                    aligns.append("")
+            index += 2
+            rows = []
+            while index < total and lines[index].strip() \
+                    and "|" in lines[index]:
+                rows.append(table_cells(lines[index]))
+                index += 1
+
+            def cell_html(cell_tag, value, align):
+                style = (f" style='text-align:{align}'"
+                         if align else "")
+                return (f"<{cell_tag}{style}>"
+                        + _markdown_inline(value)
+                        + f"</{cell_tag}>")
+
+            head = "".join(
+                cell_html("th", value,
+                          aligns[i] if i < len(aligns) else "")
+                for i, value in enumerate(header))
+            body_rows = ""
+            for row in rows:
+                cells = "".join(
+                    cell_html(
+                        "td",
+                        row[i] if i < len(row) else "",
+                        aligns[i] if i < len(aligns) else "")
+                    for i in range(len(header)))
+                body_rows += f"<tr>{cells}</tr>"
+            blocks.append(
+                "<div class='table-wrap'><table>"
+                f"<tr>{head}</tr>{body_rows}</table></div>")
+            continue
+        # Block quote: consecutive > lines, rendered inside.
+        if line.lstrip().startswith(">"):
+            quoted = []
+            while index < total \
+                    and lines[index].lstrip().startswith(">"):
+                stripped = lines[index].lstrip()[1:]
+                if stripped.startswith(" "):
+                    stripped = stripped[1:]
+                quoted.append(stripped)
+                index += 1
+            blocks.append(
+                "<blockquote>"
+                + render_markdown("\n".join(quoted))
+                + "</blockquote>")
+            continue
+        if list_re.match(line):
+            items = []
+            while index < total:
+                match = list_re.match(lines[index])
+                if not match:
+                    break
+                indent = len(match.group(1).expandtabs(2))
+                ordered = match.group(2)[0].isdigit()
+                text = match.group(3)
+                checked = None
+                task = task_re.match(text)
+                if task and not ordered:
+                    checked = task.group(1).lower() == "x"
+                    text = task.group(2)
+                items.append((indent, ordered, checked, text))
+                index += 1
+            rendered = ""
+            pos = 0
+            while pos < len(items):
+                chunk, pos = _markdown_list_html(
+                    items, pos, items[pos][0])
+                rendered += chunk
+            blocks.append(rendered)
+            continue
+        # Paragraph: until a blank line or another block.
+        para = [line.strip()]
+        index += 1
+        while index < total and lines[index].strip() \
+                and not heading_re.match(lines[index]) \
+                and not rule_re.match(lines[index]) \
+                and not list_re.match(lines[index]) \
+                and not lines[index].lstrip().startswith(">") \
+                and not lines[index].strip().startswith("```"):
+            para.append(lines[index].strip())
+            index += 1
+        blocks.append(
+            "<p>" + "<br>".join(
+                _markdown_inline(part) for part in para)
+            + "</p>")
+    return "".join(blocks)
+
+
+def memo_html(memo: str, markdown: bool) -> str:
+    """A memo as shown: rendered Markdown when enabled,
+    otherwise plain text with line breaks.  Empty memos
+    render as nothing."""
+    text = clean_text(memo)
+    if not text.strip():
+        return ""
+    if markdown:
+        return ("<div class='memo-rendered'>"
+                + render_markdown(text) + "</div>")
+    return ("<div class='memo-rendered memo-plain'>"
+            + _markdown_esc(text) + "</div>")
+
 
 def tag_label(tag: str, count: int) -> str:
     """Picker label: the tag plus how many cases carry it."""
@@ -12558,7 +13010,16 @@ document.addEventListener('keydown', function(event){{
                     if key in ("last_date", "due")
                     else f"<td class='col-{key}'>{cell(case, key)}</td>"
                     for key in columns)
-                row_class = " class='done'" if case["status"] == "完了" else ""
+                # The whole row carries the status color, the
+                # way a completed row was gray across; the
+                # select keeps the same color.
+                row_status_index = (
+                    STATUSES.index(case["status"])
+                    if case["status"] in STATUSES else 0)
+                row_class = (
+                    f" class='status-row-{row_status_index}"
+                    + (" done" if case["status"] == "完了"
+                       else "") + "'")
                 shown_title, title_tip = case_title(case, title_mode)
                 case_tags = parse_tags(case["tags"])
                 tag_badges = " ".join(
@@ -12860,6 +13321,20 @@ document.addEventListener('keydown', function(event){{
                 f"{tag_pick_html}{tag_filter_note}</div>"
                 if top_tag_chips or top_group_chips
                 or tag_pick_html else "")
+            # Filtering by one tag shows its memo above the
+            # list, where it is most useful.
+            if tag_filter and tag_mode == "has":
+                filtered_memo = store.get_tag_memo(tag_filter)
+                if filtered_memo.strip():
+                    top_tags_html += (
+                        "<div class='card'>"
+                        f"<strong>タグ「{esc(tag_filter)}」の"
+                        "メモ</strong>"
+                        + memo_html(filtered_memo,
+                                    store.memo_markdown())
+                        + "<span class='small'>編集は"
+                          "<a href='/tags'>タグ画面</a>から"
+                          "できます。</span></div>")
             content = f"""
 {msg_note}{scan_note}{self.bulk_note_html()}{truncated_note}
 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
@@ -12885,12 +13360,18 @@ document.addEventListener('keydown', function(event){{
  <label style="margin-left:auto">表示件数 <select name="page_size">{size_options}</select></label>
 </form></details>
 <details class="card" style="flex:1 1 320px;margin-bottom:8px;padding:8px 12px"><summary>表示設定</summary>
+<div class="settings-section">
+<h4>表示する列</h4>
 <form method="post" action="/settings/columns">
  <input type="hidden" name="csrf" value="{app.csrf}">
  {column_checks}
  <button type="submit" class="sub">列を保存</button>
 </form>
-<form method="post" action="/settings/display" style="margin-top:10px">
+</div>
+<hr class="settings-sep">
+<div class="settings-section">
+<h4>案件名と検索</h4>
+<form method="post" action="/settings/display">
  <input type="hidden" name="csrf" value="{app.csrf}">
  <label>案件名 <select name="title_mode">
   <option value="latest"{' selected' if title_mode != 'first' else ''}>最新の件名</option>
@@ -12902,28 +13383,52 @@ document.addEventListener('keydown', function(event){{
  <button type="submit" class="sub">表示を保存</button>
  <span class="small">案件名にマウスを乗せると、もう一方の件名が吹き出しで出ます。</span>
 </form>
-<form method="post" action="/settings/accent" style="margin-top:10px">
+</div>
+<hr class="settings-sep">
+<div class="settings-section">
+<h4>アクセントカラー</h4>
+<form method="post" action="/settings/accent">
  <input type="hidden" name="csrf" value="{app.csrf}">
- <label>アクセントカラー <select name="preset" onchange="this.form.picker.value=this.value">{accent_options}</select></label>
+ <label>色 <select name="preset" onchange="this.form.picker.value=this.value">{accent_options}</select></label>
  <input type="color" name="picker" value="{esc(accent if accent.startswith('#') else DEFAULT_ACCENT)}">
  <input name="custom" placeholder="色名や #rrggbb で直接指定" size="26">
  <button type="submit" class="sub">色を保存</button>
  <span class="small">直接指定が空なら、色ピッカーか一覧の選択を使います。色名は red、teal などの英語名です。</span>
 </form>
-<form method="post" action="/settings/status-colors" style="margin-top:10px">
+</div>
+<hr class="settings-sep">
+<div class="settings-section">
+<h4>ステータスの背景色</h4>
+<form method="post" action="/settings/status-colors">
  <input type="hidden" name="csrf" value="{app.csrf}">
- <span>ステータスの背景色:</span> {status_color_inputs}
+ {status_color_inputs}
  <button type="submit" class="sub">背景色を保存</button>
  <label><input type="checkbox" name="reset_status_colors" value="1"> 既定に戻す</label>
- <span class="small">既定は対応中が薄い水色、別対応中が薄い緑色、保留が薄い黄色です。文字色は背景に合わせて自動で選ばれます。</span>
+ <span class="small">一覧では行全体の背景色になります。既定は対応中が薄い水色、別対応中が薄い緑色、保留が薄い黄色です。文字色は背景に合わせて自動で選ばれます。</span>
 </form>
-<form method="post" action="/settings/status-labels" style="margin-top:10px">
+</div>
+<hr class="settings-sep">
+<div class="settings-section">
+<h4>ステータスの表示名</h4>
+<form method="post" action="/settings/status-labels">
  <input type="hidden" name="csrf" value="{app.csrf}">
- <span>ステータスの表示名:</span> {status_label_inputs}
+ {status_label_inputs}
  <button type="submit" class="sub">表示名を保存</button>
  <label><input type="checkbox" name="reset_status_labels" value="1"> 既定に戻す</label>
  <span class="small">左が既定の名前、入力欄が画面に出る名前です。空欄にすると既定の名前に戻ります。同じ名前は二つ使えません。並び順や背景色は変わりません。</span>
-</form></details>
+</form>
+</div>
+<hr class="settings-sep">
+<div class="settings-section">
+<h4>メモの表示</h4>
+<form method="post" action="/settings/memo-markdown">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ <input type="hidden" name="next" value="/">
+ <label><input type="checkbox" name="memo_markdown" value="1"{' checked' if store.memo_markdown() else ''} onchange="this.form.submit()"> メモをマークダウンで表示する</label>
+ <span class="small">案件ごとのメモとタグごとのメモの両方に効きます。見出し・太字・斜体・打ち消し・箇条書き・番号付きリスト・チェックボックス・引用・コード・表・リンク・水平線に対応します。HTMLはそのまま文字として表示されます。</span>
+</form>
+</div>
+</details>
 </div>
 <form method="post" action="/scan" class="inline">
  <input type="hidden" name="csrf" value="{app.csrf}">
@@ -13073,8 +13578,13 @@ document.querySelectorAll('.row-field').forEach(function(field){{
 // left edge, so near the right or bottom edge of the screen
 // it was cut off.  Flip it to grow leftward / upward when
 // it would not fit; the size estimate matches the CSS.
+// Showing and hiding both wait half a second, so passing
+// the pointer over a row does not flash the popup and a
+// brief slip off the snippet does not drop it either.
 document.querySelectorAll('.snippet[data-tip]').forEach(
   function(snippet){{
+    let showTimer = null;
+    let hideTimer = null;
     function place(){{
       const rect = snippet.getBoundingClientRect();
       const width = Math.min(
@@ -13086,8 +13596,35 @@ document.querySelectorAll('.snippet[data-tip]').forEach(
         rect.bottom + 320 > window.innerHeight
         && rect.top > 320);
     }}
-    snippet.addEventListener('mouseenter', place);
-    snippet.addEventListener('focus', place);
+    function scheduleShow(){{
+      if (hideTimer !== null) {{
+        clearTimeout(hideTimer);
+        hideTimer = null;
+      }}
+      if (snippet.classList.contains('tip-visible')
+          || showTimer !== null) return;
+      showTimer = setTimeout(function(){{
+        showTimer = null;
+        place();
+        snippet.classList.add('tip-visible');
+      }}, 500);
+    }}
+    function scheduleHide(){{
+      if (showTimer !== null) {{
+        clearTimeout(showTimer);
+        showTimer = null;
+      }}
+      if (!snippet.classList.contains('tip-visible')
+          || hideTimer !== null) return;
+      hideTimer = setTimeout(function(){{
+        hideTimer = null;
+        snippet.classList.remove('tip-visible');
+      }}, 500);
+    }}
+    snippet.addEventListener('mouseenter', scheduleShow);
+    snippet.addEventListener('mouseleave', scheduleHide);
+    snippet.addEventListener('focus', scheduleShow);
+    snippet.addEventListener('blur', scheduleHide);
   }});
 function editDue(view){{
   const edit = view.nextElementSibling;
@@ -13187,7 +13724,8 @@ async function updateRowStatus(select, caseId){{
     select.disabled = false;
     const row = select.closest('tr');
     if (row) {{
-      row.classList.toggle('done', select.value === '完了');
+      row.className = 'status-row-' + select.selectedIndex +
+        (select.value === '完了' ? ' done' : '');
       // A status change also clears the new-arrival flag.
       // Keep the hidden slot so the column does not shrink.
       const badge = row.querySelector('button.badge.new');
@@ -14025,6 +14563,22 @@ pollScan();
                 f"<label><input type='checkbox' name='header' value='{key}'"
                 f"{' checked' if key in headers else ''}> {label}</label>"
                 for key, label in CASE_HEADERS.items())
+            memo_markdown = store.memo_markdown()
+            # Tag memos for the tags on this case, shown
+            # read-only here; editing lives on the tags page.
+            all_tag_memos = store.tag_memos()
+            tag_memo_blocks = "".join(
+                f"<div><span class='badge'>{esc(tag)}</span>"
+                + memo_html(all_tag_memos[tag], memo_markdown)
+                + "</div>"
+                for tag in current_tags
+                if all_tag_memos.get(tag, "").strip())
+            tag_memo_html = (
+                "<div style='margin-top:8px'>タグごとのメモ"
+                + tag_memo_blocks
+                + "<span class='small'>編集は<a href='/tags'>"
+                  "タグ画面</a>からできます。</span></div>"
+                if tag_memo_blocks else "")
             msg = params.get("msg", "")
             notice = ""
             if msg:
@@ -14059,7 +14613,9 @@ pollScan();
   <label>優先度 <select name="priority">{priority_options}</select></label>
   <label>期限 <input type="date" name="due_date" value="{esc(shown_due)}"></label>
   <div style="margin-top:8px">タグ: {tag_checks}</div>
+  {tag_memo_html}
   <p><label>メモ<br><textarea name="memo" rows="4" cols="80">{esc(shown_memo)}</textarea></label></p>
+  {memo_html(shown_memo, memo_markdown) if memo_markdown else ''}
   <button type="submit">保存</button>
   <span class="small" id="case-dirty-note" hidden>未保存の変更があります</span>
  </form>
@@ -14069,6 +14625,13 @@ pollScan();
   <label><input type="checkbox" name="fold_quotes" value="1"
    {'checked' if fold_quotes else ''} onchange="this.form.submit()">
    引用部分を折りたたむ</label>
+ </form>
+ <form method="post" action="/settings/memo-markdown" class="inline">
+  <input type="hidden" name="csrf" value="{app.csrf}">
+  <input type="hidden" name="next" value="/case/{case_id}">
+  <label><input type="checkbox" name="memo_markdown" value="1"
+   {'checked' if memo_markdown else ''} onchange="this.form.submit()">
+   メモをマークダウンで表示する</label>
  </form>
  <form method="post" action="/settings/case-view" style="margin-top:8px">
   <input type="hidden" name="csrf" value="{app.csrf}">
@@ -14168,9 +14731,12 @@ pollScan();
           '未保存の変更があります。このまま実行すると'
           + '編集内容は消えます。よろしいですか?')) {{
         event.preventDefault();
-        const box = other.querySelector(
-          'input[type=checkbox][name=fold_quotes]');
-        if (box) box.checked = !box.checked;
+        other.querySelectorAll(
+          'input[type=checkbox][name=fold_quotes],'
+          + 'input[type=checkbox][name=memo_markdown]'
+        ).forEach(function(box){{
+          box.checked = !box.checked;
+        }});
       }} else if (dirty()) {{
         submitting = true;
       }}
@@ -14328,27 +14894,57 @@ pollScan();
                         "top_tags", "")))):
                 if tag not in known_listed:
                     listed_tags.append((tag, 0))
+            tag_memos = store.tag_memos()
+            memo_markdown = store.memo_markdown()
+
+            def tag_row(tag, count):
+                memo = tag_memos.get(tag, "")
+                memo_summary = "メモあり" if memo.strip() \
+                    else "メモを書く"
+                memo_cell = (
+                    f"<details><summary>{memo_summary}</summary>"
+                    + memo_html(memo, memo_markdown)
+                    + f"<form method='post' action='/tags/memo' "
+                      f"class='tag-memo-form'>"
+                      f"<input type='hidden' name='csrf' "
+                      f"value='{app.csrf}'>"
+                      f"<input type='hidden' name='tag' "
+                      f"value=\"{esc(tag)}\">"
+                      f"<textarea name='memo' rows='4' cols='44' "
+                      f"aria-label='{esc(tag)}のメモ'>"
+                      f"{esc(memo)}</textarea><br>"
+                      f"<button type='submit' class='sub'>"
+                      f"メモを保存</button> "
+                      f"<span class='small'>空欄で保存すると"
+                      f"メモは消えます。</span>"
+                      f"</form></details>")
+                return (
+                    f"<tr><td>{esc(tag)}</td>"
+                    f"<td>{esc(group_path(tag_group_members[tag])) if tag in tag_group_members else ''}</td>"
+                    f"<td>{fmt_num(count)} 件</td>"
+                    f"<td><a href='/?tag={urllib.parse.quote(tag)}'>"
+                    f"このタグの案件を見る</a></td>"
+                    f"<td>{memo_cell}</td>"
+                    f"<td><form method='post' action='/tags/rename' "
+                    f"class='inline' onsubmit=\"return confirm("
+                    f"'タグ名を変更します。案件・グループ・トップ表示・"
+                    f"自動タグ付け条件・タグごとのメモのすべてに"
+                    f"反映されます。"
+                    f"同名のタグがすでにある場合は統合され、"
+                    f"メモは連結されます。"
+                    f"よろしいですか?')\">"
+                    f"<input type='hidden' name='csrf' "
+                    f"value='{app.csrf}'>"
+                    f"<input type='hidden' name='old_tag' "
+                    f"value=\"{esc(tag)}\">"
+                    f"<input name='new_tag' size='16' "
+                    f"placeholder='新しいタグ名' "
+                    f"aria-label='{esc(tag)}の新しいタグ名'> "
+                    f"<button type='submit' class='sub'>"
+                    f"名前を変更</button></form></td></tr>")
+
             tag_rows = "".join(
-                f"<tr><td>{esc(tag)}</td>"
-                f"<td>{esc(group_path(tag_group_members[tag])) if tag in tag_group_members else ''}</td>"
-                f"<td>{fmt_num(count)} 件</td>"
-                f"<td><a href='/?tag={urllib.parse.quote(tag)}'>"
-                f"このタグの案件を見る</a></td>"
-                f"<td><form method='post' action='/tags/rename' "
-                f"class='inline' onsubmit=\"return confirm("
-                f"'タグ名を変更します。案件・グループ・トップ表示・"
-                f"自動タグ付け条件のすべてに反映されます。"
-                f"同名のタグがすでにある場合は統合されます。"
-                f"よろしいですか?')\">"
-                f"<input type='hidden' name='csrf' "
-                f"value='{app.csrf}'>"
-                f"<input type='hidden' name='old_tag' "
-                f"value=\"{esc(tag)}\">"
-                f"<input name='new_tag' size='16' "
-                f"placeholder='新しいタグ名' "
-                f"aria-label='{esc(tag)}の新しいタグ名'> "
-                f"<button type='submit' class='sub'>"
-                f"名前を変更</button></form></td></tr>"
+                tag_row(tag, count)
                 for tag, count in listed_tags)
             rules = store.list_tag_rules()
             rule_rows = "".join(
@@ -14416,10 +15012,30 @@ pollScan();
  <button type="submit" class="sub">保存</button>
 </form></div>
 {group_card}
-<div class="card"><h3 style="margin-top:0">タグ一覧</h3>
-<div class="table-wrap"><table><tr><th>タグ</th><th>グループ</th><th>案件数</th><th></th><th>名前の変更</th></tr>
-{tag_rows or '<tr><td colspan="5">タグはまだありません。案件画面や案件一覧の一括タグ付けで付けられます。</td></tr>'}
-</table></div></div>
+<div class="card"><h3 style="margin-top:0">タグ一覧とタグごとのメモ</h3>
+<p class="small">案件ごとのメモとは別に、タグごとにメモを残せます。
+メモのあるタグは、案件や条件から外れても一覧に残ります。
+タグ名を変更するとメモも新しい名前に移り、同名タグと統合する場合は
+両方のメモが連結されます。案件からタグを外してもメモは消えません。
+メモを空欄で保存すると消えます。</p>
+<form method="post" action="/settings/memo-markdown" class="inline">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ <input type="hidden" name="next" value="/tags">
+ <label><input type="checkbox" name="memo_markdown" value="1"
+  {'checked' if memo_markdown else ''} onchange="this.form.submit()">
+  メモをマークダウンで表示する</label>
+ <span class="small">案件ごとのメモにも効きます。</span>
+</form>
+<div class="table-wrap"><table><tr><th>タグ</th><th>グループ</th><th>案件数</th><th></th><th>タグごとのメモ</th><th>名前の変更</th></tr>
+{tag_rows or '<tr><td colspan="6">タグはまだありません。案件画面や案件一覧の一括タグ付けで付けられます。</td></tr>'}
+</table></div>
+<form method="post" action="/tags/memo" class="tag-memo-form" style="margin-top:12px">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ <p><label>新しいタグのメモ: タグ名 <input name="tag" list="known-tags" size="20" placeholder="例: 請求"></label></p>
+ <p><textarea name="memo" rows="4" cols="44" aria-label="新しいタグのメモ"></textarea></p>
+ <button type="submit" class="sub">メモを保存</button>
+ <span class="small">まだ案件に付いていないタグでも、メモと一緒に一覧へ残ります。</span>
+</form></div>
 <div class="card"><h3 style="margin-top:0">スキャン時の自動タグ付け</h3>
 <p class="small">条件に合う新しいメールを取り込んだとき、その案件へ自動でタグを付けます。
 条件は詳細検索と同じように指定できます。
@@ -15569,6 +16185,19 @@ pollBulk();
                     message = f"変更できませんでした: {exc}"
                 self.redirect("/tags?msg="
                               + urllib.parse.quote(message))
+            elif path == "/tags/memo":
+                tag = form.get("tag", "").strip()
+                try:
+                    saved = store.set_tag_memo(
+                        tag, form.get("memo", ""))
+                    message = (
+                        f"タグ「{tag}」のメモを保存しました"
+                        if saved else
+                        f"タグ「{tag}」のメモを消しました")
+                except ValueError as exc:
+                    message = f"保存できませんでした: {exc}"
+                self.redirect("/tags?msg="
+                              + urllib.parse.quote(message))
             elif path == "/tags/groups/add":
                 try:
                     store.create_tag_group(
@@ -15890,6 +16519,15 @@ pollBulk();
                     "fold_quotes", "1" if form.get("fold_quotes") else "0")
                 nxt = form.get("next", "/")
                 self.redirect(nxt if re.fullmatch(r"/case/\d+", nxt) else "/")
+            elif path == "/settings/memo-markdown":
+                store.set_setting(
+                    "memo_markdown",
+                    "1" if form.get("memo_markdown") else "0")
+                nxt = form.get("next", "/")
+                if nxt not in ("/", "/tags") and not re.fullmatch(
+                        r"/case/\d+", nxt):
+                    nxt = "/"
+                self.redirect(nxt)
             elif path == "/settings/columns":
                 chosen = [c for c in multi.get("column", []) if c in LIST_COLUMNS]
                 store.set_setting("columns", ",".join(chosen))
