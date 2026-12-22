@@ -6656,5 +6656,279 @@ class V0928Test(unittest.TestCase):
             "class='memo-markdown-toggle' checked>", body)
         self.assertIn("name='memo_markdown'", body)
 
+    def test_empty_tag_memo_shows_and_edits_everywhere(self):
+        # Both tags start with no memo text; one remembers
+        # a checked Markdown switch on its empty memo.
+        self.store.update_case(
+            self.case_id, "対応中", "中", "",
+            "案件メモ", "請求, 見積")
+        self.store.set_tag_memo_markdown("請求", True)
+        work = self.store.create_tag_group("仕事")
+        self.store.assign_tags_to_group(["見積"], work)
+        app, port = self.start_server()
+        # Top filter: the empty memo still gets its editor,
+        # opening in the remembered Markdown display.
+        query = urllib.parse.urlencode(
+            [("tag", "請求"), ("tag_mode", "has_and")])
+        status, body = self.request(port, "GET", "/?" + query)
+        self.assertEqual(status, 200)
+        self.assertIn("タグ「請求」のメモ", body)
+        self.assertIn(
+            "class='tag-memo-editor' data-tag=\"請求\"", body)
+        self.assertIn("name='tag_memo_text'", body)
+        self.assertIn("tag-memo-save", body)
+        self.assertIn("メモは空です", body)
+        self.assertIn(
+            "class='memo-markdown-toggle' checked>", body)
+        self.assertNotIn("編集は<a href='/tags'>", body)
+        self.assertIn("'/tags/memo'", body)
+        # Group filter and detailed search show the empty
+        # editor too; an absence filter still shows none.
+        status, body = self.request(
+            port, "GET", f"/?tag_group={work}")
+        self.assertEqual(status, 200)
+        self.assertIn("タグ「見積」のメモ", body)
+        self.assertIn(
+            "class='tag-memo-editor' data-tag=\"見積\"", body)
+        query = urllib.parse.urlencode(
+            [("run", "1"), ("tag", "見積"),
+             ("tag_mode", "has_or")])
+        status, body = self.request(
+            port, "GET", "/search?" + query)
+        self.assertEqual(status, 200)
+        self.assertIn("タグ「見積」のメモ", body)
+        self.assertIn("name='tag_memo_text'", body)
+        query = urllib.parse.urlencode(
+            [("tag", "見積"), ("tag_mode", "not_or")])
+        status, body = self.request(port, "GET", "/?" + query)
+        self.assertNotIn("タグ「見積」のメモ", body)
+        # Case page: every attached tag gets an editor,
+        # empty or not, beside the case memo field.
+        status, body = self.request(
+            port, "GET", f"/case/{self.case_id}")
+        self.assertEqual(status, 200)
+        self.assertIn("タグごとのメモ", body)
+        self.assertEqual(body.count("class='tag-memo-editor'"), 2)
+        self.assertIn(
+            "<textarea name='memo' rows='4' cols='80'>"
+            "案件メモ</textarea>", body)
+        self.assertNotIn("編集は<a href='/tags'>", body)
+        # In-place save answers without a redirect, stores
+        # the text, and keeps the remembered switch.
+        status, body = self.request(
+            port, "POST", "/tags/memo",
+            form={"csrf": app.csrf, "tag": "請求",
+                  "memo": "## 請求の注意", "ajax": "1"})
+        self.assertEqual(status, 200)
+        self.assertIn("メモを保存しました", body)
+        self.assertEqual(
+            self.store.get_tag_memo("請求"), "## 請求の注意")
+        self.assertTrue(
+            self.store.tag_memo_markdown()["請求"])
+        query = urllib.parse.urlencode(
+            [("tag", "請求"), ("tag_mode", "has_and")])
+        status, body = self.request(port, "GET", "/?" + query)
+        self.assertIn("## 請求の注意", body)
+        self.assertIn("<h2>請求の注意</h2>", body)
+        # Clearing in place keeps the switch; bad input and
+        # a wrong token are refused without storing.
+        status, body = self.request(
+            port, "POST", "/tags/memo",
+            form={"csrf": app.csrf, "tag": "請求",
+                  "memo": "", "ajax": "1"})
+        self.assertEqual(status, 200)
+        self.assertIn("メモを消しました", body)
+        self.assertEqual(self.store.get_tag_memo("請求"), "")
+        self.assertTrue(
+            self.store.tag_memo_markdown()["請求"])
+        status, _body = self.request(
+            port, "POST", "/tags/memo",
+            form={"csrf": app.csrf, "tag": "a,b",
+                  "memo": "x", "ajax": "1"})
+        self.assertEqual(status, 400)
+        status, _body = self.request(
+            port, "POST", "/tags/memo",
+            form={"csrf": "wrong", "tag": "見積",
+                  "memo": "x", "ajax": "1"})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.store.get_tag_memo("見積"), "")
+
+    def test_tag_group_memo_shows_for_descendant_tags(self):
+        parent = self.store.create_tag_group("仕事")
+        child = self.store.create_tag_group("経理", parent)
+        other = self.store.create_tag_group("私用")
+        self.store.assign_tags_to_group(["請求"], child)
+        self.store.assign_tags_to_group(["会議"], parent)
+        self.store.assign_tags_to_group(["旅行"], other)
+        self.store.update_case(
+            self.case_id, "対応中", "中", "", "案件メモ", "請求")
+        # Empty group memos still save a remembered switch,
+        # and saving text keeps it.
+        self.assertTrue(self.store.set_tag_group_memo_markdown(
+            child, True))
+        self.assertEqual(self.store.tag_group_memos(), {})
+        self.assertTrue(self.store.set_tag_group_memo(
+            parent, "## 仕事の注意"))
+        self.assertTrue(self.store.set_tag_group_memo(
+            child, "経理の注意"))
+        self.assertTrue(
+            self.store.tag_group_memo_markdown()[child])
+        self.assertEqual(
+            self.store.get_tag_group_memo(parent), "## 仕事の注意")
+        with self.assertRaises(ValueError):
+            self.store.set_tag_group_memo(999999, "メモ")
+        self.assertFalse(
+            self.store.set_tag_group_memo_markdown(999999, True))
+        # Annotation backup carries group memos and switches.
+        payload = self.store.annotation_payload()
+        self.assertEqual(
+            {row["group_id"]: row["memo"]
+             for row in payload["tag_group_memos"]},
+            {parent: "## 仕事の注意", child: "経理の注意"})
+        self.assertEqual(
+            {row["group_id"]: row["markdown"]
+             for row in payload["tag_group_memos"]}[child], 1)
+        # Renaming and reparenting keep the memo with the
+        # group; moving a tag changes which group memos
+        # apply to it without copying any memo.
+        self.store.update_tag_group(child, "会計", parent)
+        self.assertEqual(
+            self.store.get_tag_group_memo(child), "経理の注意")
+        cards = mcm.tag_memo_cards_html(
+            self.store, ["請求"], "csrf")
+        self.assertIn("グループ「仕事」のメモ", cards)
+        self.assertIn("グループ「仕事 / 会計」のメモ", cards)
+        self.assertIn("タグ「請求」のメモ", cards)
+        self.assertIn("## 仕事の注意", cards)
+        self.assertIn("経理の注意", cards)
+        self.assertIn("data-memo-kind='tag_group'", cards)
+        self.store.assign_tags_to_group(["請求"], other)
+        cards = mcm.tag_memo_cards_html(
+            self.store, ["請求"], "csrf")
+        self.assertIn("グループ「私用」のメモ", cards)
+        self.assertNotIn("グループ「仕事」のメモ", cards)
+        self.assertEqual(
+            self.store.get_tag_group_memo(child), "経理の注意")
+        self.store.assign_tags_to_group(["請求"], child)
+        app, port = self.start_server()
+        # Filtering by a descendant tag shows every ancestor
+        # group memo above the list, empty tag memo too.
+        query = urllib.parse.urlencode(
+            [("tag", "請求"), ("tag_mode", "has_and")])
+        status, body = self.request(port, "GET", "/?" + query)
+        self.assertEqual(status, 200)
+        self.assertIn("グループ「仕事」のメモ", body)
+        self.assertIn("グループ「仕事 / 会計」のメモ", body)
+        self.assertIn("タグ「請求」のメモ", body)
+        self.assertIn("tag-group-memo-editor", body)
+        self.assertIn("name='tag_group_memo_text'", body)
+        self.assertIn("'/tags/groups/memo'", body)
+        # Group filter shows the group, its descendants and
+        # their tags; an empty descendant group memo still
+        # gets its editor.  Absence filters show none.
+        status, body = self.request(
+            port, "GET", f"/?tag_group={parent}")
+        self.assertEqual(status, 200)
+        self.assertIn("グループ「仕事」のメモ", body)
+        self.assertIn("グループ「仕事 / 会計」のメモ", body)
+        self.assertIn("タグ「請求」のメモ", body)
+        self.assertIn("タグ「会議」のメモ", body)
+        self.assertNotIn("グループ「私用」のメモ", body)
+        query = urllib.parse.urlencode(
+            [("tag", "請求"), ("tag_mode", "not_or")])
+        status, body = self.request(port, "GET", "/?" + query)
+        self.assertNotIn("グループ「仕事」のメモ", body)
+        # Detailed search by a descendant tag, and the case
+        # page for a case carrying it, show the same memos.
+        query = urllib.parse.urlencode(
+            [("run", "1"), ("tag", "請求"),
+             ("tag_mode", "has_or")])
+        status, body = self.request(
+            port, "GET", "/search?" + query)
+        self.assertEqual(status, 200)
+        self.assertIn("グループ「仕事 / 会計」のメモ", body)
+        status, body = self.request(
+            port, "GET", f"/case/{self.case_id}")
+        self.assertEqual(status, 200)
+        self.assertIn("グループごとのメモ", body)
+        self.assertEqual(
+            body.count("class='tag-group-memo-editor'"), 2)
+        self.assertIn("## 仕事の注意", body)
+        # Tags page: the group list and the tag row both
+        # carry the group memo editor, empty ones included.
+        status, body = self.request(port, "GET", "/tags")
+        self.assertEqual(status, 200)
+        self.assertIn("グループごとのメモ", body)
+        self.assertIn("## 仕事の注意", body)
+        self.assertIn("経理の注意", body)
+        self.assertIn("メモを書く", body)
+        # In-place save and the remembered switch work over
+        # HTTP; bad group and wrong token are refused.
+        status, body = self.request(
+            port, "POST", "/tags/groups/memo",
+            form={"csrf": app.csrf, "group_id": str(other),
+                  "memo": "**私用**メモ", "ajax": "1"})
+        self.assertEqual(status, 200)
+        self.assertIn("メモを保存しました", body)
+        self.assertEqual(
+            self.store.get_tag_group_memo(other), "**私用**メモ")
+        status, _body = self.request(
+            port, "POST", "/memo/markdown-state",
+            form={"csrf": app.csrf, "kind": "tag_group",
+                  "key": str(other), "checked": "1"})
+        self.assertEqual(status, 200)
+        self.assertTrue(
+            self.store.tag_group_memo_markdown()[other])
+        status, _body = self.request(
+            port, "POST", "/tags/groups/memo",
+            form={"csrf": app.csrf, "group_id": "999999",
+                  "memo": "x", "ajax": "1"})
+        self.assertEqual(status, 400)
+        status, _body = self.request(
+            port, "POST", "/tags/groups/memo",
+            form={"csrf": "wrong", "group_id": str(other),
+                  "memo": "x", "ajax": "1"})
+        self.assertEqual(status, 403)
+        self.assertEqual(
+            self.store.get_tag_group_memo(other), "**私用**メモ")
+        # Clearing keeps a checked switch; deleting a group
+        # deletes only its own memo, descendant memos and
+        # tags stay.
+        self.assertFalse(
+            self.store.set_tag_group_memo(other, ""))
+        self.assertTrue(
+            self.store.tag_group_memo_markdown()[other])
+        self.assertTrue(self.store.delete_tag_group(parent))
+        self.assertEqual(self.store.get_tag_group_memo(parent), "")
+        self.assertEqual(
+            self.store.get_tag_group_memo(child), "経理の注意")
+        self.assertIn("請求", self.store.all_tags())
+        self.assertEqual(
+            self.store.tag_group_members().get("請求"), child)
+        self.assertNotIn("会議", self.store.tag_group_members())
+
+
+    def test_tag_group_memo_table_added_to_older_database(self):
+        # A database from before group memos gains the
+        # table on open and records the raised schema
+        # version, so older releases refuse it afterwards.
+        self.store.conn.execute("DROP TABLE tag_group_memos")
+        self.store.conn.execute("PRAGMA user_version = 4")
+        self.store.conn.commit()
+        self.store.close()
+        self.store = mcm.Store(self.root / "data")
+        tables = {row[0] for row in self.store.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        self.assertIn("tag_group_memos", tables)
+        version = self.store.conn.execute(
+            "PRAGMA user_version").fetchone()[0]
+        self.assertEqual(version, mcm.SCHEMA_VERSION)
+        group = self.store.create_tag_group("仕事")
+        self.assertTrue(
+            self.store.set_tag_group_memo(group, "メモ"))
+        self.assertEqual(
+            self.store.get_tag_group_memo(group), "メモ")
+
+
 if __name__ == "__main__":
     unittest.main()
