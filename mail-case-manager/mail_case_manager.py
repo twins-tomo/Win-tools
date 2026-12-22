@@ -61,14 +61,14 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.28"
+VERSION = "0.9.29"
 # Database schema version, recorded in PRAGMA user_version.
 # Bump when a release changes the schema in a way older
 # releases cannot safely read; a database newer than this is
 # refused instead of being opened (and possibly mangled) by
 # an older release.  Databases from before versioning report
 # 0 and are treated as this baseline.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 # app.log rotation: a few MB each, a few generations, so the
 # log cannot grow without bound on a long-lived install.
 LOG_MAX_BYTES = 5 * 1024 * 1024
@@ -533,6 +533,59 @@ def parse_tag_group_value(value) -> int:
         if digits.isascii() and digits.isdigit():
             return int(digits)
     return 0
+
+
+def parse_tag_selections(value) -> list[str]:
+    """Tag search selections: plain tags and "group:<id>"
+    values, from a comma-separated string or a list of
+    such strings, de-duplicated in order.  A tag name can
+    never contain a comma (parse_tags splits on it), so
+    the comma form in a URL is unambiguous and old
+    single-tag links keep working."""
+    return parse_tags(value)
+
+
+# Tag search combinations: the mode select carries both
+# whether the combination must hold or must not, and
+# whether the selections combine with AND or OR.  The
+# legacy values "has" / "not" (single tag or group, and
+# pinned-tag links) still parse, with tag_joiner saying
+# how several selections combine.
+TAG_SEARCH_MODES = {
+    "has_and": ("has", "AND", "全て付いている"),
+    "has_or": ("has", "OR", "どれか付いている"),
+    "not_or": ("not", "OR", "どれも付いていない"),
+    "not_and": ("not", "AND", "全ては付いていない"),
+}
+
+
+def parse_tag_search_mode(mode_value, joiner_value=""):
+    """(tag_mode, tag_joiner, select_value) for a request."""
+    mode_value = str(mode_value or "")
+    if mode_value in TAG_SEARCH_MODES:
+        mode, joiner, _label = TAG_SEARCH_MODES[mode_value]
+        return mode, joiner, mode_value
+    mode = "not" if mode_value == "not" else "has"
+    joiner_text = str(joiner_value or "").upper()
+    if joiner_text in ("AND", "OR"):
+        joiner = joiner_text
+    else:
+        # Legacy single selection: "has" extends to all of
+        # them, "not" to none of them.
+        joiner = "OR" if mode == "not" else "AND"
+    select = ("not_or" if mode == "not" and joiner == "OR"
+              else "not_and" if mode == "not"
+              else f"has_{joiner.lower()}")
+    return mode, joiner, select
+
+
+def tag_search_mode_options_html(selected: str) -> str:
+    return "".join(
+        f"<option value='{value}'"
+        f"{' selected' if selected == value else ''}>"
+        f"{label}</option>"
+        for value, (_mode, _joiner, label)
+        in TAG_SEARCH_MODES.items())
 
 
 # Selectable list columns: key -> header label (title column is always shown)
@@ -2841,6 +2894,7 @@ CREATE TABLE IF NOT EXISTS cases (
     priority TEXT NOT NULL DEFAULT '中',
     due_date TEXT,
     memo TEXT NOT NULL DEFAULT '',
+    memo_markdown INTEGER NOT NULL DEFAULT 0,
     tags TEXT NOT NULL DEFAULT '',
     new_flag INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
@@ -2932,6 +2986,7 @@ CREATE INDEX IF NOT EXISTS idx_tag_group_tags_group
 CREATE TABLE IF NOT EXISTS tag_memos (
     tag TEXT PRIMARY KEY,
     memo TEXT NOT NULL DEFAULT '',
+    markdown INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS allowed_ips (
@@ -4021,7 +4076,13 @@ class Store:
                      "TEXT NOT NULL DEFAULT ''"),
                     ("tag_rules", "set_status",
                      "ALTER TABLE tag_rules ADD COLUMN set_status "
-                     "TEXT NOT NULL DEFAULT ''")):
+                     "TEXT NOT NULL DEFAULT ''"),
+                    ("cases", "memo_markdown",
+                     "ALTER TABLE cases ADD COLUMN memo_markdown "
+                     "INTEGER NOT NULL DEFAULT 0"),
+                    ("tag_memos", "markdown",
+                     "ALTER TABLE tag_memos ADD COLUMN markdown "
+                     "INTEGER NOT NULL DEFAULT 0")):
                 cols = [r[1] for r in self.conn.execute(
                     f"PRAGMA table_info({table})")]
                 if column not in cols:
@@ -4716,8 +4777,8 @@ class Store:
         try:
             cases = [dict(r) for r in conn.execute(
                 "SELECT thread_key, title, status, priority, "
-                "due_date, memo, tags, new_flag, created_at, "
-                "updated_at, last_message_at FROM cases "
+                "due_date, memo, memo_markdown, tags, new_flag, "
+                "created_at, updated_at, last_message_at FROM cases "
                 "ORDER BY id")]
             sources = [dict(r) for r in conn.execute(
                 "SELECT name, type, path, exclude_dirs, enabled "
@@ -4734,7 +4795,7 @@ class Store:
                 "SELECT tag, group_id FROM tag_group_tags "
                 "ORDER BY tag")]
             tag_memos = [dict(r) for r in conn.execute(
-                "SELECT tag, memo, updated_at FROM tag_memos "
+                "SELECT tag, memo, markdown, updated_at FROM tag_memos "
                 "ORDER BY tag")]
             internal = ("agg_epoch", "agg_snapshot",
                         "storage_migration_done",
@@ -6892,12 +6953,56 @@ class Store:
             if pending and not self._scan_active:
                 self.start_prewarm()
 
+    @staticmethod
+    def _tag_selections(tag, tag_group: int = 0) -> list[str]:
+        """Selections from the tag field (comma-separated
+        plain tags and group:<id> values) plus the legacy
+        separate tag_group argument, de-duplicated."""
+        selections = parse_tag_selections(tag)
+        if tag_group:
+            value = f"{TAG_GROUP_VALUE_PREFIX}{int(tag_group)}"
+            if value not in selections:
+                selections.append(value)
+        return selections
+
+    def _tag_combination(self, selections, tag_joiner: str,
+                         column: str):
+        """SQL predicate and params for the selections
+        combined with AND (all) or OR (any).  A group
+        selection holds when any tag in the group or its
+        subgroups is attached; an empty or unknown group
+        never holds.  Negation is the caller's job, so
+        not+AND reads "not all of them" and not+OR reads
+        "none of them"."""
+        predicates = []
+        params: list = []
+        for selection in selections:
+            group_id = parse_tag_group_value(selection)
+            if group_id:
+                group_tags = self.tags_in_tag_group(group_id)
+                if not group_tags:
+                    predicates.append("1 = 0")
+                else:
+                    predicates.append(
+                        "(" + " OR ".join(
+                            f"HASTAG({column}, ?)"
+                            for _ in group_tags) + ")")
+                    params.extend(group_tags)
+            else:
+                predicates.append(f"HASTAG({column}, ?)")
+                params.append(selection)
+        joiner = "OR" if str(tag_joiner or "").upper() == "OR" \
+            else "AND"
+        return ("(" + f" {joiner} ".join(predicates) + ")",
+                params)
+
     def _case_where(self, query: str, status: str, source_id: int,
                     folder: str, only_new: bool, only_missing: bool,
                     query_field: str = "all", query_regex: bool = False,
                     date_from: str = "", date_to: str = "",
                     tag: str = "", tag_mode: str = "has",
-                    tag_group: int = 0):
+                    tag_group: int = 0,
+                    tag_joiner: str = "AND"):
         clauses: list[str] = []
         params: list = []
         # The date clause is also handed to the message search
@@ -6973,45 +7078,67 @@ class Store:
             date_param_count = len(dparams)
             clauses.append(date_clause)
             params.extend(dparams)
-        if tag and tag_mode == "not":
-            # Cases without the tag are the majority, so an id
-            # list would be huge; test membership per case
-            # instead (parse_tags is cached per tag string).
-            clauses.append("NOT HASTAG(c.tags, ?)")
-            params.append(tag)
-        elif tag:
-            # Count and list both build the condition; share the
-            # tagged-id scan between them (and across requests
-            # until something is written).
-            tagged = self._cached(("tag_ids", tag), lambda conn: [
-                int(r[0]) for r in conn.execute(
-                    "SELECT id, tags FROM cases WHERE tags <> ''"
-                ).fetchall() if tag in parse_tags(r[1])])
-            if not tagged:
-                return None, [], False
-            clauses.append(
-                "c.id IN (" + ",".join("?" * len(tagged)) + ")")
-            params.extend(tagged)
-        if tag_group:
-            group_tags = self.tags_in_tag_group(tag_group)
-            if tag_mode == "not":
-                if group_tags:
+        selections = self._tag_selections(tag, tag_group)
+        if selections:
+            plain = [t for t in selections
+                     if not parse_tag_group_value(t)]
+            if tag_mode != "not" and len(plain) == len(selections):
+                # Plain tags only: intersect (AND) or union
+                # (OR) the cached tagged-id lists, shared
+                # between count and list and across requests
+                # until something is written.
+                id_sets = []
+                for one_tag in plain:
+                    tagged = self._cached(
+                        ("tag_ids", one_tag), lambda conn,
+                        one_tag=one_tag: [
+                            int(r[0]) for r in conn.execute(
+                                "SELECT id, tags FROM cases "
+                                "WHERE tags <> ''").fetchall()
+                            if one_tag in parse_tags(r[1])])
+                    id_sets.append(set(tagged))
+                if str(tag_joiner or "").upper() == "OR":
+                    combined_ids = set().union(*id_sets)
+                else:
+                    combined_ids = set.intersection(*id_sets)
+                if not combined_ids:
+                    return None, [], False
+                if len(combined_ids) <= 900:
+                    ordered = sorted(combined_ids)
                     clauses.append(
-                        "NOT (" + " OR ".join(
-                            "HASTAG(c.tags, ?)"
-                            for _ in group_tags) + ")")
-                    params.extend(group_tags)
-            elif not group_tags:
-                return None, [], False
+                        "c.id IN ("
+                        + ",".join("?" * len(ordered)) + ")")
+                    params.extend(ordered)
+                else:
+                    # Past a few hundred ids a subquery beats
+                    # a variable list (and older SQLite builds
+                    # cap variables far below a big union).
+                    clause, clause_params = \
+                        self._tag_combination(
+                            selections, tag_joiner, "tags")
+                    clauses.append(
+                        "c.id IN (SELECT id FROM cases WHERE "
+                        + clause + ")")
+                    params.extend(clause_params)
+            elif tag_mode == "not":
+                # Cases outside the combination are the
+                # majority, so an id list would be huge;
+                # test membership per case instead
+                # (parse_tags is cached per tag string).
+                clause, clause_params = self._tag_combination(
+                    selections, tag_joiner, "c.tags")
+                clauses.append("NOT " + clause)
+                params.extend(clause_params)
             else:
-                # A subquery, not an IN list of case ids: a
-                # group can cover thousands of cases, past the
-                # SQLite variable limit on older builds.
+                # A group is involved: a subquery, not an IN
+                # list of case ids, for the same variable
+                # limit reason as above.
+                clause, clause_params = self._tag_combination(
+                    selections, tag_joiner, "tags")
                 clauses.append(
                     "c.id IN (SELECT id FROM cases WHERE "
-                    + " OR ".join("HASTAG(tags, ?)"
-                                  for _ in group_tags) + ")")
-                params.extend(group_tags)
+                    + clause + ")")
+                params.extend(clause_params)
         truncated = False
         if query:
             # The other filters go into the message search, so
@@ -7058,8 +7185,11 @@ class Store:
                      light: bool = False, meta: dict | None = None):
         """Advanced search. cond keys: keyword, subject, sender, recipients,
         body, attachment, folder, date_from, date_to, status,
-        tag with tag_mode ('has' default, or 'not' for cases
-        without that tag), has_attachment, only_new,
+        tag (comma-separated plain tags and group:<id>
+        selections) with tag_mode ('has' default, or 'not')
+        and tag_joiner ('AND' default for all of them, 'OR'
+        for any of them; not+AND is "not all", not+OR is
+        "none"), has_attachment, only_new,
         only_missing, joiner ('AND'/'OR'),
         regex (bool), case_sensitive (bool), per-field match
         modes '<field>_match' / 'header_value_match' ('partial'
@@ -7350,33 +7480,22 @@ class Store:
         if cond.get("status"):
             case_where.append("c.status = ?")
             case_params.append(cond["status"])
-        if cond.get("tag"):
-            # Exact tag membership, has or has-not.  The
-            # uncorrelated subquery is materialized once
-            # instead of testing HASTAG for every joined mail.
+        selections = self._tag_selections(
+            cond.get("tags") or cond.get("tag", ""),
+            int(cond.get("tag_group") or 0))
+        if selections:
+            # Exact tag membership, combined all/any and
+            # optionally negated.  The uncorrelated subquery
+            # is materialized once instead of testing HASTAG
+            # for every joined mail.
+            clause, clause_params = self._tag_combination(
+                selections, cond.get("tag_joiner", "AND"),
+                "tags")
             neg = "NOT " if cond.get("tag_mode") == "not" else ""
             case_where.append(
                 f"c.id {neg}IN (SELECT id FROM cases "
-                "WHERE HASTAG(tags, ?))")
-            case_params.append(cond["tag"])
-        if cond.get("tag_group"):
-            group_tags = self.tags_in_tag_group(
-                int(cond["tag_group"]))
-            if cond.get("tag_mode") == "not":
-                if group_tags:
-                    case_where.append(
-                        "NOT (" + " OR ".join(
-                            "HASTAG(c.tags, ?)"
-                            for _ in group_tags) + ")")
-                    case_params.extend(group_tags)
-            elif group_tags:
-                case_where.append(
-                    "c.id IN (SELECT id FROM cases WHERE "
-                    + " OR ".join("HASTAG(tags, ?)"
-                                  for _ in group_tags) + ")")
-                case_params.extend(group_tags)
-            else:
-                case_where.append("1 = 0")
+                "WHERE " + clause + ")")
+            case_params.extend(clause_params)
         if cond.get("has_attachment"):
             msg_where.append("m.attachments_json != '[]'")
         if cond.get("only_new"):
@@ -7642,11 +7761,12 @@ class Store:
                     query_regex: bool = False, date_from: str = "",
                     date_to: str = "", tag: str = "",
                     tag_mode: str = "has",
-                    tag_group: int = 0) -> int:
+                    tag_group: int = 0,
+                    tag_joiner: str = "AND") -> int:
         return self.count_cases_info(
             query, status, source_id, folder, only_new, only_missing,
             query_field, query_regex, date_from, date_to, tag,
-            tag_mode, tag_group)["count"]
+            tag_mode, tag_group, tag_joiner)["count"]
 
     def count_cases_info(self, query: str = "", status: str = "",
                          source_id: int = 0, folder: str = "",
@@ -7656,7 +7776,8 @@ class Store:
                          query_regex: bool = False, date_from: str = "",
                          date_to: str = "", tag: str = "",
                          tag_mode: str = "has",
-                         tag_group: int = 0) -> dict:
+                         tag_group: int = 0,
+                         tag_joiner: str = "AND") -> dict:
         """count_cases plus whether the top-search cap cut the
         matching mail set, in which case the count covers only
         the newest TOP_SEARCH_LIMIT matching mails (after the
@@ -7667,23 +7788,25 @@ class Store:
         # until the next write; see _cached.
         key = ("count", query, status, source_id, folder, only_new,
                only_missing, query_field, query_regex, date_from,
-               date_to, tag, tag_mode, tag_group)
+               date_to, tag, tag_mode, tag_group, tag_joiner)
         count, truncated = self._cached(
             key, lambda conn: self._count_cases_uncached(
                 query, status, source_id, folder, only_new,
                 only_missing, query_field, query_regex, date_from,
-                date_to, tag, tag_mode, tag_group, conn=conn))
+                date_to, tag, tag_mode, tag_group, tag_joiner,
+                conn=conn))
         return {"count": count, "truncated": truncated}
 
     def _count_cases_uncached(self, query, status, source_id, folder,
                               only_new, only_missing, query_field,
                               query_regex, date_from, date_to, tag,
                               tag_mode="has", tag_group=0,
+                              tag_joiner="AND",
                               conn=None) -> tuple:
         where, params, truncated = self._case_where(
             query, status, source_id, folder, only_new, only_missing,
             query_field, query_regex, date_from, date_to, tag,
-            tag_mode, tag_group)
+            tag_mode, tag_group, tag_joiner)
         if where is None:
             return 0, truncated
         # Without a status/tag/query filter the planner scans the
@@ -7711,11 +7834,12 @@ class Store:
                    query_regex: bool = False, date_from: str = "",
                    date_to: str = "", tag: str = "",
                    tag_mode: str = "has",
-                   tag_group: int = 0) -> list[dict]:
+                   tag_group: int = 0,
+                   tag_joiner: str = "AND") -> list[dict]:
         return self.list_cases_info(
             query, status, source_id, folder, only_new, only_missing,
             limit, offset, sort, query_field, query_regex, date_from,
-            date_to, tag, tag_mode, tag_group)["rows"]
+            date_to, tag, tag_mode, tag_group, tag_joiner)["rows"]
 
     def list_cases_info(self, query: str = "", status: str = "",
                         source_id: int = 0, folder: str = "",
@@ -7726,7 +7850,8 @@ class Store:
                         query_regex: bool = False, date_from: str = "",
                         date_to: str = "", tag: str = "",
                         tag_mode: str = "has",
-                        tag_group: int = 0) -> dict:
+                        tag_group: int = 0,
+                        tag_joiner: str = "AND") -> dict:
         """list_cases plus the top-search truncation flag, as
         in count_cases_info."""
         # Cache the page rows like the aggregates: reloading the
@@ -7741,14 +7866,14 @@ class Store:
         key = ("list", query, status, source_id, folder, only_new,
                only_missing, limit, offset, sort, query_field,
                query_regex, date_from, date_to, tag, tag_mode,
-               tag_group)
+               tag_group, tag_joiner)
 
         def compute(conn):
             sql, params, truncated = self._list_cases_query(
                 query, status, source_id, folder, only_new,
                 only_missing, limit, offset, sort, query_field,
                 query_regex, date_from, date_to, tag, tag_mode,
-                tag_group)
+                tag_group, tag_joiner)
             if sql is None:
                 return [], truncated
             return ([dict(r) for r in conn.execute(sql, params)],
@@ -7760,11 +7885,12 @@ class Store:
     def _list_cases_query(self, query, status, source_id, folder,
                           only_new, only_missing, limit, offset, sort,
                           query_field, query_regex, date_from, date_to,
-                          tag, tag_mode="has", tag_group=0):
+                          tag, tag_mode="has", tag_group=0,
+                          tag_joiner="AND"):
         where, params, truncated = self._case_where(
             query, status, source_id, folder, only_new, only_missing,
             query_field, query_regex, date_from, date_to, tag,
-            tag_mode, tag_group)
+            tag_mode, tag_group, tag_joiner)
         if where is None:
             return None, [], truncated
         if sort == "last_asc":
@@ -9406,13 +9532,23 @@ class Store:
     # keeps the tag known (listed, renameable) even when no
     # case or rule uses it any more; clearing the memo is
     # what removes that last trace.  Removing the tag from
-    # cases never touches the memo.
+    # cases never touches the memo.  Each memo also remembers
+    # whether its Markdown display switch was checked, so it
+    # opens the same way next time; a checked switch on an
+    # empty memo keeps a row with no text, which does not by
+    # itself make the tag known.
     def tag_memos(self) -> dict:
         """Tag name -> memo text, for tags with a memo."""
         with self.lock:
             return {r[0]: r[1] for r in self.conn.execute(
                 "SELECT tag, memo FROM tag_memos "
                 "WHERE memo <> ''")}
+
+    def tag_memo_markdown(self) -> dict:
+        """Tag name -> Markdown switch checked, for rows."""
+        with self.lock:
+            return {r[0]: bool(r[1]) for r in self.conn.execute(
+                "SELECT tag, markdown FROM tag_memos")}
 
     def get_tag_memo(self, tag: str) -> str:
         with self.lock:
@@ -9421,12 +9557,8 @@ class Store:
                 (tag,)).fetchone()
             return row[0] if row else ""
 
-    def set_tag_memo(self, tag: str, memo: str) -> bool:
-        """Save one tag memo; blank clears it.
-
-        Returns True when a memo is stored afterwards.  A
-        memo-only tag becomes a known tag, so the tag
-        aggregates are dropped like other tag writes."""
+    @staticmethod
+    def _validate_tag_name(tag: str) -> str:
         tag = (tag or "").strip()
         if not tag or parse_tags(tag) != [tag] \
                 or any(ord(c) < 32 for c in tag) \
@@ -9438,25 +9570,76 @@ class Store:
                 "使えません")
         if len(tag) > 200:
             raise ValueError("タグ名は200文字以内にしてください")
+        return tag
+
+    def set_tag_memo(self, tag: str, memo: str,
+                     markdown: bool | None = None) -> bool:
+        """Save one tag memo; blank clears the text.
+
+        Returns True when a memo is stored afterwards.  A
+        memo-only tag becomes a known tag, so the tag
+        aggregates are dropped like other tag writes.  The
+        Markdown switch state is kept unless markdown is
+        given; clearing the text keeps a checked switch, so
+        the next memo for this tag opens the same way."""
+        tag = self._validate_tag_name(tag)
         memo = clean_text(memo)
         drop = lambda key: key[0] in (  # noqa: E731
             "all_tags", "tags_by_use")
-        if memo.strip():
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT markdown FROM tag_memos WHERE tag = ?",
+                (tag,)).fetchone()
+        checked = bool(row[0]) if row else False
+        if markdown is not None:
+            checked = bool(markdown)
+        if memo.strip() or checked:
             self._write_small(
-                "INSERT INTO tag_memos(tag, memo, updated_at) "
-                "VALUES (?, ?, ?) ON CONFLICT(tag) DO UPDATE "
+                "INSERT INTO tag_memos"
+                "(tag, memo, markdown, updated_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(tag) DO UPDATE "
                 "SET memo = excluded.memo, "
+                "markdown = excluded.markdown, "
                 "updated_at = excluded.updated_at",
-                (tag, memo, now_iso()), drop=drop)
-            return True
+                (tag, memo if memo.strip() else "",
+                 1 if checked else 0, now_iso()), drop=drop)
+            return bool(memo.strip())
         self._write_small(
             "DELETE FROM tag_memos WHERE tag = ?", (tag,),
             drop=drop)
         return False
 
-    def memo_markdown(self) -> bool:
-        """Whether memos render as Markdown (display setting)."""
-        return self.get_setting("memo_markdown", "0") == "1"
+    def set_tag_memo_markdown(self, tag: str,
+                              markdown: bool) -> bool:
+        """Remember one tag memo's Markdown switch state."""
+        tag = self._validate_tag_name(tag)
+        drop = lambda key: key[0] in (  # noqa: E731
+            "all_tags", "tags_by_use")
+        if markdown:
+            self._write_small(
+                "INSERT INTO tag_memos"
+                "(tag, memo, markdown, updated_at) "
+                "VALUES (?, '', 1, ?) ON CONFLICT(tag) DO UPDATE "
+                "SET markdown = 1, "
+                "updated_at = excluded.updated_at",
+                (tag, now_iso()), drop=drop)
+        else:
+            # Unchecking an empty memo leaves nothing to keep.
+            self._write_small(
+                "DELETE FROM tag_memos WHERE tag = ? "
+                "AND memo = ''", (tag,), drop=drop)
+            self._write_small(
+                "UPDATE tag_memos SET markdown = 0, "
+                "updated_at = ? WHERE tag = ?",
+                (now_iso(), tag), drop=drop)
+        return True
+
+    def set_case_memo_markdown(self, case_id: int,
+                               markdown: bool) -> bool:
+        """Remember one case memo's Markdown switch state."""
+        return self._write_small(
+            "UPDATE cases SET memo_markdown = ? WHERE id = ?",
+            (1 if markdown else 0, case_id)) > 0
 
     @staticmethod
     def _group_children(groups) -> dict:
@@ -9715,6 +9898,10 @@ class Store:
                             "SELECT tag, memo FROM tag_memos "
                             "WHERE tag IN (?, ?) "
                             "AND memo <> ''", (old, new))}
+                    memo_flags = {
+                        r[0]: bool(r[1]) for r in self.conn.execute(
+                            "SELECT tag, markdown FROM tag_memos "
+                            "WHERE tag IN (?, ?)", (old, new))}
                     if not case_strings and not rules \
                             and old not in members \
                             and old not in top_tags \
@@ -9768,19 +9955,36 @@ class Store:
                                 "UPDATE tag_group_tags "
                                 "SET tag = ? WHERE tag = ?",
                                 (new, old))
-                    if old in memos:
-                        if new in memos:
-                            combined = memos[new].strip()
-                            extra = memos[old].strip()
+                    if old in memos or old in memo_flags:
+                        if new in memos or new in memo_flags:
+                            # Merged memo keeps the switch when
+                            # either side had it checked.
+                            combined = memos.get(new, "").strip()
+                            extra = memos.get(old, "").strip()
                             if extra and extra != combined:
                                 combined = (combined + "\n\n"
                                             + extra
                                             if combined
                                             else extra)
-                            self.conn.execute(
-                                "UPDATE tag_memos SET memo = ?, "
-                                "updated_at = ? WHERE tag = ?",
-                                (combined, now, new))
+                            checked = (memo_flags.get(old, False)
+                                       or memo_flags.get(new,
+                                                         False))
+                            if combined or checked:
+                                self.conn.execute(
+                                    "INSERT INTO tag_memos"
+                                    "(tag, memo, markdown, "
+                                    "updated_at) VALUES (?, ?, ?, ?) "
+                                    "ON CONFLICT(tag) DO UPDATE SET "
+                                    "memo = excluded.memo, "
+                                    "markdown = excluded.markdown, "
+                                    "updated_at = "
+                                    "excluded.updated_at",
+                                    (new, combined,
+                                     1 if checked else 0, now))
+                            else:
+                                self.conn.execute(
+                                    "DELETE FROM tag_memos "
+                                    "WHERE tag = ?", (new,))
                             self.conn.execute(
                                 "DELETE FROM tag_memos "
                                 "WHERE tag = ?", (old,))
@@ -10404,6 +10608,7 @@ class Store:
                 others = rows[1:]
                 tags = parse_tags(target["tags"])
                 memos = [target["memo"].strip()] if target["memo"].strip() else []
+                memo_markdown = bool(target["memo_markdown"])
                 status = target["status"] if target["status"] in STATUSES \
                     else STATUSES[0]
                 # Blank stays a sentinel while comparing, so a real
@@ -10421,6 +10626,8 @@ class Store:
                     memo = row["memo"].strip()
                     if memo and memo not in memos:
                         memos.append(memo)
+                    memo_markdown = (memo_markdown
+                                     or bool(row["memo_markdown"]))
                     if status_rank(row["status"]) < status_rank(status):
                         status = row["status"]
                     if priority_rank(row["priority"]) < priority_rank(priority):
@@ -10444,11 +10651,13 @@ class Store:
                         "DELETE FROM cases WHERE id = ?", (row["id"],))
                 self.conn.execute(
                     "UPDATE cases SET status = ?, priority = ?, due_date = ?, "
-                    "memo = ?, tags = ?, new_flag = ?, last_message_at = ?, "
-                    "updated_at = ? WHERE id = ?",
+                    "memo = ?, memo_markdown = ?, tags = ?, new_flag = ?, "
+                    "last_message_at = ?, updated_at = ? WHERE id = ?",
                     (status, display_priority(priority),
                      min(due_dates) if due_dates else None,
-                     "\n\n".join(memos), format_tags(tags), new_flag,
+                     "\n\n".join(memos),
+                     1 if memo_markdown else 0,
+                     format_tags(tags), new_flag,
                      last_message_at or None, now_iso(), target["id"]))
                 self._sync_case_title(int(target["id"]))
                 self.conn.commit()
@@ -10600,9 +10809,10 @@ class Store:
                         thread = f"{thread}:split{first['id']}"
                     cursor = self.conn.execute(
                         "INSERT INTO cases(thread_key, title, status, "
-                        "priority, due_date, memo, tags, new_flag, "
-                        "created_at, updated_at, last_message_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "priority, due_date, memo, memo_markdown, tags, "
+                        "new_flag, created_at, updated_at, "
+                        "last_message_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (thread,
                          normalize_subject(first["subject"] or "")
                          or first["subject"] or case["title"],
@@ -10611,6 +10821,7 @@ class Store:
                          display_priority(case["priority"]),
                          case["due_date"],
                          case["memo"],
+                         int(case["memo_markdown"]),
                          case["tags"], int(case["new_flag"]),
                          now_iso(), now_iso(),
                          max((m["date_iso"] for m in group),
@@ -10704,6 +10915,9 @@ hr.settings-sep{border:0;border-top:1px solid #dde2ea;margin:10px 0 2px}
  border-left:3px solid #c4ccd8;color:#3c4657}
 .memo-rendered table{width:auto}
 .tag-memo-form textarea{width:100%;max-width:560px}
+.memo-view{display:block}
+.memo-markdown-label{display:inline-block;margin:4px 0;font-size:13px}
+.memo-view textarea{display:block}
 select.row-status{padding:2px 4px;font-size:13px}
 input,select,textarea{padding:6px 8px;border:1px solid #c4ccd8;border-radius:6px;font-size:14px}
 button{padding:6px 14px;border:0;border-radius:6px;background:var(--accent);color:#fff;cursor:pointer}
@@ -11150,6 +11364,131 @@ def memo_html(memo: str, markdown: bool) -> str:
             + _markdown_esc(text) + "</div>")
 
 
+def memo_toggle_html(markdown: bool = False,
+                     toggle_name: str = "") -> str:
+    """The per-memo display switch.
+
+    Checking it shows this memo as Markdown, unchecking
+    returns to the plain text (the editing form, where
+    there is one).  The state is remembered per memo: the
+    page script posts it to /memo/markdown-state for memos
+    with an identity, so the memo opens the same way next
+    time.  It normally has no name, so it never submits
+    with a form and never counts as an unsaved edit; the
+    new-tag memo form, whose tag is not known yet, gives
+    it a name so the state rides along with the save."""
+    name_attr = (f" name='{esc(toggle_name)}' value='1'"
+                 if toggle_name else "")
+    return ("<label class='memo-markdown-label'>"
+            "<input type='checkbox' "
+            "class='memo-markdown-toggle'"
+            + name_attr
+            + (" checked" if markdown else "")
+            + "> マークダウンで表示</label>")
+
+
+def _memo_identity_attrs(csrf: str, kind: str, key) -> str:
+    if not kind:
+        return ""
+    return (f" data-csrf='{esc(csrf)}'"
+            f" data-memo-kind='{esc(kind)}'"
+            f" data-memo-key='{esc(str(key))}'")
+
+
+def memo_view_html(memo: str, markdown: bool = False,
+                   csrf: str = "", kind: str = "",
+                   key="") -> str:
+    """A read-only memo with its own Markdown switch.
+
+    Both forms are rendered here; the page script only
+    shows one or the other, starting from the remembered
+    state of this memo."""
+    if not clean_text(memo).strip():
+        return ""
+    return ("<span class='memo-view'"
+            + _memo_identity_attrs(csrf, kind, key) + ">"
+            + memo_toggle_html(markdown)
+            + "<span class='memo-plain-view'"
+            + (" hidden" if markdown else "") + ">"
+            + memo_html(memo, False) + "</span>"
+            + "<span class='memo-markdown-view'"
+            + ("" if markdown else " hidden") + ">"
+            + memo_html(memo, True) + "</span></span>")
+
+
+def memo_edit_html(memo: str, csrf: str, name: str = "memo",
+                   rows: int = 4, cols: int = 80,
+                   aria_label: str = "",
+                   markdown: bool = False,
+                   kind: str = "", key="",
+                   toggle_name: str = "") -> str:
+    """An editable memo: plain-text editing, Markdown view
+    on the switch.
+
+    The textarea is the normal display and the only thing
+    submitted.  Checking the switch asks the server to
+    render the current textarea content (unsaved edits
+    included) and shows that instead; unchecking brings
+    the textarea back with its content untouched.  The
+    switch state is remembered per memo, so a memo left
+    in Markdown display opens that way; uncheck to edit."""
+    label_attr = (f" aria-label='{esc(aria_label)}'"
+                  if aria_label else "")
+    return ("<span class='memo-view memo-edit' "
+            f"data-csrf='{esc(csrf)}'"
+            + (f" data-memo-kind='{esc(kind)}'"
+               f" data-memo-key='{esc(str(key))}'"
+               if kind else "")
+            + ">"
+            + memo_toggle_html(markdown, toggle_name)
+            + "<span class='memo-plain-view'"
+            + (" hidden" if markdown else "") + ">"
+            + f"<textarea name='{esc(name)}' rows='{rows}' "
+              f"cols='{cols}'{label_attr}>"
+            + esc(memo) + "</textarea></span>"
+            + "<span class='memo-markdown-view'"
+            + ("" if markdown else " hidden") + ">"
+            + (memo_html(memo, True)
+               or "<div class='memo-rendered memo-plain'>"
+                  "メモは空です</div>")
+            + "</span></span>")
+
+
+def tag_memo_cards_html(store, selections,
+                        csrf: str = "") -> str:
+    """Memo cards for the tags a filter selects.
+
+    Plain selections show their own memo; a group
+    selection shows the memos of the tags in the group
+    and its subgroups.  Tags without a memo show
+    nothing, and each memo appears once however many
+    selections cover it."""
+    tags = []
+    for selection in selections:
+        group_id = parse_tag_group_value(selection)
+        covered = (store.tags_in_tag_group(group_id)
+                   if group_id else [selection])
+        for tag in covered:
+            if tag not in tags:
+                tags.append(tag)
+    memos = store.tag_memos()
+    flags = store.tag_memo_markdown()
+    cards = ""
+    for tag in tags:
+        memo = memos.get(tag, "")
+        if not memo.strip():
+            continue
+        cards += ("<div class='card'>"
+                  f"<strong>タグ「{esc(tag)}」のメモ</strong>"
+                  + memo_view_html(
+                      memo, flags.get(tag, False),
+                      csrf=csrf, kind="tag", key=tag)
+                  + "<span class='small'>編集は"
+                    "<a href='/tags'>タグ画面</a>から"
+                    "できます。</span></div>")
+    return cards
+
+
 def tag_label(tag: str, count: int) -> str:
     """Picker label: the tag plus how many cases carry it."""
     return f"{tag} ({fmt_num(count)}件)"
@@ -11209,7 +11548,8 @@ def _tag_tree_html(tags, groups, members, mode: str,
     checked = list(checked)
     known = {tag for tag, _count in tags}
     tags = tags + [(tag, 0) for tag in checked
-                   if tag not in known]
+                   if tag not in known
+                   and not parse_tag_group_value(tag)]
     if selected and not parse_tag_group_value(selected) \
             and selected not in known:
         tags.append((selected, 0))
@@ -11252,8 +11592,9 @@ def _tag_tree_html(tags, groups, members, mode: str,
 
     open_groups = set()
     for tag in checked:
+        checked_group = parse_tag_group_value(tag)
         open_groups.update(_tag_group_ancestors(
-            by_id, members.get(tag, 0)))
+            by_id, checked_group or members.get(tag, 0)))
     selected_group = parse_tag_group_value(selected)
     if selected_group:
         open_groups.update(_tag_group_ancestors(
@@ -11268,6 +11609,7 @@ def _tag_tree_html(tags, groups, members, mode: str,
         if mode == "checks":
             return (
                 f"<label class='tag-leaf' data-tag='{esc(tag)}' "
+                f"data-label='{esc(tag)}' "
                 f"data-search='{esc(search)}'>"
                 f"<input type='checkbox' name='{esc(name)}' "
                 f"value='{esc(tag)}'"
@@ -11295,6 +11637,16 @@ def _tag_tree_html(tags, groups, members, mode: str,
         label = f"このグループ全体 ({group['name']})"
         search = " ".join(ancestor_names
                           + [group["name"]]).lower()
+        if mode == "checks":
+            return (
+                f"<label class='tag-leaf' "
+                f"data-tag='{esc(group['name'])}' "
+                f"data-label='{esc(group['name'])}' "
+                f"data-search='{esc(search)}'>"
+                f"<input type='checkbox' name='{esc(name)}' "
+                f"value='{esc(value)}'"
+                f"{' checked' if value in checked else ''}> "
+                f"{esc(label)}</label>")
         if mode == "links":
             url = (urls or {}).get(value, "")
             return (
@@ -11318,7 +11670,8 @@ def _tag_tree_html(tags, groups, members, mode: str,
         names = ancestor_names + [group["name"]]
         checked_here = sum(
             1 for tag in checked
-            if members.get(tag) in descendant_ids(gid))
+            if (parse_tag_group_value(tag)
+                or members.get(tag)) in descendant_ids(gid))
         checked_note = (f" <span class='badge'>選択中 "
                         f"{checked_here}</span>"
                         if checked_here else "")
@@ -11336,7 +11689,7 @@ def _tag_tree_html(tags, groups, members, mode: str,
                                 "選択中</span>")
         is_open = gid in open_groups
         parts = []
-        if allow_group and mode != "checks":
+        if allow_group:
             parts.append(group_leaf_html(group, ancestor_names))
         for child in sorted_groups(children.get(gid, [])):
             parts.append(group_html(child, names))
@@ -11440,7 +11793,8 @@ def tag_select_html(tags, groups, members, name: str = "",
 
 
 def tag_checks_html(tags, checked, name: str, groups=None,
-                    members=None) -> str:
+                    members=None,
+                    allow_group: bool = False) -> str:
     """Tag checkboxes as a grouped tree with a filter box.
 
     Root groups and ungrouped tags show first; like a
@@ -11459,8 +11813,59 @@ def tag_checks_html(tags, checked, name: str, groups=None,
             "aria-label='タグ候補を絞り込み' autocomplete='off'>"
             "<span class='tag-tree tag-tree-checks'>"
             + _tag_tree_html(tags, groups, members, "checks",
-                             name=name, checked=checked)
+                             name=name, checked=checked,
+                             allow_group=allow_group)
             + "</span></span>")
+
+
+def tag_selection_label(selection: str, groups) -> str:
+    """Display name of one tag search selection."""
+    group_id = parse_tag_group_value(selection)
+    if group_id:
+        return (tag_group_path_text(groups, group_id)
+                or selection)
+    return selection
+
+
+def tag_multi_select_html(tags, groups, members, name: str,
+                          selected=(),
+                          placeholder: str = "タグ問わず",
+                          aria_label: str = "タグを選ぶ") -> str:
+    """Multiple-choice tag dropdown for AND/OR search.
+
+    Checkboxes named `name` carry plain tags and
+    "group:<id>" whole-group selections; a GET form
+    therefore submits repeated fields, which the handler
+    joins back into the comma form.  The button shows the
+    chosen names (the page script keeps it current), and
+    the panel stays open while checking several."""
+    selected = list(selected)
+    if not selected:
+        label = placeholder
+    else:
+        names = [tag_selection_label(value, groups)
+                 for value in selected]
+        label = "、".join(names[:2])
+        if len(names) > 2:
+            label += f" 他{len(names) - 2}件"
+    return (
+        "<span class='tag-picker tag-tree-picker "
+        "tag-multi-picker'>"
+        f"<button type='button' class='tag-tree-button' "
+        f"aria-haspopup='true' aria-expanded='false' "
+        f"aria-label='{esc(aria_label)}' "
+        f"data-placeholder='{esc(placeholder)}'>"
+        f"<span class='tag-tree-button-label'>{esc(label)}</span>"
+        " ▼</button>"
+        "<span class='tag-tree-panel' hidden>"
+        "<input type='search' class='tag-filter' "
+        "placeholder='タグを絞り込み' "
+        "aria-label='タグ候補を絞り込み' autocomplete='off'>"
+        "<span class='tag-tree tag-tree-checks'>"
+        + _tag_tree_html(tags, groups, members, "checks",
+                         name=name, checked=selected,
+                         allow_group=True)
+        + "</span></span></span>")
 
 
 def case_tags_html(tags, current, groups=None, members=None,
@@ -12457,6 +12862,120 @@ document.addEventListener('click', function(event){{
 document.addEventListener('keydown', function(event){{
   if (event.key === 'Escape') closeTagPanels(null);
 }});
+// Multiple-choice tag dropdowns (AND/OR search): the
+// button names the checked tags and groups, and the panel
+// stays open while several are checked.
+document.querySelectorAll('.tag-multi-picker').forEach(
+  function(picker){{
+    const button = picker.querySelector('.tag-tree-button');
+    const label = button
+      ? button.querySelector('.tag-tree-button-label') : null;
+    if (!button || !label) return;
+    picker.addEventListener('change', function(event){{
+      if (!event.target.matches('input[type=checkbox]')) {{
+        return;
+      }}
+      const names = Array.from(picker.querySelectorAll(
+        'input[type=checkbox]:checked')).map(function(box){{
+          const leaf = box.closest('.tag-leaf');
+          return leaf ? (leaf.dataset.label || box.value)
+                      : box.value;
+        }});
+      if (!names.length) {{
+        label.textContent = button.dataset.placeholder || '';
+      }} else {{
+        label.textContent = names.slice(0, 2).join('、')
+          + (names.length > 2
+             ? ' 他' + (names.length - 2) + '件' : '');
+      }}
+    }});
+  }});
+// Memo display switch: plain text (the editing form)
+// while unchecked, Markdown while checked.  Each memo
+// switches on its own, in place, and the switch state is
+// remembered per memo on the server, so the memo opens
+// the same way next time.  An editable memo asks the
+// server to render the current textarea content, so
+// unsaved edits show too; the textarea itself is only
+// hidden, never rewritten.  A memo without an identity
+// yet (the new-tag memo form) carries its switch with
+// the save instead.
+document.querySelectorAll('.memo-markdown-toggle').forEach(
+  function(toggle){{
+    toggle.addEventListener('change', async function(){{
+      const view = toggle.closest('.memo-view');
+      if (!view) return;
+      const plain = view.querySelector('.memo-plain-view');
+      const rendered = view.querySelector(
+        '.memo-markdown-view');
+      if (!plain || !rendered) return;
+      const checked = toggle.checked;
+      const apply = function(target, state){{
+        const targetPlain = target.querySelector(
+          '.memo-plain-view');
+        const targetRendered = target.querySelector(
+          '.memo-markdown-view');
+        const targetToggle = target.querySelector(
+          '.memo-markdown-toggle');
+        if (targetToggle) targetToggle.checked = state;
+        if (targetPlain) targetPlain.hidden = state;
+        if (targetRendered) targetRendered.hidden = !state;
+      }};
+      toggle.disabled = true;
+      try {{
+        if (checked) {{
+          const textarea = plain.querySelector('textarea');
+          if (textarea) {{
+            const body = new URLSearchParams();
+            body.set('csrf', view.dataset.csrf || '');
+            body.set('memo', textarea.value);
+            const response = await fetch(
+              '/memo/markdown-preview',
+              {{method: 'POST', body: body}});
+            if (!response.ok) {{
+              throw new Error(await response.text());
+            }}
+            rendered.innerHTML = await response.text();
+          }}
+        }}
+        if (view.dataset.memoKind) {{
+          const body = new URLSearchParams();
+          body.set('csrf', view.dataset.csrf || '');
+          body.set('kind', view.dataset.memoKind);
+          body.set('key', view.dataset.memoKey || '');
+          body.set('checked', checked ? '1' : '0');
+          const response = await fetch(
+            '/memo/markdown-state',
+            {{method: 'POST', body: body}});
+          if (!response.ok) {{
+            throw new Error(await response.text());
+          }}
+        }}
+      }} catch (e) {{
+        apply(view, !checked);
+        toggle.disabled = false;
+        alert('マークダウン表示を切り替えられませんでした: '
+          + e.message);
+        return;
+      }}
+      toggle.disabled = false;
+      apply(view, checked);
+      // The same memo can appear twice on one page; keep
+      // every copy in the remembered state.
+      if (view.dataset.memoKind) {{
+        document.querySelectorAll('.memo-view').forEach(
+          function(other){{
+            if (other !== view
+                && other.dataset.memoKind
+                   === view.dataset.memoKind
+                && other.dataset.memoKey
+                   === view.dataset.memoKey) {{
+              apply(other, checked);
+            }}
+          }});
+      }}
+    }});
+  }});
 </script></body></html>"""
 
         def _content_length(self) -> int:
@@ -12578,7 +13097,16 @@ document.addEventListener('keydown', function(event){{
                 return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
-            params = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items()}
+            raw_params = urllib.parse.parse_qs(
+                parsed.query, keep_blank_values=True)
+            params = {k: v[0] for k, v in raw_params.items()}
+            # Tag search checkboxes submit repeated tag
+            # fields; join them into the comma form every
+            # link and the pager already carry.
+            if len(raw_params.get("tag", [])) > 1:
+                params["tag"] = ",".join(
+                    value for value in raw_params["tag"]
+                    if value)
             if path == "/":
                 self.view_cases(params)
             elif path == "/search":
@@ -12658,8 +13186,6 @@ document.addEventListener('keydown', function(event){{
                 "date_to": params.get("date_to", ""),
                 "status": params.get("status", ""),
                 "tag": params.get("tag", ""),
-                "tag_mode": ("not" if params.get("tag_mode") == "not"
-                             else "has"),
                 "has_attachment": params.get("has_attachment") == "1",
                 "only_new": params.get("only_new") == "1",
                 "only_missing": params.get("only_missing") == "1",
@@ -12667,13 +13193,24 @@ document.addEventListener('keydown', function(event){{
                 "regex": params.get("regex") == "1",
                 "case_sensitive": params.get("case_sensitive") == "1",
             })
-            # The tag picker may select a whole group, encoded
-            # in the same field; split it back out for the
-            # search itself and keep the raw value for the
-            # picker to show as selected.
-            cond["tag_group"] = parse_tag_group_value(cond["tag"])
-            if cond["tag_group"]:
-                cond["tag"] = ""
+            # Several tags and whole groups may be checked;
+            # they ride in the tag field as a comma list
+            # (group:<id> for a group) and combine all/any,
+            # optionally negated.
+            (cond["tag_mode"], cond["tag_joiner"],
+             tag_mode_select) = parse_tag_search_mode(
+                 params.get("tag_mode"),
+                 params.get("tag_joiner"))
+            tag_selections = parse_tag_selections(cond["tag"])
+            try:
+                legacy_group = int(params.get("tag_group") or 0)
+            except ValueError:
+                legacy_group = 0
+            if legacy_group:
+                cond["tag_group"] = legacy_group
+                value = f"{TAG_GROUP_VALUE_PREFIX}{legacy_group}"
+                if value not in tag_selections:
+                    tag_selections.append(value)
             searched = params.get("run") == "1"
             results_html = ""
             if searched:
@@ -12732,17 +13269,19 @@ document.addEventListener('keydown', function(event){{
                 return (f"<label><input type='checkbox' name='{key}' "
                         f"value='1'{mark}> {label}</label>")
 
-            tag_select = tag_select_html(
+            tag_select = tag_multi_select_html(
                 store.tags_by_use(), store.list_tag_groups(),
                 store.tag_group_members(), name="tag",
-                selected=params.get("tag", ""),
-                placeholder="タグ問わず", allow_group=True)
-            tag_mode_options = "".join(
-                f"<option value='{v}'"
-                f"{' selected' if cond['tag_mode'] == v else ''}>"
-                f"{label}</option>"
-                for v, label in (("has", "付いている"),
-                                 ("not", "付いていない")))
+                selected=tag_selections,
+                placeholder="タグ問わず")
+            tag_mode_options = tag_search_mode_options_html(
+                tag_mode_select)
+            # Filtering by tags shows their memos, as on the
+            # top page; an absence filter shows none.
+            tag_memo_html = (
+                tag_memo_cards_html(store, tag_selections,
+                                    app.csrf)
+                if cond["tag_mode"] == "has" else "")
             status_options = status_options_html(
                 store.status_labels(), cond["status"],
                 blank_label="すべてのステータス")
@@ -12780,7 +13319,10 @@ document.addEventListener('keydown', function(event){{
 </form>
 <p class="small">正規表現は Python 形式です。例: 件名に「請求|見積」、差出人に「@example\\.com$」。
 日付・ステータス・タグ・チェック項目は、組み合わせ設定にかかわらず常に AND です。
-タグは「付いていない」を選ぶと、そのタグが付いていない案件だけを検索できます。
+タグは複数選んで「全て付いている」「どれか付いている」で検索でき、
+グループ全体も一つの選択として組み合わせられます。
+「どれも付いていない」は選んだタグやグループのタグが一つも付いていない案件、
+「全ては付いていない」は全ては付いていない案件だけを検索できます。
 各条件ごとに部分一致か完全一致かを選べます。各項目にスペース区切りで
 複数語を指定でき、項目ごとに全て一致かどれか一致かを選べます。
 スペースを含む語は二重引用符で囲んでください。正規表現を使う場合は、
@@ -12791,6 +13333,7 @@ document.addEventListener('keydown', function(event){{
 日付はこのPCの暦日で判定します。添付ファイル名はファイル名だけが対象で、
 種類や大きさには一致しません。フォルダ名は現在原本がある保存場所が対象で、
 移動して原本がなくなった場所には一致しません。</p>
+{tag_memo_html}
 {results_html}
 </div>
 """
@@ -12823,20 +13366,25 @@ document.addEventListener('keydown', function(event){{
             folder = params.get("folder", "")
             only_new = params.get("new") == "1"
             only_missing = params.get("missing") == "1"
-            tag_filter = params.get("tag", "")
-            # A whole group may be chosen in the tag picker,
-            # encoded in the tag field, or named directly by
-            # a pinned group chip as tag_group.
-            tag_group = parse_tag_group_value(tag_filter)
-            if tag_group:
-                tag_filter = ""
-            else:
-                try:
-                    tag_group = int(params.get("tag_group") or 0)
-                except ValueError:
-                    tag_group = 0
-            tag_mode = ("not" if params.get("tag_mode") == "not"
-                        else "has")
+            # Several tags and whole groups may be checked;
+            # they ride in the tag field as a comma list
+            # (group:<id> for a group).  A pinned group chip
+            # still names its group directly as tag_group.
+            tag_selections = parse_tag_selections(
+                params.get("tag", ""))
+            try:
+                legacy_group = int(params.get("tag_group") or 0)
+            except ValueError:
+                legacy_group = 0
+            if legacy_group:
+                value = f"{TAG_GROUP_VALUE_PREFIX}{legacy_group}"
+                if value not in tag_selections:
+                    tag_selections.append(value)
+            tag_filter = ",".join(tag_selections)
+            (tag_mode, tag_joiner,
+             tag_mode_select) = parse_tag_search_mode(
+                 params.get("tag_mode"),
+                 params.get("tag_joiner"))
             # Page size / columns persist in settings; query params override.
             try:
                 page_size = int(params.get("page_size")
@@ -12860,7 +13408,7 @@ document.addEventListener('keydown', function(event){{
                         query, status, source_id, folder, only_new,
                         only_missing, query_field, query_regex,
                         date_from, date_to, tag_filter, tag_mode,
-                        tag_group)
+                        0, tag_joiner)
                     total = count_info["count"]
                     search_truncated = count_info["truncated"]
             except ValueError as exc:
@@ -12892,7 +13440,7 @@ document.addEventListener('keydown', function(event){{
                         sort=sort, query_field=query_field,
                         query_regex=query_regex, date_from=date_from,
                         date_to=date_to, tag=tag_filter,
-                        tag_mode=tag_mode, tag_group=tag_group)
+                        tag_mode=tag_mode, tag_joiner=tag_joiner)
                     cases = list_info["rows"]
                     search_truncated = (search_truncated
                                         or list_info["truncated"])
@@ -13077,18 +13625,18 @@ document.addEventListener('keydown', function(event){{
             tag_groups = store.list_tag_groups()
             tag_group_members = store.tag_group_members()
             tags_seconds = time.monotonic() - tags_started
+            # The quick picker beside the pinned tags is
+            # single-choice; it only shows a selection when
+            # the filter is exactly one tag or group.
             selected_tag_value = (
-                f"{TAG_GROUP_VALUE_PREFIX}{tag_group}"
-                if tag_group else tag_filter)
-            tag_filter_select = tag_select_html(
+                tag_selections[0]
+                if len(tag_selections) == 1 else "")
+            tag_filter_select = tag_multi_select_html(
                 tags_by_use, tag_groups, tag_group_members,
-                name="tag", selected=selected_tag_value,
-                placeholder="タグ問わず", allow_group=True)
-            tag_mode_options = "".join(
-                f"<option value='{v}'"
-                f"{' selected' if tag_mode == v else ''}>{label}</option>"
-                for v, label in (("has", "付いている"),
-                                 ("not", "付いていない")))
+                name="tag", selected=tag_selections,
+                placeholder="タグ問わず")
+            tag_mode_options = tag_search_mode_options_html(
+                tag_mode_select)
             bulk_tag_select = tag_select_html(
                 tags_by_use, tag_groups, tag_group_members,
                 name="bulk_tag", selected="",
@@ -13205,7 +13753,8 @@ document.addEventListener('keydown', function(event){{
             def tag_pick_url(value):
                 q = {k: v for k, v in params.items()
                      if k not in ("page", "tag", "tag_group",
-                                  "tag_mode", "msg")}
+                                  "tag_mode", "tag_joiner",
+                                  "msg")}
                 group_id = parse_tag_group_value(value)
                 if group_id:
                     q["tag_group"] = str(group_id)
@@ -13219,13 +13768,14 @@ document.addEventListener('keydown', function(event){{
             for group in tag_groups:
                 value = f"{TAG_GROUP_VALUE_PREFIX}{group['id']}"
                 pick_urls[value] = tag_pick_url(value)
-            if tag_filter and tag_filter not in all_tags:
-                pick_urls[tag_filter] = tag_pick_url(tag_filter)
+            for selection in tag_selections:
+                if selection not in pick_urls:
+                    pick_urls[selection] = tag_pick_url(selection)
             # Tag name only; counting cases per top tag on every
             # list page was one more aggregate scan to keep fresh.
             top_tag_chips = "".join(
                 f"<a class='badge top-tag"
-                f"{' active' if tag == tag_filter and tag_mode == 'has' else ''}' "
+                f"{' active' if tag_selections == [tag] and tag_mode == 'has' else ''}' "
                 f"href='/?tag={urllib.parse.quote(tag)}'>"
                 f"{esc(tag)}</a> "
                 for tag in top_tags)
@@ -13248,7 +13798,7 @@ document.addEventListener('keydown', function(event){{
                 if group is None:
                     continue
                 value = f"{TAG_GROUP_VALUE_PREFIX}{group_id}"
-                active = (tag_group == group_id
+                active = (tag_selections == [value]
                           and tag_mode == "has")
                 tree = _tag_tree_html(
                     tags_by_use, tag_groups, tag_group_members,
@@ -13281,10 +13831,22 @@ document.addEventListener('keydown', function(event){{
                     f"<span class='tag-tree'>{tree}</span>"
                     f"</span></span> ")
             pick_button_label = ""
-            if tag_mode == "not" and (tag_filter or tag_group):
-                shown = tag_filter or tag_group_path_text(
-                    tag_groups, tag_group)
-                pick_button_label = f"「{shown}」が付いていない"
+            if tag_selections and tag_mode == "not":
+                shown_names = "、".join(
+                    tag_selection_label(value, tag_groups)
+                    for value in tag_selections)
+                pick_button_label = (
+                    f"「{shown_names}」"
+                    + ("が付いていない"
+                       if len(tag_selections) == 1
+                       else "がどれも付いていない"
+                       if tag_joiner == "OR"
+                       else "が全ては付いていない"))
+            elif len(tag_selections) > 1:
+                pick_button_label = (
+                    "複数タグで絞り込み中 ("
+                    + ("全て" if tag_joiner == "AND" else "どれか")
+                    + ")")
             tag_pick_html = ""
             if tags_by_use or tag_groups:
                 tag_pick_html = (
@@ -13300,19 +13862,50 @@ document.addEventListener('keydown', function(event){{
                         aria_label="タグを選んで表示")
                     + "</span>")
             tag_filter_note = ""
-            if tag_filter or tag_group:
-                shown_mode = ("付いていない" if tag_mode == "not"
-                              else "付いている")
-                if tag_group:
-                    shown = ("グループ「"
-                             + tag_group_path_text(
-                                 tag_groups, tag_group)
-                             + "」のタグが")
+            if tag_selections:
+                # Each selection is one condition (a group
+                # holds when any of its tags is attached);
+                # the combination phrase then says how the
+                # conditions combine, so a group under AND
+                # never reads as "all tags in the group".
+                predicates = "、".join(
+                    "グループ「"
+                    + tag_selection_label(value, tag_groups)
+                    + "」のタグのどれかが付いている"
+                    if parse_tag_group_value(value)
+                    else "「" + value + "」が付いている"
+                    for value in tag_selections)
+                combination = {
+                    "has_and": "その全てに当てはまる",
+                    "has_or": "そのどれかに当てはまる",
+                    "not_or": "そのどれにも当てはまらない",
+                    "not_and": "その全てには当てはまらない",
+                }[tag_mode_select]
+                if len(tag_selections) == 1:
+                    value = tag_selections[0]
+                    if parse_tag_group_value(value):
+                        single = (
+                            "グループ「"
+                            + tag_selection_label(
+                                value, tag_groups)
+                            + "」のタグ"
+                            + ("のどれかが付いている"
+                               if tag_mode == "has"
+                               else "がどれも付いていない"))
+                    else:
+                        single = (
+                            "「" + value + "」が"
+                            + ("付いている"
+                               if tag_mode == "has"
+                               else "付いていない"))
+                    note_text = single + "案件を表示中"
                 else:
-                    shown = f"「{tag_filter}」が"
+                    note_text = (
+                        predicates + " — " + combination
+                        + "案件を表示中")
                 tag_filter_note = (
-                    f" <span class='small'>{esc(shown)}"
-                    f"{shown_mode}案件を表示中 "
+                    f" <span class='small'>タグ絞り込み: "
+                    f"{esc(note_text)} "
                     f"<a href='{esc(tag_pick_url(''))}'>"
                     f"タグ絞り込みを解除</a></span>")
             top_tags_html = (
@@ -13321,24 +13914,16 @@ document.addEventListener('keydown', function(event){{
                 f"{tag_pick_html}{tag_filter_note}</div>"
                 if top_tag_chips or top_group_chips
                 or tag_pick_html else "")
-            # Filtering by one tag shows its memo above the
-            # list, where it is most useful.
-            if tag_filter and tag_mode == "has":
-                filtered_memo = store.get_tag_memo(tag_filter)
-                if filtered_memo.strip():
-                    top_tags_html += (
-                        "<div class='card'>"
-                        f"<strong>タグ「{esc(tag_filter)}」の"
-                        "メモ</strong>"
-                        + memo_html(filtered_memo,
-                                    store.memo_markdown())
-                        + "<span class='small'>編集は"
-                          "<a href='/tags'>タグ画面</a>から"
-                          "できます。</span></div>")
+            # Filtering by tags shows their memos above the
+            # list, where they are most useful.  An absence
+            # filter shows none.
+            if tag_selections and tag_mode == "has":
+                top_tags_html += tag_memo_cards_html(
+                    store, tag_selections, app.csrf)
             content = f"""
 {msg_note}{scan_note}{self.bulk_note_html()}{truncated_note}
 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
-<details class="card" style="flex:1 1 420px;margin-bottom:8px;padding:8px 12px"{' open' if search_always or query or status or tag_filter or tag_group or source_id or folder or only_new or only_missing else ''}><summary>検索</summary>
+<details class="card" style="flex:1 1 420px;margin-bottom:8px;padding:8px 12px"{' open' if search_always or query or status or tag_selections or source_id or folder or only_new or only_missing else ''}><summary>検索</summary>
 <form class="filters" method="get" action="/" id="search-form">
  <select name="qfield">{field_options}</select>
  <input name="q" value="{esc(query)}" placeholder="検索語 (-語で除外)" size="32">
@@ -13416,16 +14001,6 @@ document.addEventListener('keydown', function(event){{
  <button type="submit" class="sub">表示名を保存</button>
  <label><input type="checkbox" name="reset_status_labels" value="1"> 既定に戻す</label>
  <span class="small">左が既定の名前、入力欄が画面に出る名前です。空欄にすると既定の名前に戻ります。同じ名前は二つ使えません。並び順や背景色は変わりません。</span>
-</form>
-</div>
-<hr class="settings-sep">
-<div class="settings-section">
-<h4>メモの表示</h4>
-<form method="post" action="/settings/memo-markdown">
- <input type="hidden" name="csrf" value="{app.csrf}">
- <input type="hidden" name="next" value="/">
- <label><input type="checkbox" name="memo_markdown" value="1"{' checked' if store.memo_markdown() else ''} onchange="this.form.submit()"> メモをマークダウンで表示する</label>
- <span class="small">案件ごとのメモとタグごとのメモの両方に効きます。見出し・太字・斜体・打ち消し・箇条書き・番号付きリスト・チェックボックス・引用・コード・表・リンク・水平線に対応します。HTMLはそのまま文字として表示されます。</span>
 </form>
 </div>
 </details>
@@ -13537,8 +14112,10 @@ function clearSearchConditions(form){{
   form.elements.date_from.value = searchDefaults.date_from;
   form.elements.date_to.value = searchDefaults.date_to;
   form.elements.status.value = '';
-  form.elements.tag.value = '';
-  form.elements.tag_mode.value = 'has';
+  form.querySelectorAll(
+    'input[type=checkbox][name=tag]').forEach(
+    function(box){{ box.checked = false; }});
+  form.elements.tag_mode.value = 'has_and';
   form.elements.source.value = '0';
   form.elements.folder.value = '';
   form.elements.new.checked = false;
@@ -14563,16 +15140,24 @@ pollScan();
                 f"<label><input type='checkbox' name='header' value='{key}'"
                 f"{' checked' if key in headers else ''}> {label}</label>"
                 for key, label in CASE_HEADERS.items())
-            memo_markdown = store.memo_markdown()
             # Tag memos for the tags on this case, shown
-            # read-only here; editing lives on the tags page.
+            # read-only here with their own Markdown switch;
+            # editing lives on the tags page.
             all_tag_memos = store.tag_memos()
+            tag_memo_flags = store.tag_memo_markdown()
             tag_memo_blocks = "".join(
                 f"<div><span class='badge'>{esc(tag)}</span>"
-                + memo_html(all_tag_memos[tag], memo_markdown)
+                + memo_view_html(
+                    all_tag_memos[tag],
+                    tag_memo_flags.get(tag, False),
+                    csrf=app.csrf, kind="tag", key=tag)
                 + "</div>"
                 for tag in current_tags
                 if all_tag_memos.get(tag, "").strip())
+            case_memo_html = memo_edit_html(
+                shown_memo, app.csrf, rows=4, cols=80,
+                markdown=bool(case["memo_markdown"]),
+                kind="case", key=case_id)
             tag_memo_html = (
                 "<div style='margin-top:8px'>タグごとのメモ"
                 + tag_memo_blocks
@@ -14614,8 +15199,7 @@ pollScan();
   <label>期限 <input type="date" name="due_date" value="{esc(shown_due)}"></label>
   <div style="margin-top:8px">タグ: {tag_checks}</div>
   {tag_memo_html}
-  <p><label>メモ<br><textarea name="memo" rows="4" cols="80">{esc(shown_memo)}</textarea></label></p>
-  {memo_html(shown_memo, memo_markdown) if memo_markdown else ''}
+  <div style='margin:8px 0'>メモ<br>{case_memo_html}</div>
   <button type="submit">保存</button>
   <span class="small" id="case-dirty-note" hidden>未保存の変更があります</span>
  </form>
@@ -14625,13 +15209,6 @@ pollScan();
   <label><input type="checkbox" name="fold_quotes" value="1"
    {'checked' if fold_quotes else ''} onchange="this.form.submit()">
    引用部分を折りたたむ</label>
- </form>
- <form method="post" action="/settings/memo-markdown" class="inline">
-  <input type="hidden" name="csrf" value="{app.csrf}">
-  <input type="hidden" name="next" value="/case/{case_id}">
-  <label><input type="checkbox" name="memo_markdown" value="1"
-   {'checked' if memo_markdown else ''} onchange="this.form.submit()">
-   メモをマークダウンで表示する</label>
  </form>
  <form method="post" action="/settings/case-view" style="margin-top:8px">
   <input type="hidden" name="csrf" value="{app.csrf}">
@@ -14732,8 +15309,7 @@ pollScan();
           + '編集内容は消えます。よろしいですか?')) {{
         event.preventDefault();
         other.querySelectorAll(
-          'input[type=checkbox][name=fold_quotes],'
-          + 'input[type=checkbox][name=memo_markdown]'
+          'input[type=checkbox][name=fold_quotes]'
         ).forEach(function(box){{
           box.checked = !box.checked;
         }});
@@ -14895,7 +15471,11 @@ pollScan();
                 if tag not in known_listed:
                     listed_tags.append((tag, 0))
             tag_memos = store.tag_memos()
-            memo_markdown = store.memo_markdown()
+            tag_memo_flags = store.tag_memo_markdown()
+            new_tag_memo_html = memo_edit_html(
+                "", app.csrf, rows=4, cols=44,
+                aria_label="新しいタグのメモ",
+                toggle_name="memo_markdown")
 
             def tag_row(tag, count):
                 memo = tag_memos.get(tag, "")
@@ -14903,16 +15483,18 @@ pollScan();
                     else "メモを書く"
                 memo_cell = (
                     f"<details><summary>{memo_summary}</summary>"
-                    + memo_html(memo, memo_markdown)
                     + f"<form method='post' action='/tags/memo' "
                       f"class='tag-memo-form'>"
                       f"<input type='hidden' name='csrf' "
                       f"value='{app.csrf}'>"
                       f"<input type='hidden' name='tag' "
                       f"value=\"{esc(tag)}\">"
-                      f"<textarea name='memo' rows='4' cols='44' "
-                      f"aria-label='{esc(tag)}のメモ'>"
-                      f"{esc(memo)}</textarea><br>"
+                    + memo_edit_html(
+                        memo, app.csrf, rows=4, cols=44,
+                        aria_label=f"{tag}のメモ",
+                        markdown=tag_memo_flags.get(tag, False),
+                        kind="tag", key=tag)
+                    + "<br>"
                       f"<button type='submit' class='sub'>"
                       f"メモを保存</button> "
                       f"<span class='small'>空欄で保存すると"
@@ -15017,22 +15599,19 @@ pollScan();
 メモのあるタグは、案件や条件から外れても一覧に残ります。
 タグ名を変更するとメモも新しい名前に移り、同名タグと統合する場合は
 両方のメモが連結されます。案件からタグを外してもメモは消えません。
-メモを空欄で保存すると消えます。</p>
-<form method="post" action="/settings/memo-markdown" class="inline">
- <input type="hidden" name="csrf" value="{app.csrf}">
- <input type="hidden" name="next" value="/tags">
- <label><input type="checkbox" name="memo_markdown" value="1"
-  {'checked' if memo_markdown else ''} onchange="this.form.submit()">
-  メモをマークダウンで表示する</label>
- <span class="small">案件ごとのメモにも効きます。</span>
-</form>
+メモを空欄で保存すると消えます。
+編集は通常表示で行い、メモごとの「マークダウンで表示」に
+チェックすると、そのメモだけマークダウン表示に切り替わります。
+チェックの状態はメモごとに記憶され、次に開いたときも同じ表示に
+なります。</p>
 <div class="table-wrap"><table><tr><th>タグ</th><th>グループ</th><th>案件数</th><th></th><th>タグごとのメモ</th><th>名前の変更</th></tr>
 {tag_rows or '<tr><td colspan="6">タグはまだありません。案件画面や案件一覧の一括タグ付けで付けられます。</td></tr>'}
 </table></div>
 <form method="post" action="/tags/memo" class="tag-memo-form" style="margin-top:12px">
  <input type="hidden" name="csrf" value="{app.csrf}">
+ <input type="hidden" name="memo_markdown_present" value="1">
  <p><label>新しいタグのメモ: タグ名 <input name="tag" list="known-tags" size="20" placeholder="例: 請求"></label></p>
- <p><textarea name="memo" rows="4" cols="44" aria-label="新しいタグのメモ"></textarea></p>
+ <div style='margin:8px 0'>{new_tag_memo_html}</div>
  <button type="submit" class="sub">メモを保存</button>
  <span class="small">まだ案件に付いていないタグでも、メモと一緒に一覧へ残ります。</span>
 </form></div>
@@ -16189,7 +16768,12 @@ pollBulk();
                 tag = form.get("tag", "").strip()
                 try:
                     saved = store.set_tag_memo(
-                        tag, form.get("memo", ""))
+                        tag, form.get("memo", ""),
+                        markdown=(
+                            bool(form.get("memo_markdown"))
+                            if form.get(
+                                "memo_markdown_present")
+                            else None))
                     message = (
                         f"タグ「{tag}」のメモを保存しました"
                         if saved else
@@ -16519,15 +17103,47 @@ pollBulk();
                     "fold_quotes", "1" if form.get("fold_quotes") else "0")
                 nxt = form.get("next", "/")
                 self.redirect(nxt if re.fullmatch(r"/case/\d+", nxt) else "/")
-            elif path == "/settings/memo-markdown":
-                store.set_setting(
-                    "memo_markdown",
-                    "1" if form.get("memo_markdown") else "0")
-                nxt = form.get("next", "/")
-                if nxt not in ("/", "/tags") and not re.fullmatch(
-                        r"/case/\d+", nxt):
-                    nxt = "/"
-                self.redirect(nxt)
+            elif path == "/memo/markdown-state":
+                # Remember one memo's Markdown switch state,
+                # so it opens the same way next time.  Only
+                # the switch is stored; memo text is saved
+                # through its own form as before.
+                kind = form.get("kind", "")
+                key = form.get("key", "")
+                checked = form.get("checked") == "1"
+                try:
+                    if kind == "case":
+                        ok = store.set_case_memo_markdown(
+                            int(key), checked)
+                    elif kind == "tag":
+                        ok = store.set_tag_memo_markdown(
+                            key, checked)
+                    else:
+                        ok = False
+                except (TypeError, ValueError) as exc:
+                    self.send_html(
+                        self.page("エラー",
+                                  f"<div class='card'>{esc(str(exc))}</div>"),
+                        400)
+                    return
+                if not ok:
+                    self.send_html(
+                        self.page(
+                            "エラー",
+                            "<div class='card'>対象のメモが"
+                            "見つかりませんでした。</div>"),
+                        404)
+                    return
+                self.send_html("ok")
+            elif path == "/memo/markdown-preview":
+                # Render the memo being edited, unsaved edits
+                # included, for its Markdown display switch.
+                # The text itself is not stored here.
+                rendered = memo_html(form.get("memo", ""), True)
+                self.send_html(
+                    rendered
+                    or "<div class='memo-rendered memo-plain'>"
+                       "メモは空です</div>")
             elif path == "/settings/columns":
                 chosen = [c for c in multi.get("column", []) if c in LIST_COLUMNS]
                 store.set_setting("columns", ",".join(chosen))
