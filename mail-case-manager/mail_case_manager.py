@@ -61,7 +61,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.26"
+VERSION = "0.9.27"
 # Database schema version, recorded in PRAGMA user_version.
 # Bump when a release changes the schema in a way older
 # releases cannot safely read; a database newer than this is
@@ -108,8 +108,120 @@ PARSER_VERSION = 2
 # picker usable on a phone; a tag sits in at most one group.
 TAG_GROUP_MAX_DEPTH = 5
 TAG_GROUP_VALUE_PREFIX = "group:"
-STATUSES = ["未対応", "対応中", "保留", "完了"]
+STATUSES = ["未対応", "対応中", "別対応中", "保留", "完了"]
 PRIORITIES = ["高", "中", "低"]
+# Status select background colors, changeable in the display
+# settings (stored as status_colors JSON).  対応中 is a light
+# blue, 保留 a light yellow, and 別対応中 a light green by
+# default, so the three in-progress states read apart at a
+# glance; the text color is derived from the background.
+DEFAULT_STATUS_COLORS = {
+    "未対応": "#ffd9d9",
+    "対応中": "#d3e5ff",
+    "別対応中": "#d6f0d8",
+    "保留": "#ffe9b8",
+    "完了": "#e0e0e0",
+}
+
+
+def valid_status_color(value) -> str | None:
+    """A #rrggbb color as stored, or None when unusable."""
+    text = str(value or "").strip().lower()
+    if re.fullmatch(r"#[0-9a-f]{6}", text):
+        return text
+    return None
+
+
+def status_colors_from_setting(raw: str) -> dict:
+    """Status background colors from the stored JSON, with
+    defaults filling anything missing or invalid, so a
+    hand-edited or older setting never breaks the page."""
+    colors = dict(DEFAULT_STATUS_COLORS)
+    try:
+        stored = json.loads(raw or "{}")
+    except ValueError:
+        stored = {}
+    if isinstance(stored, dict):
+        for status in STATUSES:
+            color = valid_status_color(stored.get(status))
+            if color:
+                colors[status] = color
+    return colors
+
+
+STATUS_LABEL_MAX_LENGTH = 30
+
+
+def valid_status_label(value) -> str | None:
+    """A display name for a status, or None when unusable:
+    blank, overlong, or carrying control characters."""
+    text = str(value or "").strip()
+    if not text or len(text) > STATUS_LABEL_MAX_LENGTH:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in text):
+        return None
+    return text
+
+
+def status_labels_from_setting(raw: str) -> dict:
+    """Status display names from the stored JSON, keyed by the
+    internal status value.  Only the shown name changes; the
+    stored status, sort order, and colors keep using the
+    internal values.  Missing, invalid, or duplicated names
+    fall back to the default name for that status, so a
+    hand-edited or older setting never breaks the page."""
+    labels = {}
+    try:
+        stored = json.loads(raw or "{}")
+    except ValueError:
+        stored = {}
+    if not isinstance(stored, dict):
+        stored = {}
+    used = set()
+    for status in STATUSES:
+        label = valid_status_label(stored.get(status)) or status
+        if label in used:
+            label = status
+        labels[status] = label
+        used.add(label)
+    return labels
+
+
+def status_label(status, labels: dict | None = None) -> str:
+    """Display name of an internal status value.  Unknown
+    values (legacy data) show as stored."""
+    if labels and status in labels:
+        return labels[status]
+    return str(status or "")
+
+
+def status_options_html(labels: dict, selected: str = "",
+                        blank_label: str | None = None) -> str:
+    """Options for a status select: the value stays the
+    internal status, the text is the display name."""
+    parts = []
+    if blank_label is not None:
+        parts.append(
+            f"<option value=''"
+            f"{' selected' if not selected else ''}>"
+            f"{esc(blank_label)}</option>")
+    for status in STATUSES:
+        parts.append(
+            f"<option value='{esc(status)}'"
+            f"{' selected' if status == selected else ''}>"
+            f"{esc(status_label(status, labels))}</option>")
+    return "".join(parts)
+
+
+def status_text_color(background: str) -> str:
+    """Readable text color on a status background: dark on
+    the light defaults, white if the user picks a dark one."""
+    color = valid_status_color(background) or "#ffffff"
+    red, green, blue = (int(color[i:i + 2], 16)
+                        for i in (1, 3, 5))
+    luminance = (0.299 * red + 0.587 * green
+                 + 0.114 * blue) / 255
+    return "#1c2430" if luminance > 0.6 else "#ffffff"
 
 
 def status_rank(value) -> int:
@@ -1702,6 +1814,58 @@ def _walk_onerror(errors: list[str]):
     return onerror
 
 
+def _entry_newer_than(entry, since: float | None) -> bool:
+    """_newer_than for a scandir entry.  On Windows the
+    entry's stat data comes from the directory enumeration
+    itself, so checking the mtime of every file in a
+    260,000-message mailbox costs no extra file-system call
+    per file; Path.stat() paid one each, twice per quick
+    scan (counting, then scanning), and that was most of a
+    one-minute quick scan that found nothing new."""
+    if since is None:
+        return True
+    try:
+        return entry.stat().st_mtime > since
+    except OSError:
+        return True
+
+
+def _walk_entries(root: Path, errors: list[str]):
+    """os.walk-shaped walk yielding scandir entries.
+
+    Yields (directory, dirnames, file_entries) top-down in
+    name order; pruning dirnames in place controls the
+    descent, exactly as with os.walk, and an unreadable
+    directory is recorded in errors the same way (see
+    _walk_onerror).  Symlinked directories are listed in
+    dirnames but not descended, also as os.walk does."""
+    try:
+        with os.scandir(root) as iterator:
+            entries = sorted(iterator, key=lambda e: e.name)
+    except OSError as exc:
+        _walk_onerror(errors)(exc)
+        return
+    dirnames = []
+    file_entries = []
+    subdirs = {}
+    for entry in entries:
+        try:
+            is_dir = entry.is_dir()
+        except OSError:
+            is_dir = False
+        if is_dir:
+            dirnames.append(entry.name)
+            if not entry.is_symlink():
+                subdirs[entry.name] = Path(entry.path)
+        else:
+            file_entries.append(entry)
+    yield root, dirnames, file_entries
+    for name in dirnames:
+        subdir = subdirs.get(name)
+        if subdir is not None:
+            yield from _walk_entries(subdir, errors)
+
+
 def _looks_like_mail(raw: bytes) -> bool:
     """Whether bytes are plausibly an RFC 822 message.
 
@@ -1738,15 +1902,14 @@ def scan_sylpheed(source: Source, errors: list[str], since: float | None = None,
     root = Path(source.path).expanduser()
     if not root.is_dir():
         raise SourceError(f"Sylpheed のフォルダが見つかりません: {root}")
-    for dirpath, dirnames, filenames in os.walk(
-            root, onerror=_walk_onerror(errors)):
+    for directory, dirnames, entries in _walk_entries(root, errors):
         dirnames[:] = [d for d in dirnames if not d.startswith(".sylpheed")]
-        _prune_excluded(root, dirpath, dirnames, source)
-        directory = Path(dirpath)
-        for name in sorted(filenames):
+        _prune_excluded(root, directory, dirnames, source)
+        for entry in entries:
+            name = entry.name
             if re.fullmatch(r"\d+", name) or name.lower().endswith(".eml"):
-                path = directory / name
-                if not _newer_than(path, since):
+                path = Path(entry.path)
+                if not _entry_newer_than(entry, since):
                     continue
                 try:
                     raw = path.read_bytes()
@@ -1857,23 +2020,22 @@ def scan_thunderbird(source: Source, errors: list[str], since: float | None = No
                      warnings: list[str] | None = None):
     root = Path(source.path).expanduser()
     if root.is_file():
-        files = [root]
+        files = [(root, None)]
         base = root.parent
     elif root.is_dir():
         files = []
         base = root
         skip_ext = {".msf", ".dat", ".json", ".sqlite", ".mab", ".html",
                     ".css", ".js", ".ini", ".log", ".bak", ".tmp"}
-        for dirpath, dirnames, filenames in os.walk(
-                root, onerror=_walk_onerror(errors)):
-            _prune_excluded(root, dirpath, dirnames, source)
-            directory = Path(dirpath)
+        for directory, dirnames, entries in _walk_entries(
+                root, errors):
+            _prune_excluded(root, directory, dirnames, source)
             # Maildir: messages live in cur/ and new/ subfolders.
             if directory.name in ("cur", "new"):
                 folder = _thunderbird_folder(base, directory.parent)
-                for name in sorted(filenames):
-                    path = directory / name
-                    if not _newer_than(path, since):
+                for entry in entries:
+                    path = Path(entry.path)
+                    if not _entry_newer_than(entry, since):
                         continue
                     try:
                         raw = path.read_bytes()
@@ -1895,16 +2057,19 @@ def scan_thunderbird(source: Source, errors: list[str], since: float | None = No
                     )
                 dirnames[:] = []
                 continue
-            for name in sorted(filenames):
-                path = directory / name
+            for entry in entries:
+                path = Path(entry.path)
                 if path.suffix.lower() in skip_ext:
                     continue
                 if path.suffix == "" or path.suffix.lower() in (".mbox", ".mbx"):
-                    files.append(path)
+                    files.append((path, entry))
     else:
         raise SourceError(f"Thunderbird のパスが見つかりません: {root}")
-    for path in files:
-        if not _newer_than(path, since):
+    for path, entry in files:
+        newer = (_entry_newer_than(entry, since)
+                 if entry is not None
+                 else _newer_than(path, since))
+        if not newer:
             continue
         folder = _thunderbird_folder(base, path)
         for offset, raw in _iter_mbox(path, errors, warnings):
@@ -2042,16 +2207,14 @@ def scan_becky(source: Source, errors: list[str], since: float | None = None,
     root = Path(source.path).expanduser()
     if not root.is_dir():
         raise SourceError(f"Becky! のデータフォルダが見つかりません: {root}")
-    for dirpath, dirnames, filenames in os.walk(
-            root, onerror=_walk_onerror(errors)):
+    for directory, dirnames, entries in _walk_entries(root, errors):
         dirnames[:] = [d for d in dirnames if d.lower() not in _BECKY_SKIP_DIRS]
-        _prune_excluded(root, dirpath, dirnames, source)
-        directory = Path(dirpath)
-        for name in sorted(filenames):
-            if not name.lower().endswith(".bmf"):
+        _prune_excluded(root, directory, dirnames, source)
+        for entry in entries:
+            if not entry.name.lower().endswith(".bmf"):
                 continue
-            path = directory / name
-            if not _newer_than(path, since):
+            path = Path(entry.path)
+            if not _entry_newer_than(entry, since):
                 continue
             folder = _becky_folder(root, directory)
             for offset, segment in _iter_bmf(path, errors):
@@ -2204,13 +2367,12 @@ def scan_outlook(source: Source, errors: list[str], since: float | None = None,
                 pass
         return
     if root.is_dir():
-        for dirpath, _dirnames, filenames in os.walk(
-                root, onerror=_walk_onerror(errors)):
-            _prune_excluded(root, dirpath, _dirnames, source)
-            directory = Path(dirpath)
-            for name in sorted(filenames):
-                path = directory / name
-                if not _newer_than(path, since):
+        for directory, _dirnames, entries in _walk_entries(
+                root, errors):
+            _prune_excluded(root, directory, _dirnames, source)
+            for entry in entries:
+                path = Path(entry.path)
+                if not _entry_newer_than(entry, since):
                     continue
                 suffix = path.suffix.lower()
                 if suffix == ".eml":
@@ -2379,14 +2541,15 @@ def count_source_messages(source: Source, since: float | None = None) -> int | N
     try:
         if source.type == "sylpheed":
             total = 0
-            for dirpath, dirnames, filenames in os.walk(root, onerror=_walk_onerror(walk_errors)):
+            for directory, dirnames, entries in _walk_entries(
+                    root, walk_errors):
                 dirnames[:] = [d for d in dirnames
                                if not d.startswith(".sylpheed")]
-                _prune_excluded(root, dirpath, dirnames, source)
-                total += sum(1 for name in filenames
-                             if (re.fullmatch(r"\d+", name)
-                                 or name.lower().endswith(".eml"))
-                             and _newer_than(Path(dirpath) / name, since))
+                _prune_excluded(root, directory, dirnames, source)
+                total += sum(1 for entry in entries
+                             if (re.fullmatch(r"\d+", entry.name)
+                                 or entry.name.lower().endswith(".eml"))
+                             and _entry_newer_than(entry, since))
             return None if walk_errors else total
         if source.type == "thunderbird":
             if root.is_file():
@@ -2399,20 +2562,20 @@ def count_source_messages(source: Source, since: float | None = None) -> int | N
                         ".css", ".js", ".ini", ".log", ".bak", ".tmp"}
             total = 0
             containers = []
-            for dirpath, dirnames, filenames in os.walk(root, onerror=_walk_onerror(walk_errors)):
-                _prune_excluded(root, dirpath, dirnames, source)
-                directory = Path(dirpath)
+            for directory, dirnames, entries in _walk_entries(
+                    root, walk_errors):
+                _prune_excluded(root, directory, dirnames, source)
                 if directory.name in ("cur", "new"):
-                    total += sum(1 for name in filenames
-                                 if _newer_than(directory / name, since))
+                    total += sum(1 for entry in entries
+                                 if _entry_newer_than(entry, since))
                     dirnames[:] = []
                     continue
-                for name in filenames:
-                    path = directory / name
+                for entry in entries:
+                    path = Path(entry.path)
                     if path.suffix.lower() in skip_ext:
                         continue
                     if (path.suffix == "" or path.suffix.lower() in (".mbox", ".mbx")) \
-                            and _newer_than(path, since):
+                            and _entry_newer_than(entry, since):
                         containers.append(path)
             if walk_errors or _container_bytes(containers) \
                     > COUNT_PRESCAN_LIMIT:
@@ -2422,14 +2585,15 @@ def count_source_messages(source: Source, since: float | None = None) -> int | N
             return total
         if source.type == "becky":
             containers = []
-            for dirpath, dirnames, filenames in os.walk(root, onerror=_walk_onerror(walk_errors)):
+            for directory, dirnames, entries in _walk_entries(
+                    root, walk_errors):
                 dirnames[:] = [d for d in dirnames
                                if d.lower() not in _BECKY_SKIP_DIRS]
-                _prune_excluded(root, dirpath, dirnames, source)
-                for name in filenames:
-                    if name.lower().endswith(".bmf") and _newer_than(
-                            Path(dirpath) / name, since):
-                        containers.append(Path(dirpath) / name)
+                _prune_excluded(root, directory, dirnames, source)
+                for entry in entries:
+                    if entry.name.lower().endswith(".bmf") \
+                            and _entry_newer_than(entry, since):
+                        containers.append(Path(entry.path))
             if walk_errors or _container_bytes(containers) \
                     > COUNT_PRESCAN_LIMIT:
                 return None
@@ -2438,11 +2602,13 @@ def count_source_messages(source: Source, since: float | None = None) -> int | N
         if source.type == "outlook":
             if root.is_dir():
                 total = 0
-                for dirpath, dirnames, filenames in os.walk(root, onerror=_walk_onerror(walk_errors)):
-                    _prune_excluded(root, dirpath, dirnames, source)
-                    total += sum(1 for name in filenames
-                                 if name.lower().endswith((".eml", ".msg"))
-                                 and _newer_than(Path(dirpath) / name, since))
+                for directory, dirnames, entries in _walk_entries(
+                        root, walk_errors):
+                    _prune_excluded(root, directory, dirnames, source)
+                    total += sum(1 for entry in entries
+                                 if entry.name.lower().endswith(
+                                     (".eml", ".msg"))
+                                 and _entry_newer_than(entry, since))
                 return None if walk_errors else total
             if not _newer_than(root, since):
                 return 0
@@ -2723,7 +2889,7 @@ CREATE INDEX IF NOT EXISTS idx_cases_status ON cases(status, last_message_at DES
 CREATE INDEX IF NOT EXISTS idx_cases_list_order ON cases(
     new_flag DESC,
     (CASE status WHEN '未対応' THEN 0 WHEN '対応中' THEN 1
-         WHEN '保留' THEN 2 ELSE 3 END),
+         WHEN '別対応中' THEN 2 WHEN '保留' THEN 3 ELSE 4 END),
     (CASE priority WHEN '高' THEN 0 WHEN '中' THEN 1
          WHEN '低' THEN 2 ELSE 3 END),
     (COALESCE(due_date, '9999-12-31')),
@@ -3725,7 +3891,14 @@ class Store:
         # Cases whose title was already synced in the running
         # scan, so an unchanged mail does not re-check it.
         self._title_synced_cases: set[int] | None = None
+        # Rows the running scan actually changed (content and
+        # case titles), for aggregate cache bookkeeping.
+        self._scan_content_changed = 0
+        self._scan_title_changed = 0
         self._prewarm_thread: threading.Thread | None = None
+        self._prewarm_pending = False
+        self._refill_timer: threading.Timer | None = None
+        self._closed = False
         self._background_delay = (self.BACKGROUND_DELAY
                                   if background_delay is None
                                   else background_delay)
@@ -3780,6 +3953,29 @@ class Store:
                     "新しい版で起動してください。"
                     "データは変更していません。")
             self.conn.executescript(SCHEMA)
+            # The list-order index expression gained 別対応中;
+            # CREATE INDEX IF NOT EXISTS above keeps the old
+            # definition on an existing database, and the list
+            # query would then sort instead of walking the
+            # index.  Rebuild it once when the stored
+            # definition lacks the new status.  Cases only, so
+            # this is a small index even on a large mailbox.
+            index_sql = self.conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' "
+                "AND name = 'idx_cases_list_order'").fetchone()
+            if index_sql and "別対応中" not in (index_sql[0] or ""):
+                self.conn.execute(
+                    "DROP INDEX idx_cases_list_order")
+                self.conn.execute(
+                    "CREATE INDEX idx_cases_list_order ON cases("
+                    "new_flag DESC, "
+                    "(CASE status WHEN '未対応' THEN 0 "
+                    "WHEN '対応中' THEN 1 WHEN '別対応中' THEN 2 "
+                    "WHEN '保留' THEN 3 ELSE 4 END), "
+                    "(CASE priority WHEN '高' THEN 0 "
+                    "WHEN '中' THEN 1 WHEN '低' THEN 2 ELSE 3 END), "
+                    "(COALESCE(due_date, '9999-12-31')), "
+                    "last_message_at DESC, id DESC)")
             # Columns added after the first release.
             for table, column, ddl in (
                     ("sources", "exclude_dirs",
@@ -4118,6 +4314,11 @@ class Store:
                 self._auto_scan_active -= 1
                 self._auto_scan_cancel_events.discard(
                     session["cancel"])
+            remaining = self._scan_active
+        if not remaining:
+            # Refill whatever the scan dropped before the
+            # user next opens the top page.
+            self._schedule_agg_refill()
 
     def _scan_cancelled(self, session: dict | None) -> bool:
         return bool(session and session.get("automatic")
@@ -4398,15 +4599,40 @@ class Store:
         return not self._storage_migrating
 
     def checkpoint_wal(self) -> None:
-        """Fold the -wal file back into the database and truncate it."""
+        """Fold the -wal file back into the database and truncate it.
+
+        Bounded: a reader holding a snapshot (a search or a
+        detail page) can keep TRUNCATE waiting, and this runs
+        under the store lock at scan end, so an unbounded wait
+        froze every page behind it.  A small WAL is left for
+        the next checkpoint; a busy one is skipped and retried
+        at the next scan end or exit."""
+        wal_path = self.db_path.with_name(
+            self.db_path.name + "-wal")
+        try:
+            if wal_path.stat().st_size <= 8 * 1024 * 1024:
+                return
+        except OSError:
+            return
         with self.lock:
             try:
                 self.conn.commit()
-                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                self.conn.execute("PRAGMA busy_timeout = 250")
+                try:
+                    self.conn.execute(
+                        "PRAGMA wal_checkpoint(TRUNCATE)")
+                finally:
+                    self.conn.execute("PRAGMA busy_timeout = 30000")
             except sqlite3.Error:
                 pass
 
     def close(self) -> None:
+        with self.lock:
+            self._closed = True
+            for timer in (self._refill_timer,
+                          self._snapshot_timer):
+                if timer is not None:
+                    timer.cancel()
         self.checkpoint_wal()
         with self.lock:
             self.conn.close()
@@ -5335,7 +5561,15 @@ class Store:
         cancelled = self._scan_cancelled(session)
         report(0, None)
         total = None
-        if not cancelled:
+        # A quick scan with a basis skips the pre-count: it
+        # walked the whole mailbox (stat per file) just to
+        # show a percentage, and on a 260,000-message mailbox
+        # that walk alone was most of a one-minute quick scan
+        # that found nothing new.  Progress shows the
+        # processed count without a percentage instead.  A
+        # quick scan without a basis reads everything, like a
+        # normal scan, and keeps the count.
+        if not cancelled and since is None:
             count_started = time.monotonic()
             total = count_source_messages(source, since=since)
             timing.count_seconds = \
@@ -5352,6 +5586,14 @@ class Store:
         # it is unknown.
         warnings = self.dangerous_tag_rule_errors()
         found = new_messages = updated = 0
+        # What the scan actually changed, for the aggregate
+        # cache bookkeeping at the end: a quick scan that
+        # changed nothing must not drop every cached
+        # aggregate and make the next top page recompute
+        # them all (see _scan_cache_bookkeeping).
+        location_changes = 0
+        self._scan_content_changed = 0
+        self._scan_title_changed = 0
         seen_locations: set[tuple[int, str, str]] = set()
         started = now_iso()
         batch_started = time.monotonic()
@@ -5420,15 +5662,18 @@ class Store:
                     # outside the lock, as before.
                     message_id = None
                     unchanged_case_id = None
+                    location_current = False
                     eligible = False
                     if raw_hash:
                         with self.lock:
                             found_unchanged, eligible = \
                                 self._unchanged_message_id(
-                                    item.raw, raw_hash)
+                                    item.raw, raw_hash,
+                                    source.id, item.folder_path,
+                                    container, locator_json)
                         if found_unchanged is not None:
-                            message_id, unchanged_case_id = \
-                                found_unchanged
+                            (message_id, unchanged_case_id,
+                             location_current) = found_unchanged
                     boundary = time.monotonic()
                     timing.unchanged_seconds += \
                         boundary - stage_started
@@ -5452,6 +5697,34 @@ class Store:
                             boundary - stage_started
                         stage_started = boundary
                     stage = "write"
+                    # Unchanged mail whose location row already
+                    # matches needs no write at all.  Title
+                    # repair still runs once per case on a
+                    # normal scan; a quick scan leaves it to
+                    # the next normal scan, as it leaves the
+                    # missing judgement.
+                    title_pending = (
+                        parsed is None and not quick
+                        and unchanged_case_id is not None
+                        and (self._title_synced_cases is None
+                             or unchanged_case_id
+                             not in self._title_synced_cases))
+                    if parsed is None and location_current \
+                            and not title_pending:
+                        is_new = False
+                        timing.write_seconds += \
+                            time.monotonic() - stage_started
+                        stage = ""
+                        seen_locations.add(
+                            (message_id, item.folder_path,
+                             container))
+                        found += 1
+                        timing.found = found
+                        updated += 1
+                        if found % 20 == 0:
+                            report(found, total, current=current)
+                            last_report = time.monotonic()
+                        continue
                     with self._scan_write_txn():
                         self.conn.execute("SAVEPOINT scan_item")
                         if parsed is not None:
@@ -5464,10 +5737,7 @@ class Store:
                             is_new = False
                             # A stale stored title is still
                             # repaired on rescan, once per case.
-                            if unchanged_case_id is not None and (
-                                    self._title_synced_cases is None
-                                    or unchanged_case_id
-                                    not in self._title_synced_cases):
+                            if title_pending:
                                 self._sync_case_title(
                                     unchanged_case_id)
                                 if self._title_synced_cases \
@@ -5493,6 +5763,7 @@ class Store:
                             (message_id, source.id, item.folder_path, container,
                              locator_json, started))
                         if cur.rowcount:
+                            location_changes += cur.rowcount
                             self._clear_search_cache()
                         self.conn.execute("RELEASE scan_item")
                         # Commit in batches: committing (and fsyncing)
@@ -5672,6 +5943,10 @@ class Store:
         # A scan can grow the -wal file by a lot; fold it back now
         # instead of leaving it until the next checkpoint.
         self.checkpoint_wal()
+        self._scan_cache_bookkeeping(
+            self._scan_content_changed,
+            location_changes + missing,
+            self._scan_title_changed)
         timing.finish_seconds += \
             time.monotonic() - finish_started
         return {"source": source.name, "found": found, "new": new_messages,
@@ -5705,19 +5980,28 @@ class Store:
                 self.end_scan_session(session)
 
     def _unchanged_message_id(
-            self, raw: bytes,
-            raw_hash: str) -> tuple[tuple[int, int] | None, bool]:
-        """((message id, case id) or None, had a Message-ID).
+            self, raw: bytes, raw_hash: str,
+            source_id: int = 0, folder_path: str = "",
+            container: str = "", locator_json: str = ""
+            ) -> tuple[tuple[int, int, bool] | None, bool]:
+        """((message id, case id, location current) or None,
+        had a Message-ID).
 
         The first value is set when these exact bytes were
         parsed before.  Caller holds the lock.  The record is
         found by Message-ID identity (including the derived
         keys a reused Message-ID gets), so no extra index is
         needed; mail without a Message-ID always re-parses,
-        as its identity is the content itself.  The second
-        value only feeds the scan timing breakdown, separating
-        mail that could have been skipped from mail that
-        never can."""
+        as its identity is the content itself.  The location
+        flag says the stored location row already matches
+        this scan's exactly, so the caller can skip the write
+        transaction entirely: re-checking a changed
+        container's 230,000 unchanged mails used to pay a
+        savepoint, a conditional insert, and batch commits
+        for every one of them although nothing was written.
+        The second value only feeds the scan timing
+        breakdown, separating mail that could have been
+        skipped from mail that never can."""
         message_id = _raw_message_id(raw)
         if not message_id:
             return None, False
@@ -5728,7 +6012,19 @@ class Store:
                 "AND identity_key < ?)",
                 (base, base + "#", base + "#\uffff")):
             if row["raw_hash"] and row["raw_hash"] == raw_hash:
-                return (int(row["id"]), int(row["case_id"])), True
+                location_current = False
+                if source_id:
+                    loc = self.conn.execute(
+                        "SELECT locator_json, present FROM locations "
+                        "WHERE message_id = ? AND source_id = ? "
+                        "AND folder_path = ? AND container = ?",
+                        (int(row["id"]), source_id, folder_path,
+                         container)).fetchone()
+                    location_current = bool(
+                        loc and loc["present"] == 1
+                        and loc["locator_json"] == locator_json)
+                return (int(row["id"]), int(row["case_id"]),
+                        location_current), True
         return None, True
 
     def _upsert_message(self, identity: str, thread: str, content_hash: str,
@@ -5860,6 +6156,7 @@ class Store:
                 (now_iso(), parsed.date_iso or "",
                  1 if case_had_messages and not set_status else 0, case_id))
             self._sync_case_title(case_id)
+            self._scan_content_changed += 1
             return message_id, True
         message_id = int(row["id"])
         # Only fields the FTS index holds count as changed; a
@@ -5915,6 +6212,7 @@ class Store:
                 old=(row["subject"], row["sender"], row["recipients"],
                      row["body_text"]))
         self._sync_case_title(int(row["case_id"]))
+        self._scan_content_changed += 1
         return message_id, False
 
     def _fts_upsert(self, message_id: int, parsed: ParsedMail,
@@ -6148,6 +6446,7 @@ class Store:
             # this aggregate; wait for it instead of duplicating
             # the cold scan.  The lock is not held while waiting.
             event.wait(30)
+        compute_started = time.monotonic()
         try:
             conn = self._read_connection()
             try:
@@ -6156,6 +6455,18 @@ class Store:
                 epoch_stable = self._agg_epoch(conn) == epoch
             finally:
                 conn.close()
+            compute_seconds = time.monotonic() - compute_started
+            if compute_seconds > 0.5:
+                # A slow top page after a detail view or a
+                # search is usually one of these recomputes
+                # (cache dropped by a write or a finished
+                # scan, pages cold).  Name it, so the list
+                # breakdown line can be matched to its cause.
+                log_timing(
+                    "集計再計算", compute_seconds,
+                    detail=f"対象 {key[0]}"
+                    + (" / スキャン中" if self._scan_active
+                       else ""))
         except BaseException:
             with self.lock:
                 self._agg_inflight.pop(key, None)
@@ -6218,6 +6529,66 @@ class Store:
             if key in self._agg_cache_epoch:
                 self._agg_cache_epoch[key] = epoch
         self._schedule_agg_snapshot()
+        self._schedule_agg_refill()
+
+    def _scan_cache_bookkeeping(self, content_changed: int,
+                                location_changes: int,
+                                title_changed: int) -> None:
+        """Keep the aggregate cache across a finished scan.
+
+        The scan wrote through the store connection (at
+        least the source record), so total_changes moved and
+        _cached dropped every entry: the next top page --
+        often the automatic reload when a periodic quick
+        scan finishes -- recomputed count, stats, tags, and
+        the list against cold pages, which is the
+        intermittent ten-second top page.  Drop only what
+        the scan actually changed and re-baseline, like
+        _note_small_write.  A scan that changed nothing
+        keeps everything."""
+        with self.lock:
+            if content_changed:
+                drop = ("list", "count", "stats", "all_tags",
+                        "tag_counts", "tags_by_use",
+                        "tag_status_counts", "tag_ids",
+                        "missing_count", "missing_by_folder")
+            elif location_changes or title_changed:
+                # Locations feed source/folder/missing counts
+                # and the list rows; titles feed the rows.
+                # Stats and tag tallies do not move.
+                drop = ("list", "count", "missing_count",
+                        "missing_by_folder")
+            else:
+                drop = ()
+            for key in [k for k in self._agg_cache
+                        if k[0] in drop]:
+                del self._agg_cache[key]
+                self._agg_cache_epoch.pop(key, None)
+            self._agg_generation += 1
+            self._agg_cache_changes = self.conn.total_changes
+            epoch = self._agg_epoch(self.conn)
+            for key in self._agg_cache:
+                if key in self._agg_cache_epoch:
+                    self._agg_cache_epoch[key] = epoch
+        if drop:
+            self._schedule_agg_refill()
+
+    def _schedule_agg_refill(self) -> None:
+        """Refill dropped default aggregates in the
+        background, debounced, so the next top page does
+        not pay the recompute on the click.  The refill is
+        the startup prewarm; entries still cached are
+        instant hits, and a page opened meanwhile waits on
+        the same computation instead of duplicating it."""
+        with self.lock:
+            if self._closed or not self.db_path.exists():
+                return
+            if self._refill_timer is not None:
+                self._refill_timer.cancel()
+            timer = threading.Timer(1.5, self.start_prewarm)
+            timer.daemon = True
+            self._refill_timer = timer
+            timer.start()
 
     def _after_bulk_write(self, stale_before: bool, drop=None) -> None:
         """Cache bookkeeping after a multi-row write.  Caller
@@ -6229,6 +6600,7 @@ class Store:
             self._agg_cache.clear()
             self._agg_cache_epoch.clear()
             self._agg_cache_changes = self.conn.total_changes
+            self._schedule_agg_refill()
         else:
             self._note_small_write(drop=drop)
 
@@ -6258,6 +6630,8 @@ class Store:
         a stale value is never saved under a fresh epoch."""
         try:
             with self.lock:
+                if self._closed or not self.db_path.exists():
+                    return
                 epoch = self._agg_epoch(self.conn)
                 if epoch < 0:
                     return
@@ -6397,12 +6771,22 @@ class Store:
         the default view's aggregates right after startup, on a
         separate connection without the store lock, moves that
         cost into the gap before the user opens the page and
-        pulls the index pages into the OS cache."""
-        if self._prewarm_thread is not None:
-            return
-        self._prewarm_thread = threading.Thread(
-            target=self._prewarm, daemon=True)
-        self._prewarm_thread.start()
+        pulls the index pages into the OS cache.  Also the
+        refill after a write or a scan dropped entries (see
+        _schedule_agg_refill): a request that lands while a
+        prewarm is running is remembered and rerun after it,
+        because the running one may have read the aggregates
+        before the drop."""
+        with self.lock:
+            if self._closed or not self.db_path.exists():
+                return
+            if self._prewarm_thread is not None \
+                    and self._prewarm_thread.is_alive():
+                self._prewarm_pending = True
+                return
+            self._prewarm_thread = threading.Thread(
+                target=self._prewarm, daemon=True)
+            self._prewarm_thread.start()
 
     def wait_prewarm(self, timeout: float | None = None) -> bool:
         thread = self._prewarm_thread
@@ -6415,12 +6799,29 @@ class Store:
         _lower_thread_priority()
         started = time.monotonic()
         try:
+            if self._closed or not self.db_path.exists():
+                return
+            # Settings through a read connection, not the
+            # store connection: a refill timer can fire while
+            # the store is being closed, and touching the
+            # store connection then is the one unsafe read
+            # left in this background path.
+            settings = {}
+            conn = self._read_connection()
+            try:
+                settings = {
+                    r[0]: r[1] for r in conn.execute(
+                        "SELECT key, value FROM settings "
+                        "WHERE key IN ('default_date_from', "
+                        "'page_size')")}
+            finally:
+                conn.close()
             today = datetime.now().date()
-            date_from = (self.get_setting("default_date_from", "")
+            date_from = (settings.get("default_date_from", "")
                          or previous_fiscal_year_start(today))
             date_to = today.isoformat()
             try:
-                page_size = int(self.get_setting("page_size", "20"))
+                page_size = int(settings.get("page_size", "20"))
             except ValueError:
                 page_size = 20
             if page_size not in PAGE_SIZES:
@@ -6448,6 +6849,8 @@ class Store:
             ]
             timings = []
             for label, step in steps:
+                if self._closed:
+                    return
                 if self._scan_active:
                     log_timing("集計先読み中断", time.monotonic() - started,
                                detail="スキャン開始のため "
@@ -6470,6 +6873,15 @@ class Store:
             # computes the aggregates itself if this fails.
             if self.db_path.exists():
                 traceback.print_exc()
+        finally:
+            with self.lock:
+                pending = self._prewarm_pending
+                self._prewarm_pending = False
+                if threading.current_thread() \
+                        is self._prewarm_thread:
+                    self._prewarm_thread = None
+            if pending and not self._scan_active:
+                self.start_prewarm()
 
     def _case_where(self, query: str, status: str, source_id: int,
                     folder: str, only_new: bool, only_missing: bool,
@@ -7353,7 +7765,7 @@ class Store:
         else:
             order_by = ("c.new_flag DESC, "
                         "CASE c.status WHEN '未対応' THEN 0 WHEN '対応中' THEN 1 "
-                        "WHEN '保留' THEN 2 ELSE 3 END, "
+                        "WHEN '別対応中' THEN 2 WHEN '保留' THEN 3 ELSE 4 END, "
                         "CASE c.priority WHEN '高' THEN 0 WHEN '中' THEN 1 "
                         "WHEN '低' THEN 2 ELSE 3 END, "
                         "COALESCE(c.due_date, '9999-12-31'), "
@@ -8099,6 +8511,7 @@ class Store:
             self.conn.execute(
                 "UPDATE cases SET title = ? WHERE id = ?",
                 (title, case_id))
+            self._scan_title_changed += 1
 
     def case_messages(self, case_id: int) -> list[sqlite3.Row]:
         with self.lock:
@@ -8255,8 +8668,9 @@ class Store:
                 raise ValueError(f"期限の日付が不正です: {due_date}")
         with self.lock:
             current = self.conn.execute(
-                "SELECT status, priority, due_date, memo, tags "
-                "FROM cases WHERE id = ?", (case_id,)).fetchone()
+                "SELECT status, priority, due_date, memo, tags, "
+                "new_flag FROM cases WHERE id = ?",
+                (case_id,)).fetchone()
             if current is None:
                 raise ValueError(
                     "対象の案件が見つかりません。"
@@ -8270,15 +8684,38 @@ class Store:
                     "現在の保存内容を確認して、必要なら"
                     "もう一度保存してください。",
                     current=dict(current))
+            # Drop only the aggregates the changed fields feed:
+            # a memo-only save used to drop stats, count, and
+            # tag tallies too, and the next top page paid the
+            # whole recompute.  The list rows always drop (see
+            # _note_small_write).
+            status_changed = current["status"] != status
+            tags_changed = parse_tags(current["tags"]) \
+                != parse_tags(tags)
+            due_changed = (current["due_date"] or "") != due_date
+            new_cleared = bool(current["new_flag"])
+
+            def drop(key):
+                if key[0] == "stats":
+                    return status_changed or due_changed \
+                        or new_cleared
+                if key[0] == "count":
+                    return status_changed or tags_changed \
+                        or new_cleared
+                if key[0] in ("all_tags", "tag_counts",
+                              "tags_by_use", "tag_ids"):
+                    return tags_changed
+                if key[0] == "tag_status_counts":
+                    return tags_changed or status_changed
+                return False
+
             self._write_small(
                 "UPDATE cases SET status = ?, priority = ?, due_date = ?, "
                 "memo = ?, tags = ?, new_flag = 0, updated_at = ? "
                 "WHERE id = ?",
                 (status, priority, due_date or None, memo,
                  format_tags(tags), now_iso(), case_id),
-                drop=lambda key: key[0] in (
-                    "stats", "count", "all_tags", "tag_counts", "tags_by_use",
-                    "tag_status_counts", "tag_ids"))
+                drop=drop)
         return True
 
     # -- settings ---------------------------------------------------------
@@ -8288,10 +8725,17 @@ class Store:
         # the only writer.
         with self.lock:
             if self._settings_cache is None:
+                if self._closed:
+                    return default
                 self._settings_cache = {
                     r[0]: r[1] for r in self.conn.execute(
                         "SELECT key, value FROM settings")}
             return self._settings_cache.get(key, default)
+
+    def status_labels(self) -> dict:
+        """Display names for the statuses, from the setting."""
+        return status_labels_from_setting(
+            self.get_setting("status_labels", ""))
 
     def _write_small(self, sql: str, params, adjust=None,
                      drop=None) -> int:
@@ -10124,8 +10568,12 @@ th{background:#eef2f8}
 .top-tag{font-size:15px;font-weight:700;padding:4px 14px;border:2px solid var(--accent);background:#fff;color:var(--accent);text-decoration:none}
 .top-tag.active{background:var(--accent);color:#fff}
 .new{background:#ffe1a8;color:#7a4a00;font-weight:700}button.badge.new{cursor:pointer;border:0;font:inherit;font-weight:700}.overdue{background:#ffc9c9}.missing{background:#e0e0e0;color:#666}
-.status-0{background:#ffd9d9;color:#7a1f1f}.status-1{background:#d3e5ff;color:#1d4470}
-.status-2{background:#ffe9b8;color:#6b5310}.status-3{background:#e0e0e0;color:#666}
+.badge.new-slot{visibility:hidden}
+.status-0{background:var(--status-0-bg,#ffd9d9);color:var(--status-0-fg,#7a1f1f)}
+.status-1{background:var(--status-1-bg,#d3e5ff);color:var(--status-1-fg,#1d4470)}
+.status-2{background:var(--status-2-bg,#d6f0d8);color:var(--status-2-fg,#1c2430)}
+.status-3{background:var(--status-3-bg,#ffe9b8);color:var(--status-3-fg,#6b5310)}
+.status-4{background:var(--status-4-bg,#e0e0e0);color:var(--status-4-fg,#666)}
 tr.done td{background:#f0f0f0;color:#777}
 tr.done td a{color:#666}
 select.row-status{padding:2px 4px;font-size:13px}
@@ -10136,9 +10584,11 @@ button.sub{background:#e8edf5;color:var(--accent)}
  border-radius:6px;padding:12px;font-size:14px;line-height:1.6}
 .small{font-size:12px;color:#5a6577}.snippet{color:#5a6577;font-size:13px;position:relative}
 .snippet[data-tip]:hover::after,.snippet[data-tip]:focus::after{content:attr(data-tip);position:absolute;left:0;top:100%;z-index:20;
- width:480px;max-width:80vw;max-height:320px;overflow:auto;white-space:pre-wrap;word-break:break-word;
+ width:480px;max-width:calc(100vw - 24px);max-height:320px;overflow:auto;white-space:pre-wrap;word-break:break-word;
  background:#fff;color:#222;border:1px solid #b9c4d6;border-radius:6px;padding:10px 12px;
  box-shadow:0 4px 16px rgba(0,0,0,.18);font-size:13px;line-height:1.6}
+.snippet[data-tip].tip-flip-x:hover::after,.snippet[data-tip].tip-flip-x:focus::after{left:auto;right:0}
+.snippet[data-tip].tip-flip-y:hover::after,.snippet[data-tip].tip-flip-y:focus::after{top:auto;bottom:100%}
 select.row-priority{padding:2px 4px;font-size:13px}
 input.row-due{padding:2px 4px;font-size:13px}
 .due-view{display:block;width:100%;min-height:1.2em;cursor:pointer}
@@ -11281,9 +11731,16 @@ def make_handler(app: App):
                 f"<div class='card warn-note'>{esc(text)}</div>"
                 for text in (store.startup_warning,
                              app.bind_warning) if text)
+            status_colors = status_colors_from_setting(
+                store.get_setting("status_colors", ""))
+            status_vars = "".join(
+                f"--status-{index}-bg:{status_colors[status]};"
+                f"--status-{index}-fg:"
+                f"{status_text_color(status_colors[status])};"
+                for index, status in enumerate(STATUSES))
             return f"""<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{esc(title)} - {APP_NAME}</title><link rel="prefetch" href="/search"><style>:root{{--accent:{valid_accent(store.get_setting('accent_color', DEFAULT_ACCENT))}}}{CSS}</style></head><body>
+<title>{esc(title)} - {APP_NAME}</title><link rel="prefetch" href="/search"><style>:root{{--accent:{valid_accent(store.get_setting('accent_color', DEFAULT_ACCENT))};{status_vars}}}{CSS}</style></head><body>
 <header><a href="/">{APP_NAME}</a><nav>
 <a href="/">案件一覧</a> &nbsp; <a href="/tags">タグ</a> &nbsp; <a href="/sources">メールソース</a>{access_link}</nav>
 <span class="small" style="color:#cdd8ea">未完了 {fmt_num(stats['open_cases'])} 件 /
@@ -11785,7 +12242,7 @@ document.addEventListener('keydown', function(event){{
                         f"<tr><td><a href='/case/{r['id']}{date_q}' "
                         f"title='{esc(case_title(r, title_mode)[1])}'>"
                         f"{esc(case_title(r, title_mode)[0])}</a></td>"
-                        f"<td>{esc(r['status'])}</td>"
+                        f"<td>{esc(status_label(r['status'], store.status_labels()))}</td>"
                         f"<td>{fmt_num(r['match_count'])} 通一致 / "
                         f"全 {fmt_num(r['message_count'])} 通</td>"
                         f"<td class='date'>{break_date(format_date(r['last_message_at'] or ''))}</td></tr>"
@@ -11834,9 +12291,9 @@ document.addEventListener('keydown', function(event){{
                 f"{label}</option>"
                 for v, label in (("has", "付いている"),
                                  ("not", "付いていない")))
-            status_options = "<option value=''>すべてのステータス</option>" + "".join(
-                f"<option{' selected' if cond['status'] == s else ''}>{s}</option>"
-                for s in STATUSES)
+            status_options = status_options_html(
+                store.status_labels(), cond["status"],
+                blank_label="すべてのステータス")
             joiner_options = "".join(
                 f"<option value='{v}'{' selected' if cond['joiner'] == v else ''}>"
                 f"{label}</option>"
@@ -11993,15 +12450,15 @@ document.addEventListener('keydown', function(event){{
             list_seconds = time.monotonic() - list_started
             html_started = time.monotonic()
             sources = store.list_sources()
+            status_labels = store.status_labels()
             today = datetime.now().strftime("%Y-%m-%d")
 
             def cell(case, key):
                 if key == "status":
                     status_index = (STATUSES.index(case["status"])
                                     if case["status"] in STATUSES else 0)
-                    options = "".join(
-                        f"<option{' selected' if st == case['status'] else ''}>"
-                        f"{st}</option>" for st in STATUSES)
+                    options = status_options_html(
+                        status_labels, case["status"])
                     select = (
                         f"<select name='row_status_{case['id']}' "
                         f"aria-label='ステータス' "
@@ -12011,12 +12468,20 @@ document.addEventListener('keydown', function(event){{
                         f"onfocus=\"this.dataset.prev=this.value\" "
                         f"onchange=\"updateRowStatus(this, {case['id']})\""
                         f">{options}</select>")
+                    # The badge slot is always rendered, hidden
+                    # when there is no new flag: removing the
+                    # last badge used to shrink the status
+                    # column and shift the whole table.
                     if case["new_flag"]:
                         select += (
                             f" <button type='button' class='badge new' "
                             f"title='クリックで新着表示を消す' "
                             f"onclick=\"clearNewBadge(this, {case['id']})\""
                             f">新着</button>")
+                    else:
+                        select += (
+                            " <span class='badge new new-slot' "
+                            "aria-hidden='true'>新着</span>")
                     return select
                 if key == "priority":
                     shown_priority = display_priority(case["priority"])
@@ -12132,9 +12597,8 @@ document.addEventListener('keydown', function(event){{
 
             header_cells = "".join(header_cell(key) for key in columns)
             colspan = 2 + len(columns)
-            status_options = "".join(
-                f"<option value='{s}'{' selected' if s == status else ''}>{s}</option>"
-                for s in [""] + STATUSES)
+            status_options = status_options_html(
+                status_labels, status, blank_label="ステータス問わず")
             source_options = "<option value='0'>全ソース</option>" + "".join(
                 f"<option value='{s.id}'{' selected' if s.id == source_id else ''}>"
                 f"{esc(s.name)}</option>" for s in sources)
@@ -12145,8 +12609,7 @@ document.addEventListener('keydown', function(event){{
                 f"<label><input type='checkbox' name='column' value='{key}'"
                 f"{' checked' if key in columns else ''}> {label}</label>"
                 for key, label in LIST_COLUMNS.items())
-            bulk_status_options = "".join(
-                f"<option>{s}</option>" for s in STATUSES)
+            bulk_status_options = status_options_html(status_labels)
             tags_started = time.monotonic()
             tags_by_use = store.tags_by_use()
             all_tags = [t for t, _count in tags_by_use]
@@ -12184,8 +12647,12 @@ document.addEventListener('keydown', function(event){{
                 {"date_from": default_from,
                  "date_to": today_date.isoformat()},
                 ensure_ascii=False)
-            current_status_options = "<option value=''>現在のステータス問わず</option>" + "".join(
-                f"<option value='{s}'>現在「{s}」のみ</option>" for s in STATUSES)
+            current_status_options = (
+                "<option value=''>現在のステータス問わず</option>"
+                + "".join(
+                    f"<option value='{esc(s)}'>現在「"
+                    f"{esc(status_label(s, status_labels))}」のみ</option>"
+                    for s in STATUSES))
 
             def page_url(n):
                 q = {k: v for k, v in params.items() if k != "page"}
@@ -12250,6 +12717,20 @@ document.addEventListener('keydown', function(event){{
             accent_options = "".join(
                 f"<option value='{v}'{' selected' if v == accent else ''}>"
                 f"{label} {v}</option>" for v, label in ACCENT_PRESETS.items())
+            status_colors = status_colors_from_setting(
+                store.get_setting("status_colors", ""))
+            status_color_inputs = " ".join(
+                f"<label>{esc(status_label(status, status_labels))} "
+                f"<input type='color' name='status_color_{index}' "
+                f"value='{esc(status_colors[status])}'></label>"
+                for index, status in enumerate(STATUSES))
+            status_label_inputs = " ".join(
+                f"<label>{esc(status)} "
+                f"<input name='status_label_{index}' size='12' "
+                f"maxlength='{STATUS_LABEL_MAX_LENGTH}' "
+                f"value=\"{esc(status_labels[status])}\" "
+                f"placeholder='{esc(status)}'></label>"
+                for index, status in enumerate(STATUSES))
             msg = search_error or params.get("msg", "")
             msg_note = f"<div class='card'>{esc(msg)}</div>" if msg else ""
             top_tags = parse_tags(store.get_setting("top_tags", ""))
@@ -12428,6 +12909,20 @@ document.addEventListener('keydown', function(event){{
  <input name="custom" placeholder="色名や #rrggbb で直接指定" size="26">
  <button type="submit" class="sub">色を保存</button>
  <span class="small">直接指定が空なら、色ピッカーか一覧の選択を使います。色名は red、teal などの英語名です。</span>
+</form>
+<form method="post" action="/settings/status-colors" style="margin-top:10px">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ <span>ステータスの背景色:</span> {status_color_inputs}
+ <button type="submit" class="sub">背景色を保存</button>
+ <label><input type="checkbox" name="reset_status_colors" value="1"> 既定に戻す</label>
+ <span class="small">既定は対応中が薄い水色、別対応中が薄い緑色、保留が薄い黄色です。文字色は背景に合わせて自動で選ばれます。</span>
+</form>
+<form method="post" action="/settings/status-labels" style="margin-top:10px">
+ <input type="hidden" name="csrf" value="{app.csrf}">
+ <span>ステータスの表示名:</span> {status_label_inputs}
+ <button type="submit" class="sub">表示名を保存</button>
+ <label><input type="checkbox" name="reset_status_labels" value="1"> 既定に戻す</label>
+ <span class="small">左が既定の名前、入力欄が画面に出る名前です。空欄にすると既定の名前に戻ります。同じ名前は二つ使えません。並び順や背景色は変わりません。</span>
 </form></details>
 </div>
 <form method="post" action="/scan" class="inline">
@@ -12574,6 +13069,26 @@ document.querySelectorAll('select.row-status').forEach(function(select){{
 document.querySelectorAll('.row-field').forEach(function(field){{
   if (field.dataset.value !== undefined) field.value = field.dataset.value;
 }});
+// The body-excerpt popup is 480px wide from the snippet's
+// left edge, so near the right or bottom edge of the screen
+// it was cut off.  Flip it to grow leftward / upward when
+// it would not fit; the size estimate matches the CSS.
+document.querySelectorAll('.snippet[data-tip]').forEach(
+  function(snippet){{
+    function place(){{
+      const rect = snippet.getBoundingClientRect();
+      const width = Math.min(
+        480, document.documentElement.clientWidth - 24);
+      snippet.classList.toggle('tip-flip-x',
+        rect.left + width > window.innerWidth - 8
+        && rect.right - width >= 8);
+      snippet.classList.toggle('tip-flip-y',
+        rect.bottom + 320 > window.innerHeight
+        && rect.top > 320);
+    }}
+    snippet.addEventListener('mouseenter', place);
+    snippet.addEventListener('focus', place);
+  }});
 function editDue(view){{
   const edit = view.nextElementSibling;
   view.hidden = true;
@@ -12674,8 +13189,9 @@ async function updateRowStatus(select, caseId){{
     if (row) {{
       row.classList.toggle('done', select.value === '完了');
       // A status change also clears the new-arrival flag.
+      // Keep the hidden slot so the column does not shrink.
       const badge = row.querySelector('button.badge.new');
-      if (badge) badge.remove();
+      if (badge) hideNewBadge(badge);
       const dueInput = row.querySelector('input.row-due');
       if (dueInput) {{
         dueInput.dataset.done =
@@ -12690,6 +13206,13 @@ async function updateRowStatus(select, caseId){{
     alert('ステータスの変更に失敗しました: ' + e.message);
   }}
 }}
+function hideNewBadge(button){{
+  const slot = document.createElement('span');
+  slot.className = 'badge new new-slot';
+  slot.setAttribute('aria-hidden', 'true');
+  slot.textContent = '新着';
+  button.replaceWith(slot);
+}}
 async function clearNewBadge(button, caseId){{
   const body = new URLSearchParams();
   body.set('csrf', button.form.querySelector('input[name=csrf]').value);
@@ -12698,7 +13221,7 @@ async function clearNewBadge(button, caseId){{
     const response = await fetch('/cases/' + caseId + '/clear-new',
       {{method: 'POST', body: body}});
     if (!response.ok) throw new Error(await response.text());
-    button.remove();
+    hideNewBadge(button);
     markListStale();
   }} catch (e) {{
     button.disabled = false;
@@ -13219,25 +13742,31 @@ pollScan();
                 app._list_views += 1
                 view_no = app._list_views
             total_seconds = time.monotonic() - view_started
-            if view_no == 1:
-                log_timing(
-                    "一覧初回表示", total_seconds,
-                    f"件数取得 {count_seconds:.3f}秒 / "
-                    f"統計 {stats_seconds:.3f}秒 / "
-                    f"一覧取得 {list_seconds:.3f}秒 / "
-                    f"タグ集計 {tags_seconds:.3f}秒 / "
-                    f"HTML生成 {html_seconds:.3f}秒")
-            else:
-                # Breakdown on every view, not only the first: a
-                # slow reload otherwise leaves no clue which part
-                # (count, list query, tags, HTML) took the time.
-                log_timing(
-                    f"一覧表示 {view_no}回目", total_seconds,
-                    f"件数取得 {count_seconds:.3f}秒 / "
-                    f"統計 {stats_seconds:.3f}秒 / "
-                    f"一覧取得 {list_seconds:.3f}秒 / "
-                    f"タグ集計 {tags_seconds:.3f}秒 / "
-                    f"HTML生成 {html_seconds:.3f}秒")
+            # Whatever the named stages do not cover (lock
+            # waits on settings/source reads, for example) is
+            # shown as その他 instead of vanishing, and a scan
+            # running meanwhile is named: both were suspects
+            # in the intermittent ten-second top page that
+            # the old breakdown could not separate.
+            other_seconds = max(0.0, total_seconds - (
+                count_seconds + stats_seconds + list_seconds
+                + tags_seconds + html_seconds))
+            detail = (
+                f"件数取得 {count_seconds:.3f}秒 / "
+                f"統計 {stats_seconds:.3f}秒 / "
+                f"一覧取得 {list_seconds:.3f}秒 / "
+                f"タグ集計 {tags_seconds:.3f}秒 / "
+                f"HTML生成 {html_seconds:.3f}秒 / "
+                f"その他 {other_seconds:.3f}秒"
+                + (" / スキャン中" if app.scan_state["running"]
+                   else ""))
+            # Breakdown on every view, not only the first: a
+            # slow reload otherwise leaves no clue which part
+            # (count, list query, tags, HTML) took the time.
+            log_timing(
+                "一覧初回表示" if view_no == 1
+                else f"一覧表示 {view_no}回目",
+                total_seconds, detail)
             self.send_html(body)
 
         def view_case(self, case_id: int, params: dict | None = None,
@@ -13472,15 +14001,17 @@ pollScan();
 </div>""")
             override = override or {}
             shown_status = override.get("status", case["status"])
+            shown_status_index = (
+                STATUSES.index(shown_status)
+                if shown_status in STATUSES else 0)
             shown_priority = override.get(
                 "priority", display_priority(case["priority"]))
             shown_due = override.get(
                 "due_date", case["due_date"] or "")
             shown_memo = override.get("memo", case["memo"])
             shown_tags_new = override.get("tags_new", "")
-            status_options = "".join(
-                f"<option{' selected' if s == shown_status else ''}>{s}</option>"
-                for s in STATUSES)
+            status_options = status_options_html(
+                store.status_labels(), shown_status)
             priority_options = "".join(
                 f"<option{' selected' if p == shown_priority else ''}>{p}</option>"
                 for p in PRIORITIES)
@@ -13508,7 +14039,7 @@ pollScan();
                     "あなたの編集内容のままです。現在の"
                     "保存内容は次のとおりです。"
                     "<ul>"
-                    f"<li>ステータス: {esc(cur.get('status', ''))}</li>"
+                    f"<li>ステータス: {esc(status_label(cur.get('status', ''), store.status_labels()))}</li>"
                     f"<li>優先度: {esc(display_priority(cur.get('priority', '')))}</li>"
                     f"<li>期限: {esc(cur.get('due_date') or 'なし')}</li>"
                     f"<li>タグ: {esc(cur.get('tags') or 'なし')}</li>"
@@ -13524,7 +14055,7 @@ pollScan();
  <form method="post" action="/case/{case_id}/update" id="case-edit-form">
   <input type="hidden" name="csrf" value="{app.csrf}">
   <input type="hidden" name="edit_token" value="{case_edit_token(case)}">
-  <label>ステータス <select name="status">{status_options}</select></label>
+  <label>ステータス <select name="status" class="status-{shown_status_index}" onchange="this.className='status-' + this.selectedIndex">{status_options}</select></label>
   <label>優先度 <select name="priority">{priority_options}</select></label>
   <label>期限 <input type="date" name="due_date" value="{esc(shown_due)}"></label>
   <div style="margin-top:8px">タグ: {tag_checks}</div>
@@ -13824,7 +14355,7 @@ pollScan();
                 f"<tr><td>{esc(r['tag'])}"
                 f"{'' if r['enabled'] else ' <span class=badge>無効</span>'}</td>"
                 f"<td>{esc(cond_summary(store.rule_cond(r)))}"
-                f"{' / ステータスを「' + esc(r['set_status']) + '」に' if r['set_status'] else ''}</td>"
+                f"{' / ステータスを「' + esc(status_label(r['set_status'], store.status_labels())) + '」に' if r['set_status'] else ''}</td>"
                 f"<td><form method='post' action='/tags/rules/{r['id']}/delete' "
                 f"class='inline' onsubmit=\"return confirm('この条件を削除しますか?')\">"
                 f"<input type='hidden' name='csrf' value='{app.csrf}'>"
@@ -13862,16 +14393,14 @@ pollScan();
                 tag_group_members)
             def status_options_for(kind):
                 selected = kept_value(kind, "status")
-                return ("<option value=''>すべてのステータス</option>"
-                        + "".join(
-                            f"<option{' selected' if st == selected else ''}>{st}</option>"
-                            for st in STATUSES))
+                return status_options_html(
+                    store.status_labels(), selected,
+                    blank_label="すべてのステータス")
 
             status_options = status_options_for("")
             rule_set_status = kept_value("rule", "set_status")
-            rule_status_options = "".join(
-                f"<option{' selected' if st == rule_set_status else ''}>{st}</option>"
-                for st in STATUSES)
+            rule_status_options = status_options_html(
+                store.status_labels(), rule_set_status)
             content = f"""
 {msg_note}{self.bulk_note_html()}
 <div class="card"><h3 style="margin-top:0">トップページに表示するタグとグループ</h3>
@@ -14920,7 +15449,7 @@ pollBulk();
                 self.run_bulk("ステータス一括変更", work)
                 changed = result["changed"]
                 self.redirect("/?msg=" + urllib.parse.quote(
-                    f"{fmt_num(changed)} 件のステータスを「{form.get('status', '')}」に変更しました"))
+                    f"{fmt_num(changed)} 件のステータスを「{status_label(form.get('status', ''), store.status_labels())}」に変更しました"))
             elif path == "/cases/bulk-tags":
                 case_ids = [int(v) for v in multi.get("case_id", [])
                             if v.isascii() and v.isdigit()]
@@ -15200,7 +15729,7 @@ pollBulk();
                         f" 〜 {form.get('date_to', '')}")
                 if form.get("status"):
                     summary += esc(
-                        f" / ステータス {form['status']}")
+                        f" / ステータス {status_label(form['status'], store.status_labels())}")
                 content = f"""
 <div class="card"><h3 style="margin-top:0">新着マークの一括削除の確認</h3>
 <p>条件: {summary}</p>
@@ -15268,7 +15797,8 @@ pollBulk();
                     period = (f"最新メール日 {form.get('date_from', '')}"
                               f" 〜 {form.get('date_to', '')} の案件")
                 if form.get("current_status"):
-                    period += f" / 現在のステータス {form['current_status']}"
+                    period += (f" / 現在のステータス "
+                               f"{status_label(form['current_status'], store.status_labels())}")
                 content = f"""
 <div class="card"><h3 style="margin-top:0">期間で一括操作の確認: ステータス変更 / 新着マーク削除</h3>
 <p>対象: {esc(period)}</p>
@@ -15278,13 +15808,13 @@ pollBulk();
  <div class="card" style="flex:1 1 300px;margin-bottom:0">
   <strong>ステータスを一括変更</strong>
   <p>{fmt_num(counts['status_cases'])} 件のステータスが
-  「{esc(form.get('status', ''))}」に変わり、新着マークも消えます。
+  「{esc(status_label(form.get('status', ''), store.status_labels()))}」に変わり、新着マークも消えます。
   タグ・メモ・期限は変わりません。</p>
   <form method="post" action="/cases/bulk-status-by-date"
    onsubmit="return confirm('対象の案件のステータスを変更し、新着マークも消します。元に戻せません。よろしいですか?')">
    <input type="hidden" name="csrf" value="{app.csrf}">
    {hidden}
-   <button type="submit" class="sub">ステータスを「{esc(form.get('status', ''))}」に一括変更</button>
+   <button type="submit" class="sub">ステータスを「{esc(status_label(form.get('status', ''), store.status_labels()))}」に一括変更</button>
   </form>
  </div>
  <div class="card" style="flex:1 1 300px;margin-bottom:0">
@@ -15323,7 +15853,7 @@ pollBulk();
                 changed = result["changed"]
                 self.redirect("/?msg=" + urllib.parse.quote(
                     f"期間条件で {fmt_num(changed)} 件のステータスを"
-                    f"「{form.get('status', '')}」に変更しました"))
+                    f"「{status_label(form.get('status', ''), store.status_labels())}」に変更しました"))
             elif path == "/cases/clear-new-by-period":
                 result = {}
                 def work(progress):
@@ -15400,6 +15930,71 @@ pollBulk();
                 store.set_setting("accent_color", valid_accent(value))
                 self.redirect("/?msg=" + urllib.parse.quote(
                     "アクセントカラーを保存しました"))
+            elif path == "/settings/status-colors":
+                if form.get("reset_status_colors"):
+                    store.set_setting("status_colors", "")
+                else:
+                    colors = {}
+                    for index, status in enumerate(STATUSES):
+                        color = valid_status_color(
+                            form.get(f"status_color_{index}", ""))
+                        if color is None:
+                            self.redirect(
+                                "/?msg=" + urllib.parse.quote(
+                                    f"{status}の背景色が不正です。"
+                                    "保存していません"))
+                            return
+                        colors[status] = color
+                    store.set_setting(
+                        "status_colors",
+                        json.dumps(colors, ensure_ascii=False))
+                self.redirect("/?msg=" + urllib.parse.quote(
+                    "ステータスの背景色を保存しました"))
+            elif path == "/settings/status-labels":
+                if form.get("reset_status_labels"):
+                    store.set_setting("status_labels", "")
+                    self.redirect("/?msg=" + urllib.parse.quote(
+                        "ステータスの表示名を既定に戻しました"))
+                else:
+                    labels = {}
+                    error = ""
+                    for index, status in enumerate(STATUSES):
+                        raw = form.get(
+                            f"status_label_{index}", "").strip()
+                        if not raw:
+                            # Blank means the default name.
+                            labels[status] = status
+                            continue
+                        label = valid_status_label(raw)
+                        if label is None:
+                            error = (
+                                f"{status}の表示名は"
+                                f"{STATUS_LABEL_MAX_LENGTH}文字以内で、"
+                                "制御文字なしで指定してください。"
+                                "保存していません")
+                            break
+                        labels[status] = label
+                    if not error and len(set(labels.values())) \
+                            != len(labels):
+                        error = ("同じ表示名は二つ使えません。"
+                                 "保存していません")
+                    if error:
+                        self.redirect("/?msg="
+                                      + urllib.parse.quote(error))
+                    else:
+                        stored = {
+                            status: label
+                            for status, label in labels.items()
+                            if label != status}
+                        store.set_setting(
+                            "status_labels",
+                            json.dumps(stored,
+                                       ensure_ascii=False)
+                            if stored else "")
+                        self.redirect("/?msg="
+                                      + urllib.parse.quote(
+                                          "ステータスの表示名を"
+                                          "保存しました"))
             elif path == "/settings/case-view":
                 chosen = [c for c in multi.get("header", []) if c in CASE_HEADERS]
                 store.set_setting("case_headers", ",".join(chosen))
