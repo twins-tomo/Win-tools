@@ -6167,5 +6167,230 @@ class V0927Test(unittest.TestCase):
         self.assertIn("max-width:calc(100vw - 24px)", body)
 
 
+class V0928Test(unittest.TestCase):
+    """Display-settings sections, popup delay, whole-row
+    status colors, tag memos, and memo Markdown."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = mcm.Store(self.root / "data")
+        inbox = self.root / "mail" / "inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "1").write_bytes(make_mail(
+            "v28@example.jp", "案件です", "本文です"))
+        self.source = self.store.get_source(
+            self.store.add_source(
+                "mail", "sylpheed", str(self.root / "mail")))
+        self.store.scan_source(self.source)
+        self.case = self.store.list_cases()[0]
+        self.case_id = int(self.case["id"])
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def start_server(self):
+        app = mcm.App(self.store)
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0), mcm.make_handler(app))
+        threading.Thread(target=server.serve_forever,
+                         daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        return app, server.server_address[1]
+
+    def request(self, port, method, path, form=None):
+        body = (urllib.parse.urlencode(form)
+                if isinstance(form, (dict, list)) else form)
+        headers = {}
+        if body is not None:
+            headers["Content-Type"] = \
+                "application/x-www-form-urlencoded"
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", port, timeout=10)
+        try:
+            conn.request(method, path, body=body,
+                         headers=headers)
+            response = conn.getresponse()
+            return (response.status,
+                    response.read().decode("utf-8", "replace"))
+        finally:
+            conn.close()
+
+    def test_markdown_subset_and_safety(self):
+        html = mcm.render_markdown(
+            "# 見出し\n\n"
+            "**太字** と *斜体* と ~~打ち消し~~ と `code`\n\n"
+            "- 一つ目\n  - 入れ子\n- [x] 済み\n- [ ] 未済\n\n"
+            "1. 番号\n2. 番号\n\n"
+            "> 引用 **太字**\n\n"
+            "```\n<script>alert(1)</script>\n```\n\n"
+            "[リンク](https://example.jp) と "
+            "https://example.jp/path。\n\n"
+            "| 列A | 列B |\n|---|---:|\n| 1 | 2 |\n\n"
+            "---\n\n"
+            "<script>alert(2)</script> "
+            "[危険](javascript:alert(3)) "
+            "![代替](https://example.jp/x.png)")
+        self.assertIn("<h1>見出し</h1>", html)
+        self.assertIn("<strong>太字</strong> と", html)
+        self.assertIn("<em>斜体</em>", html)
+        self.assertIn("<del>打ち消し</del>", html)
+        self.assertIn("<code>code</code>", html)
+        self.assertIn("<li>一つ目<ul><li>入れ子</li></ul></li>",
+                      html)
+        self.assertIn("type='checkbox' disabled checked", html)
+        self.assertIn("<ol><li>番号</li>", html)
+        self.assertIn("<blockquote>", html)
+        self.assertIn(
+            "&lt;script&gt;alert(1)&lt;/script&gt;", html)
+        self.assertNotIn("<script>", html)
+        self.assertIn(
+            "<a href='https://example.jp' "
+            "rel='noopener noreferrer'>リンク</a>", html)
+        self.assertIn(
+            "href='https://example.jp/path'", html)
+        self.assertIn("<th>列A</th>", html)
+        self.assertIn("text-align:right", html)
+        self.assertIn("<hr>", html)
+        self.assertNotIn("javascript:", html)
+        self.assertNotIn("<img", html)
+        self.assertIn("代替", html)
+        # Plain mode escapes and keeps line breaks as text.
+        plain = mcm.memo_html("**太字**\n<script>", False)
+        self.assertIn("memo-plain", plain)
+        self.assertIn("**太字**", plain)
+        self.assertNotIn("<strong>", plain)
+        self.assertEqual(mcm.memo_html("  ", True), "")
+
+    def test_tag_memo_lifecycle_and_rename_merge(self):
+        self.store.update_case(
+            self.case_id, "対応中", "中", "", "案件メモ", "請求")
+        self.assertTrue(self.store.set_tag_memo(
+            "請求", "請求タグのメモ"))
+        self.assertEqual(
+            self.store.get_tag_memo("請求"), "請求タグのメモ")
+        self.assertEqual(
+            self.store.tag_memos(), {"請求": "請求タグのメモ"})
+        # A memo-only tag stays known and listed.
+        self.store.set_tag_memo("将来用", "あとで使う")
+        self.assertIn("将来用", self.store.all_tags())
+        self.assertIn(
+            ("将来用", 0), self.store.tags_by_use())
+        # Removing the tag from cases keeps the memo.
+        self.store.bulk_update_tags(
+            [self.case_id], ["請求"], remove=True)
+        self.assertEqual(
+            self.store.get_tag_memo("請求"), "請求タグのメモ")
+        self.assertIn("請求", self.store.all_tags())
+        # Annotation backup carries tag memos.
+        payload = self.store.annotation_payload()
+        self.assertEqual(
+            {row["tag"]: row["memo"]
+             for row in payload["tag_memos"]},
+            {"請求": "請求タグのメモ",
+             "将来用": "あとで使う"})
+        # Rename moves the memo; merging concatenates both.
+        self.store.set_tag_memo("経理", "経理のメモ")
+        result = self.store.rename_tag("請求", "経理")
+        self.assertTrue(result["merged"])
+        self.assertTrue(result["memo"])
+        self.assertEqual(
+            self.store.get_tag_memo("経理"),
+            "経理のメモ\n\n請求タグのメモ")
+        self.assertEqual(self.store.get_tag_memo("請求"), "")
+        result = self.store.rename_tag("将来用", "予約")
+        self.assertFalse(result["merged"])
+        self.assertEqual(
+            self.store.get_tag_memo("予約"), "あとで使う")
+        # Blank clears; the memo-only tag then disappears.
+        self.assertFalse(self.store.set_tag_memo("予約", "  "))
+        self.assertNotIn("予約", self.store.all_tags())
+        for bad in ("", "a,b", "group:1"):
+            with self.assertRaises(ValueError):
+                self.store.set_tag_memo(bad, "メモ")
+
+    def test_http_settings_popup_row_color_and_memos(self):
+        self.store.update_case(
+            self.case_id, "対応中", "中", "",
+            "# 案件メモ\n\n**太字**", "請求")
+        self.store.set_tag_memo(
+            "請求", "## タグメモ\n\n- 項目")
+        app, port = self.start_server()
+        status, body = self.request(port, "GET", "/")
+        self.assertEqual(status, 200)
+        # Display settings are split into headed sections
+        # with horizontal rules between them.
+        self.assertIn("settings-section", body)
+        self.assertIn("hr class=\"settings-sep\"", body)
+        self.assertIn("<h4>ステータスの背景色</h4>", body)
+        self.assertIn("<h4>メモの表示</h4>", body)
+        # Whole row carries the status color class, and the
+        # in-place status change rewrites it.
+        self.assertIn("class='status-row-1'", body)
+        self.assertIn("tr.status-row-1 td", mcm.CSS)
+        self.assertIn(
+            "row.className = 'status-row-'", body)
+        # Popup shows and hides after half a second each.
+        self.assertIn("tip-visible", body)
+        self.assertIn("}, 500);", body)
+        self.assertIn("scheduleShow", body)
+        self.assertIn("scheduleHide", body)
+        self.assertNotIn(
+            ".snippet[data-tip]:hover::after", mcm.CSS)
+        # Tag filter shows the tag memo above the list.
+        status, body = self.request(
+            port, "GET", "/?tag=" + urllib.parse.quote("請求"))
+        self.assertEqual(status, 200)
+        self.assertIn("タグ「請求」のメモ", body)
+        self.assertIn("## タグメモ", body)
+        # Markdown off: case memo is not rendered, tag memo
+        # shows as plain text on the case page.
+        status, body = self.request(
+            port, "GET", f"/case/{self.case_id}")
+        self.assertEqual(status, 200)
+        self.assertIn("タグごとのメモ", body)
+        self.assertIn("## タグメモ", body)
+        self.assertNotIn("<h1>案件メモ</h1>", body)
+        # Turn Markdown on from the case page toggle.
+        status, _body = self.request(
+            port, "POST", "/settings/memo-markdown",
+            form={"csrf": app.csrf, "memo_markdown": "1",
+                  "next": f"/case/{self.case_id}"})
+        self.assertEqual(status, 303)
+        self.assertTrue(self.store.memo_markdown())
+        status, body = self.request(
+            port, "GET", f"/case/{self.case_id}")
+        self.assertIn("<h1>案件メモ</h1>", body)
+        self.assertIn("<strong>太字</strong>", body)
+        self.assertIn("<h2>タグメモ</h2>", body)
+        self.assertIn("<li>項目</li>", body)
+        # Tags page edits tag memos and shows them rendered.
+        status, body = self.request(port, "GET", "/tags")
+        self.assertEqual(status, 200)
+        self.assertIn("タグ一覧とタグごとのメモ", body)
+        self.assertIn("action='/tags/memo'", body)
+        self.assertIn("<h2>タグメモ</h2>", body)
+        status, _body = self.request(
+            port, "POST", "/tags/memo",
+            form={"csrf": app.csrf, "tag": "新規タグ",
+                  "memo": "**新しい**メモ"})
+        self.assertEqual(status, 303)
+        self.assertEqual(
+            self.store.get_tag_memo("新規タグ"), "**新しい**メモ")
+        status, body = self.request(port, "GET", "/tags")
+        self.assertIn("新規タグ", body)
+        self.assertIn("<strong>新しい</strong>メモ", body)
+        # Turning Markdown off returns to plain text.
+        self.request(
+            port, "POST", "/settings/memo-markdown",
+            form={"csrf": app.csrf, "next": "/tags"})
+        self.assertFalse(self.store.memo_markdown())
+        status, body = self.request(port, "GET", "/tags")
+        self.assertIn("**新しい**メモ", body)
+        self.assertNotIn("<strong>新しい</strong>メモ", body)
+
+
 if __name__ == "__main__":
     unittest.main()
