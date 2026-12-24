@@ -61,14 +61,14 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.31"
+VERSION = "0.9.32"
 # Database schema version, recorded in PRAGMA user_version.
 # Bump when a release changes the schema in a way older
 # releases cannot safely read; a database newer than this is
 # refused instead of being opened (and possibly mangled) by
 # an older release.  Databases from before versioning report
 # 0 and are treated as this baseline.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 # app.log rotation: a few MB each, a few generations, so the
 # log cannot grow without bound on a long-lived install.
 LOG_MAX_BYTES = 5 * 1024 * 1024
@@ -124,12 +124,91 @@ DEFAULT_STATUS_COLORS = {
 }
 
 
+# CSS color names to hex, so a directly typed name (red,
+# teal, ...) can be stored as #rrggbb like the picker value
+# and the readable text color can be derived from it.
+CSS_COLOR_HEX = {
+    name: "#" + code.lower()
+    for pair in (
+        "aliceblue:f0f8ff antiquewhite:faebd7 aqua:00ffff "
+        "aquamarine:7fffd4 azure:f0ffff beige:f5f5dc "
+        "bisque:ffe4c4 black:000000 blanchedalmond:ffebcd "
+        "blue:0000ff blueviolet:8a2be2 brown:a52a2a "
+        "burlywood:deb887 cadetblue:5f9ea0 chartreuse:7fff00 "
+        "chocolate:d2691e coral:ff7f50 cornflowerblue:6495ed "
+        "cornsilk:fff8dc crimson:dc143c cyan:00ffff "
+        "darkblue:00008b darkcyan:008b8b darkgoldenrod:b8860b "
+        "darkgray:a9a9a9 darkgreen:006400 darkgrey:a9a9a9 "
+        "darkkhaki:bdb76b darkmagenta:8b008b "
+        "darkolivegreen:556b2f darkorange:ff8c00 "
+        "darkorchid:9932cc darkred:8b0000 darksalmon:e9967a "
+        "darkseagreen:8fbc8f darkslateblue:483d8b "
+        "darkslategray:2f4f4f darkslategrey:2f4f4f "
+        "darkturquoise:00ced1 darkviolet:9400d3 deeppink:ff1493 "
+        "deepskyblue:00bfff dimgray:696969 dimgrey:696969 "
+        "dodgerblue:1e90ff firebrick:b22222 floralwhite:fffaf0 "
+        "forestgreen:228b22 fuchsia:ff00ff gainsboro:dcdcdc "
+        "ghostwhite:f8f8ff gold:ffd700 goldenrod:daa520 "
+        "gray:808080 green:008000 greenyellow:adff2f "
+        "grey:808080 honeydew:f0fff0 hotpink:ff69b4 "
+        "indianred:cd5c5c indigo:4b0082 ivory:fffff0 "
+        "khaki:f0e68c lavender:e6e6fa lavenderblush:fff0f5 "
+        "lawngreen:7cfc00 lemonchiffon:fffacd lightblue:add8e6 "
+        "lightcoral:f08080 lightcyan:e0ffff "
+        "lightgoldenrodyellow:fafad2 lightgray:d3d3d3 "
+        "lightgreen:90ee90 lightgrey:d3d3d3 lightpink:ffb6c1 "
+        "lightsalmon:ffa07a lightseagreen:20b2aa "
+        "lightskyblue:87cefa lightslategray:778899 "
+        "lightslategrey:778899 lightsteelblue:b0c4de "
+        "lightyellow:ffffe0 lime:00ff00 limegreen:32cd32 "
+        "linen:faf0e6 magenta:ff00ff maroon:800000 "
+        "mediumaquamarine:66cdaa mediumblue:0000cd "
+        "mediumorchid:ba55d3 mediumpurple:9370db "
+        "mediumseagreen:3cb371 mediumslateblue:7b68ee "
+        "mediumspringgreen:00fa9a mediumturquoise:48d1cc "
+        "mediumvioletred:c71585 midnightblue:191970 "
+        "mintcream:f5fffa mistyrose:ffe4e1 moccasin:ffe4b5 "
+        "navajowhite:ffdead navy:000080 oldlace:fdf5e6 "
+        "olive:808000 olivedrab:6b8e23 orange:ffa500 "
+        "orangered:ff4500 orchid:da70d6 palegoldenrod:eee8aa "
+        "palegreen:98fb98 paleturquoise:afeeee "
+        "palevioletred:db7093 papayawhip:ffefd5 "
+        "peachpuff:ffdab9 peru:cd853f pink:ffc0cb plum:dda0dd "
+        "powderblue:b0e0e6 purple:800080 rebeccapurple:663399 "
+        "red:ff0000 rosybrown:bc8f8f royalblue:4169e1 "
+        "saddlebrown:8b4513 salmon:fa8072 sandybrown:f4a460 "
+        "seagreen:2e8b57 seashell:fff5ee sienna:a0522d "
+        "silver:c0c0c0 skyblue:87ceeb slateblue:6a5acd "
+        "slategray:708090 slategrey:708090 snow:fffafa "
+        "springgreen:00ff7f steelblue:4682b4 tan:d2b48c "
+        "teal:008080 thistle:d8bfd8 tomato:ff6347 "
+        "turquoise:40e0d0 violet:ee82ee wheat:f5deb3 "
+        "white:ffffff whitesmoke:f5f5f5 yellow:ffff00 "
+        "yellowgreen:9acd32").split()
+    for name, code in [pair.split(":")]}
+
+
 def valid_status_color(value) -> str | None:
-    """A #rrggbb color as stored, or None when unusable."""
+    """A color as stored #rrggbb, or None when unusable.
+
+    Accepts the picker form, a short #rgb, an rgb() triple,
+    and a CSS color name, so the background can be typed
+    directly like the accent color instead of only picked.
+    """
     text = str(value or "").strip().lower()
     if re.fullmatch(r"#[0-9a-f]{6}", text):
         return text
-    return None
+    if re.fullmatch(r"#[0-9a-f]{3}", text):
+        return "#" + "".join(ch * 2 for ch in text[1:])
+    match = re.fullmatch(
+        r"rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,"
+        r"\s*(\d{1,3})\s*\)", text)
+    if match:
+        parts = [int(part) for part in match.groups()]
+        if all(part <= 255 for part in parts):
+            return "#%02x%02x%02x" % tuple(parts)
+        return None
+    return CSS_COLOR_HEX.get(text)
 
 
 def status_colors_from_setting(raw: str) -> dict:
@@ -2865,6 +2944,57 @@ def read_original_attachment(locator: dict, index: int,
     return None
 
 
+
+_WINDOWS_RESERVED_NAMES = frozenset(
+    ["con", "prn", "aux", "nul"]
+    + [f"com{i}" for i in range(1, 10)]
+    + [f"lpt{i}" for i in range(1, 10)])
+
+
+def sanitize_attachment_filename(name: str, fallback: str) -> str:
+    """A file name safe to write on Windows and elsewhere.
+
+    Attachment names come from the sender: path separators
+    or a leading drive could otherwise write outside the
+    chosen directory, and characters Windows forbids would
+    fail the save.  Only the base name survives.
+    """
+    text = clean_text(name or "").replace("\\", "/")
+    text = text.rsplit("/", 1)[-1]
+    text = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", text)
+    text = text.strip().rstrip(". ")
+    if not text or text in (".", ".."):
+        text = fallback
+    stem, dot, suffix = text.rpartition(".")
+    if dot and stem.lower() in _WINDOWS_RESERVED_NAMES:
+        text = "_" + text
+    elif not dot and text.lower() in _WINDOWS_RESERVED_NAMES:
+        text = "_" + text
+    return text
+
+
+def unique_attachment_path(directory: Path, name: str) -> Path:
+    """First free path for name, never overwriting.
+
+    A same-named file already there (or saved earlier in
+    the same batch) keeps its contents; the new one gets
+    " (1)", " (2)", ... before the extension.
+    """
+    candidate = directory / name
+    if not candidate.exists():
+        return candidate
+    stem, dot, suffix = name.rpartition(".")
+    if dot and stem:
+        base, ext = stem, "." + suffix
+    else:
+        base, ext = name, ""
+    for number in range(1, 10000):
+        candidate = directory / f"{base} ({number}){ext}"
+        if not candidate.exists():
+            return candidate
+    raise ValueError(f"同名ファイルが多すぎます: {name}")
+
+
 # --------------------------------------------------------------------------
 # Database
 # --------------------------------------------------------------------------
@@ -2894,6 +3024,7 @@ CREATE TABLE IF NOT EXISTS cases (
     priority TEXT NOT NULL DEFAULT '中',
     due_date TEXT,
     memo TEXT NOT NULL DEFAULT '',
+    label TEXT NOT NULL DEFAULT '',
     memo_markdown INTEGER NOT NULL DEFAULT 0,
     tags TEXT NOT NULL DEFAULT '',
     new_flag INTEGER NOT NULL DEFAULT 0,
@@ -3819,6 +3950,7 @@ def case_edit_token(case) -> str:
             return case.get(name) if isinstance(case, dict) else None
     values = [field("status") or "", field("priority") or "",
               field("due_date") or "", field("memo") or "",
+              field("label") or "",
               format_tags(field("tags") or "")]
     return hashlib.sha256(
         json.dumps(values, ensure_ascii=False).encode("utf-8")
@@ -4082,6 +4214,9 @@ class Store:
                      "TEXT NOT NULL DEFAULT ''"),
                     ("tag_rules", "set_status",
                      "ALTER TABLE tag_rules ADD COLUMN set_status "
+                     "TEXT NOT NULL DEFAULT ''"),
+                    ("cases", "label",
+                     "ALTER TABLE cases ADD COLUMN label "
                      "TEXT NOT NULL DEFAULT ''"),
                     ("cases", "memo_markdown",
                      "ALTER TABLE cases ADD COLUMN memo_markdown "
@@ -4783,7 +4918,7 @@ class Store:
         try:
             cases = [dict(r) for r in conn.execute(
                 "SELECT thread_key, title, status, priority, "
-                "due_date, memo, memo_markdown, tags, new_flag, "
+                "due_date, memo, label, memo_markdown, tags, new_flag, "
                 "created_at, updated_at, last_message_at FROM cases "
                 "ORDER BY id")]
             sources = [dict(r) for r in conn.execute(
@@ -7015,6 +7150,12 @@ class Store:
                     tag_joiner: str = "AND"):
         clauses: list[str] = []
         params: list = []
+        # What each clause is, so the message search can
+        # tell a filter that is cheap to materialize first
+        # (status, new flag, a positive tag, a date range)
+        # from one whose materialization scans every case
+        # (folder, source, missing, a negated tag).
+        kinds: list[str] = []
         # The date clause is also handed to the message search
         # separately (see _materialize_case_filter): a narrow
         # range can then be built from the date index instead
@@ -7025,8 +7166,10 @@ class Store:
         if status:
             clauses.append("c.status = ?")
             params.append(status)
+            kinds.append("status")
         if only_new:
             clauses.append("c.new_flag = 1")
+            kinds.append("new")
         # Source and folder filters use a nested EXISTS (case ->
         # its messages -> their locations) rather than a JOIN
         # inside one EXISTS.  The join form let the planner drive
@@ -7046,6 +7189,7 @@ class Store:
                 "WHERE l.message_id = m.id AND l.source_id = ? "
                 "AND l.present = 1))")
             params.append(source_id)
+            kinds.append("source")
         if folder:
             clauses.append(
                 "EXISTS (SELECT 1 FROM messages m WHERE m.case_id = c.id "
@@ -7053,7 +7197,9 @@ class Store:
                 "WHERE l.message_id = m.id AND l.folder_path LIKE ? "
                 "AND l.present = 1))")
             params.append(f"%{folder}%")
+            kinds.append("folder")
         if only_missing:
+            kinds.append("missing")
             clauses.append(
                 "EXISTS (SELECT 1 FROM messages m WHERE m.case_id = c.id AND NOT EXISTS "
                 "(SELECT 1 FROM locations l WHERE l.message_id = m.id AND l.present = 1))")
@@ -7088,6 +7234,7 @@ class Store:
             date_param_count = len(dparams)
             clauses.append(date_clause)
             params.extend(dparams)
+            kinds.append("date")
         selections = self._tag_selections(tag, tag_group)
         if selections:
             plain = [t for t in selections
@@ -7127,8 +7274,8 @@ class Store:
                         self._tag_combination(
                             selections, tag_joiner, "tags")
                     clauses.append(
-                        "c.id IN (SELECT id FROM cases WHERE "
-                        + clause + ")")
+                        "c.id IN (SELECT id FROM cases "
+                        "WHERE tags <> '' AND (" + clause + "))")
                     params.extend(clause_params)
             elif tag_mode == "not":
                 # Cases outside the combination are the
@@ -7146,9 +7293,11 @@ class Store:
                 clause, clause_params = self._tag_combination(
                     selections, tag_joiner, "tags")
                 clauses.append(
-                    "c.id IN (SELECT id FROM cases WHERE "
-                    + clause + ")")
+                    "c.id IN (SELECT id FROM cases "
+                    "WHERE tags <> '' AND (" + clause + "))")
                 params.extend(clause_params)
+            kinds.append(
+                "tag_not" if tag_mode == "not" else "tag")
         truncated = False
         if query:
             # The other filters go into the message search, so
@@ -7167,6 +7316,31 @@ class Store:
                 other_params = (
                     params[:date_param_at]
                     + params[date_param_at + date_param_count:])
+                # Folder/source clauses can be built from
+                # the locations side instead of scanning
+                # every case (see _materialize_case_filter);
+                # hand over that split too.  Params are
+                # positional, so walk clauses and kinds
+                # together counting each clause's params.
+                location_conds: list[str] = []
+                location_params: list = []
+                rest_clauses: list[str] = []
+                rest_params: list = []
+                at = 0
+                for clause, kind in zip(clauses, kinds):
+                    count = clause.count("?")
+                    clause_params = params[at:at + count]
+                    at += count
+                    if kind == "source":
+                        location_conds.append("l.source_id = ?")
+                        location_params.extend(clause_params)
+                    elif kind == "folder":
+                        location_conds.append(
+                            "l.folder_path LIKE ?")
+                        location_params.extend(clause_params)
+                    else:
+                        rest_clauses.append(clause)
+                        rest_params.extend(clause_params)
                 case_filter = {
                     "clause": " AND ".join(clauses),
                     "params": list(params),
@@ -7174,6 +7348,11 @@ class Store:
                     "other_params": other_params,
                     "date_start": date_start,
                     "date_end": date_end,
+                    "kinds": list(kinds),
+                    "location_clause": " AND ".join(location_conds),
+                    "location_params": location_params,
+                    "rest_clause": " AND ".join(rest_clauses),
+                    "rest_params": rest_params,
                 }
             message_ids, case_ids, truncated = \
                 self._search_message_ids(
@@ -7340,6 +7519,25 @@ class Store:
         }
         # Each part: (sql, params, fts_expr, fts_covered).
         parts: list[tuple[str, list, str | None, bool]] = []
+        # The same conditions in the form used when the
+        # filtered cases/messages drive the search (see
+        # run_direct): an exclude condition judges the one
+        # mail directly instead of building the FTS
+        # anti-join list of every excluded mail, and the
+        # folder condition probes that mail's locations
+        # instead of listing every mail in the folder.
+        # Both forms are the definition of the condition,
+        # so the result is the same either way.
+        parts_direct: list[tuple[str, list]] = []
+        folder_spec: dict | None = None
+
+        def add_part(sql, params, fts_expr, covered,
+                     direct_sql=None, direct_params=None):
+            parts.append((sql, params, fts_expr, covered))
+            parts_direct.append((
+                sql if direct_sql is None else direct_sql,
+                params if direct_params is None
+                else direct_params))
         keyword_terms = cond_terms(cond, "keyword")
         if keyword_terms:
             term_clauses = []
@@ -7352,15 +7550,17 @@ class Store:
             sql, params = combine(
                 term_clauses, cond_terms_joiner(cond, "keyword"))
             if exclude_mode("keyword"):
+                direct_sql, direct_params = f"NOT ({sql})", params
                 sql, params = negate(
                     "keyword", sql, params, keyword_terms,
                     ["subject", "sender", "recipients", "body_text"])
-                parts.append((sql, params, None, False))
+                add_part(sql, params, None, False,
+                         direct_sql, direct_params)
             else:
                 fts_expr, covered = fts_narrowing(
                     "keyword", keyword_terms,
                     ["subject", "sender", "recipients", "body_text"])
-                parts.append((sql, params, fts_expr, covered))
+                add_part(sql, params, fts_expr, covered)
         for key, column in field_map.items():
             terms = cond_terms(cond, key)
             if not terms:
@@ -7380,13 +7580,17 @@ class Store:
                      for term in terms],
                     cond_terms_joiner(cond, key))
                 if exclude_mode(key):
+                    direct_sql, direct_params = \
+                        f"NOT ({sql})", params
                     sql, params = negate(key, sql, params, terms, [])
+                    add_part(sql, params, None, False,
+                             direct_sql, direct_params)
                 else:
                     # Skip the JSON parse for the majority of
                     # mail that has no attachment at all.
                     sql = ("(m.attachments_json != '[]' AND "
                            f"({sql}))")
-                parts.append((sql, params, None, False))
+                    add_part(sql, params, None, False)
                 continue
             sql, params = combine(
                 [expr(column, term, exact_mode(key)) for term in terms],
@@ -7400,9 +7604,11 @@ class Store:
                                if key in ("subject", "sender",
                                           "recipients", "body")
                                else [])
+                direct_sql, direct_params = f"NOT ({sql})", params
                 sql, params = negate(key, sql, params, terms,
                                      fts_columns)
-                parts.append((sql, params, None, False))
+                add_part(sql, params, None, False,
+                         direct_sql, direct_params)
                 continue
             fts_expr, covered = (None, False)
             if key in ("subject", "sender", "recipients", "body"):
@@ -7419,7 +7625,7 @@ class Store:
                 fts_expr, _covered = fts_narrowing(
                     key, terms, ["recipients"])
                 covered = False
-            parts.append((sql, params, fts_expr, covered))
+            add_part(sql, params, fts_expr, covered)
         header_name = (cond.get("header_name") or "").strip()
         header_terms = cond_terms(cond, "header_value")
         if header_name and header_terms:
@@ -7431,13 +7637,13 @@ class Store:
                 "HEADERMATCHTERMS(m.headers_json, ?, ?, ?, ?, ?, ?)"
             if exclude_mode("header_value"):
                 header_sql = f"NOT ({header_sql})"
-            parts.append((
+            add_part(
                 header_sql,
                 [header_name, json.dumps(header_terms, ensure_ascii=False),
                  cond_terms_joiner(cond, "header_value"),
                  1 if use_regex else 0,
                  1 if case_sensitive else 0,
-                 1 if exact_mode("header_value") else 0], None, False))
+                 1 if exact_mode("header_value") else 0], None, False)
         folder_terms = cond_terms(cond, "folder")
         if folder_terms:
             inner, params = combine(
@@ -7455,10 +7661,22 @@ class Store:
             # used to match here while the top list and the
             # scan-time judgement never saw it.
             neg = "NOT " if exclude_mode("folder") else ""
-            folder_sql = (f"m.id {neg}IN (SELECT l.message_id "
-                          f"FROM locations l WHERE l.present = 1 "
-                          f"AND ({inner}))")
-            parts.append((folder_sql, params, None, False))
+            # The matching message ids go into a temp table
+            # once (see _search_cases_run): as a list
+            # subquery the planner re-scanned every location
+            # for each case the status/tag filter picked,
+            # which took seconds when the folder was common
+            # and the other filter narrow.  Probing the temp
+            # table by id keeps the meaning, OR joining
+            # included.
+            folder_spec = {"inner": inner, "params": params}
+            folder_sql = f"m.id {neg}IN (SELECT mid FROM folder_ids)"
+            direct_sql = (
+                f"{neg}EXISTS (SELECT 1 FROM locations l "
+                f"WHERE l.message_id = m.id AND l.present = 1 "
+                f"AND ({inner}))")
+            add_part(folder_sql, [], None, False,
+                     direct_sql, params)
 
         joiner = "OR" if cond.get("joiner") == "OR" else "AND"
         # Case-level conditions (status, new flag, tag) do not
@@ -7504,7 +7722,7 @@ class Store:
             neg = "NOT " if cond.get("tag_mode") == "not" else ""
             case_where.append(
                 f"c.id {neg}IN (SELECT id FROM cases "
-                "WHERE " + clause + ")")
+                "WHERE tags <> '' AND (" + clause + "))")
             case_params.extend(clause_params)
         if cond.get("has_attachment"):
             msg_where.append("m.attachments_json != '[]'")
@@ -7641,6 +7859,49 @@ class Store:
             picked cases."""
             msg_cond = (" AND " + " AND ".join(msg_where)
                         if msg_where else "")
+            if msg_where and not case_where and (
+                    cond.get("date_from") or cond.get("date_to")
+                    or cond.get("has_attachment")):
+                # A narrow, old date range matched few cases
+                # but the order scan below still walked every
+                # case probing for in-range mail, because the
+                # limit was never reached.  Collect the cases
+                # from the in-range mail instead when there
+                # are few enough of those.
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM (SELECT 1 FROM messages m "
+                    "WHERE " + " AND ".join(msg_where)
+                    + " LIMIT 20001)", msg_params).fetchone()[0]
+                if count <= 20000:
+                    conn.execute(
+                        "CREATE TEMP TABLE filt_case "
+                        "(id INTEGER PRIMARY KEY)")
+                    conn.execute(
+                        "INSERT OR IGNORE INTO filt_case "
+                        "SELECT m.case_id FROM messages m WHERE "
+                        + " AND ".join(msg_where), msg_params)
+                    if light:
+                        sql = ("SELECT c.id AS cid, "
+                               "c.new_flag AS new_flag "
+                               "FROM filt_case fc "
+                               "CROSS JOIN cases c ON c.id = fc.id "
+                               "ORDER BY c.last_message_at DESC, "
+                               "c.id DESC LIMIT ?")
+                        picked = conn.execute(
+                            sql, [fetch_limit]).fetchall()
+                    else:
+                        sql = ("SELECT c.id AS cid, "
+                               "(SELECT COUNT(*) FROM messages m "
+                               "WHERE m.case_id = c.id" + msg_cond
+                               + ") AS match_count "
+                               "FROM filt_case fc "
+                               "CROSS JOIN cases c ON c.id = fc.id "
+                               "ORDER BY c.last_message_at DESC, "
+                               "c.id DESC LIMIT ?")
+                        picked = conn.execute(
+                            sql, msg_params
+                            + [fetch_limit]).fetchall()
+                    return finish(conn, picked)
             clauses = list(case_where)
             clauses.append(
                 "EXISTS (SELECT 1 FROM messages m "
@@ -7664,6 +7925,107 @@ class Store:
                 picked = conn.execute(
                     sql, msg_params + case_params + msg_params
                     + [fetch_limit]).fetchall()
+            return finish(conn, picked)
+
+        direct_used = False
+
+        def run_direct(conn):
+            """Judge the filtered mail directly, or None.
+
+            When a date range, status, tag, or new-flag
+            filter leaves only a small set, building the
+            FTS candidate table for a common term (or
+            scanning every mail for a 2-character, folder,
+            header, or exclude condition) costs far more
+            than judging the filtered mail itself.  The
+            filtered size is estimated with capped counts
+            first, so a wide filter falls back to the
+            existing paths without paying for a full count
+            or a temp table of most of the mailbox.  Every
+            condition keeps its meaning: date, attachment,
+            and missing judge the one mail, status, tag,
+            and new flag judge its case.
+            """
+            nonlocal direct_used
+            if not parts or not (case_where or msg_where):
+                return None
+            # With FTS candidates available the bar is
+            # higher, because a rare term's candidate set
+            # is already tiny; without them the alternative
+            # is scanning every mail, so a wider filtered
+            # set still wins.
+            msg_cap = 10000 if candidate_match else 60000
+            case_cap = 10000 if candidate_match else 30000
+            picked_cols = ("c.id AS cid, c.new_flag AS new_flag"
+                           if light else
+                           "c.id AS cid, COUNT(m.id) AS match_count")
+            clauses, params = [], []
+            if parts_direct:
+                clauses.append(
+                    "(" + f" {joiner} ".join(
+                        sql for sql, _p in parts_direct) + ")")
+                for _sql, part_params in parts_direct:
+                    params.extend(part_params)
+            clauses.extend(msg_where)
+            params.extend(msg_params)
+            where = " AND ".join(clauses)
+            order = (" GROUP BY c.id ORDER BY "
+                     "c.last_message_at DESC, c.id DESC LIMIT ?")
+            if case_where:
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM (SELECT 1 FROM cases c "
+                    "WHERE " + " AND ".join(case_where)
+                    + " LIMIT ?)",
+                    case_params + [case_cap + 1]).fetchone()[0]
+                if count > case_cap:
+                    return None
+                conn.execute(
+                    "CREATE TEMP TABLE filt_case "
+                    "(id INTEGER PRIMARY KEY)")
+                conn.execute(
+                    "INSERT INTO filt_case SELECT c.id FROM cases c "
+                    "WHERE " + " AND ".join(case_where), case_params)
+                msg_count = conn.execute(
+                    "SELECT COUNT(*) FROM (SELECT 1 FROM filt_case fc "
+                    "CROSS JOIN messages m "
+                    "INDEXED BY idx_messages_case_date "
+                    "ON m.case_id = fc.id LIMIT ?)",
+                    (msg_cap + 1,)).fetchone()[0]
+                if msg_count > msg_cap:
+                    return None
+                sql = (f"SELECT {picked_cols} FROM filt_case fc "
+                       "CROSS JOIN cases c ON c.id = fc.id "
+                       "CROSS JOIN messages m "
+                       "INDEXED BY idx_messages_case_date "
+                       "ON m.case_id = fc.id WHERE " + where + order)
+                picked = conn.execute(
+                    sql, params + [fetch_limit]).fetchall()
+            else:
+                # Message-level filters only: the date index
+                # (or the attachment partial index) bounds
+                # the set.  A missing-original-only filter
+                # has no cheap bound and keeps the old path.
+                if not (cond.get("date_from") or cond.get("date_to")
+                        or cond.get("has_attachment")):
+                    return None
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM (SELECT 1 FROM messages m "
+                    "WHERE " + " AND ".join(msg_where)
+                    + " LIMIT ?)",
+                    msg_params + [msg_cap + 1]).fetchone()[0]
+                if count > msg_cap:
+                    return None
+                index = ("idx_messages_date"
+                         if cond.get("date_from")
+                         or cond.get("date_to")
+                         else "idx_messages_attachments")
+                sql = (f"SELECT {picked_cols} FROM messages m "
+                       f"INDEXED BY {index} "
+                       "CROSS JOIN cases c ON c.id = m.case_id "
+                       "WHERE " + where + order)
+                picked = conn.execute(
+                    sql, params + [fetch_limit]).fetchall()
+            direct_used = True
             return finish(conn, picked)
 
         def finish(conn, picked):
@@ -7715,7 +8077,8 @@ class Store:
             with (regex_deadline(self.regex_timeout) if use_regex
                   else contextlib.nullcontext()):
                 rows = self._search_cases_run(
-                    conn, candidate_match, parts, run, run_case_driven)
+                    conn, candidate_match, parts, run,
+                    run_case_driven, run_direct, folder_spec)
         except sqlite3.OperationalError:
             if getattr(_regex_deadline_local, "timed_out", False):
                 raise RegexTimeoutError(regex_timeout_message())
@@ -7730,13 +8093,30 @@ class Store:
                 + (" / 正規表現" if use_regex else ""))
         if meta is not None:
             meta["truncated"] = len(rows) > limit
-            meta["full_scan_reasons"] = full_scan_reasons
+            meta["full_scan_reasons"] = (
+                [] if direct_used else full_scan_reasons)
             meta["fts_narrowed"] = bool(candidate_match)
+            meta["direct_filtered"] = direct_used
         return rows[:limit]
 
     @staticmethod
     def _search_cases_run(conn, candidate_match, parts, run,
-                          run_case_driven):
+                          run_case_driven, run_direct=None,
+                          folder_spec=None):
+        if run_direct is not None:
+            rows = run_direct(conn)
+            if rows is not None:
+                return rows
+        if folder_spec is not None:
+            conn.execute(
+                "CREATE TEMP TABLE folder_ids "
+                "(mid INTEGER PRIMARY KEY)")
+            conn.execute(
+                "INSERT OR IGNORE INTO folder_ids "
+                "SELECT l.message_id FROM locations l "
+                "WHERE l.present = 1 AND ("
+                + folder_spec["inner"] + ")",
+                folder_spec["params"])
         if candidate_match:
             # Materialize candidates in a temp table: the
             # planner then scans the messages case index and
@@ -8005,9 +8385,13 @@ class Store:
             if date_end:
                 conds.append("m.date_iso < ?")
                 dparams.append(date_end)
+            # Capped: a wide range only needs to know it is
+            # wide, not exactly how many years of mail it
+            # holds.
             in_range = conn.execute(
-                "SELECT COUNT(*) FROM messages m WHERE "
-                + " AND ".join(conds), dparams).fetchone()[0]
+                "SELECT COUNT(*) FROM (SELECT 1 FROM messages m "
+                "WHERE " + " AND ".join(conds) + " LIMIT 60001)",
+                dparams).fetchone()[0]
             diag["range_messages"] = int(in_range)
             if in_range <= 60000:
                 other = case_filter.get("other_clause") or ""
@@ -8023,6 +8407,26 @@ class Store:
                     dparams + list(case_filter.get(
                         "other_params") or []))
                 built = True
+        if not built and case_filter.get("location_clause"):
+            # Folder/source: collect the cases from the
+            # locations side.  Scanning every case and
+            # probing its messages and their locations cost
+            # seconds when the folder was rare; the location
+            # indexes answer directly, and the remaining
+            # clauses still judge the case itself.
+            rest = case_filter.get("rest_clause") or ""
+            where = ("l.present = 1 AND ("
+                     + case_filter["location_clause"] + ")")
+            if rest:
+                where += " AND (" + rest + ")"
+            conn.execute(
+                "INSERT OR IGNORE INTO case_filt "
+                "SELECT m.case_id FROM locations l "
+                "JOIN messages m ON m.id = l.message_id "
+                "JOIN cases c ON c.id = m.case_id WHERE " + where,
+                list(case_filter.get("location_params") or [])
+                + list(case_filter.get("rest_params") or []))
+            built = True
         if not built:
             conn.execute(
                 "INSERT INTO case_filt SELECT c.id FROM cases c "
@@ -8178,9 +8582,10 @@ class Store:
 
     def _narrow_filtered_messages(self, conn, case_filter,
                                   diag) -> int | None:
-        """Materialize the filter when its date range is
-        narrow, and return how many messages the filtered
-        cases hold; None when the range is wide or absent.
+        """Materialize the filter when it is narrow (a date
+        range, or a cheap status/tag/new-flag filter), and
+        return how many messages the filtered cases hold;
+        None when it is wide or expensive to build.
 
         A ubiquitous term (a body phrase in every mail, say)
         makes the FTS candidate table itself the expensive
@@ -8190,20 +8595,44 @@ class Store:
         comes from the date index count inside
         _materialize_case_filter, so a wide range is only
         materialized when the caller already decided to."""
-        if not case_filter or not (case_filter.get("date_start")
-                                   or case_filter.get("date_end")):
+        if not case_filter:
             return None
+        has_date = bool(case_filter.get("date_start")
+                        or case_filter.get("date_end"))
+        kinds = case_filter.get("kinds") or []
+        # Without a date range, only filters that are cheap
+        # to count and materialize go first: status and
+        # new flag by their indexes, a positive tag over
+        # the tagged cases only.  A folder, source,
+        # missing-original, or negated-tag filter would
+        # scan every case to learn it is narrow, which a
+        # rare search term does not need; those keep the
+        # candidate-first path (and the location-side
+        # materialization when it is built later).
+        cheap = bool(kinds) and all(
+            kind in ("status", "new", "tag", "date")
+            for kind in kinds)
+        if not has_date and not cheap:
+            return None
+        if not has_date:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM cases c "
+                "WHERE " + case_filter["clause"] + " LIMIT 10001)",
+                list(case_filter["params"])).fetchone()[0]
+            if count > 10000:
+                return None
         case_count = self._materialize_case_filter(
             conn, case_filter, diag)
-        if (diag.get("range_messages") is None
-                or diag["range_messages"] > 60000
-                or case_count > 10000):
+        if has_date and (diag.get("range_messages") is None
+                         or diag["range_messages"] > 60000):
+            return None
+        if case_count > 10000:
             return None
         count = conn.execute(
-            "SELECT COUNT(*) FROM case_filt fc "
+            "SELECT COUNT(*) FROM (SELECT 1 FROM case_filt fc "
             "CROSS JOIN messages m "
             "INDEXED BY idx_messages_case_date "
-            "ON m.case_id = fc.id").fetchone()[0]
+            "ON m.case_id = fc.id LIMIT 20001)").fetchone()[0]
         return int(count) if count <= 20000 else None
 
     def _search_message_ids_regex(self, query, columns, conn,
@@ -8799,9 +9228,112 @@ class Store:
                 "raw": None, "parsed": None, "locator": None,
                 "broken": broken}
 
+    def case_attachment_count(self, case_id: int) -> int:
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT attachments_json FROM messages "
+                "WHERE case_id = ? AND attachments_json != '[]'",
+                (case_id,)).fetchall()
+        total = 0
+        for row in rows:
+            try:
+                items = json.loads(row[0] or "[]")
+            except (ValueError, TypeError):
+                continue
+            if isinstance(items, list):
+                total += len(items)
+        return total
+
+    def save_case_attachments(self, case_id: int,
+                              directory: str,
+                              progress=None) -> dict:
+        """Save every attachment of every mail in the case.
+
+        The directory is created when missing.  Existing
+        files are never overwritten (see
+        unique_attachment_path).  Attachments whose original
+        is missing, unreadable, or pointing at a different
+        mail are skipped and reported by name, so one bad
+        original does not lose the rest.
+        """
+        target_text = str(directory or "").strip()
+        if not target_text:
+            raise ValueError("保存先ディレクトリを指定してください")
+        target = Path(target_text).expanduser()
+        if target.exists() and not target.is_dir():
+            raise ValueError(
+                f"保存先がディレクトリではありません: {target_text}")
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ValueError(
+                f"保存先ディレクトリを作れませんでした: {exc}")
+        messages = self.case_messages(case_id)
+        plan = []
+        for message in messages:
+            try:
+                attachments = json.loads(
+                    message["attachments_json"] or "[]")
+                if not isinstance(attachments, list):
+                    attachments = []
+            except (ValueError, TypeError):
+                attachments = []
+            for index, att in enumerate(attachments):
+                name = (att.get("name", "")
+                        if isinstance(att, dict) else str(att))
+                plan.append((message, index, name))
+        saved: list[str] = []
+        skipped: list[str] = []
+        for done, (message, index, stored_name) in enumerate(
+                plan, start=1):
+            result = None
+            locations = [loc for loc in self.message_locations(
+                int(message["id"])) if loc["present"]]
+            for loc in locations:
+                locator, locator_error = parse_locator(
+                    loc["locator_json"])
+                if locator_error:
+                    continue
+                try:
+                    result = read_original_attachment(
+                        locator, index, stored=dict(message))
+                except SourceError:
+                    result = None
+                if result:
+                    break
+            shown = stored_name or f"attachment-{index + 1}"
+            if not result:
+                skipped.append(shown)
+            else:
+                name, _content_type, data = result
+                safe = sanitize_attachment_filename(
+                    name or stored_name,
+                    f"attachment-{index + 1}")
+                path = unique_attachment_path(target, safe)
+                try:
+                    # Exclusive create: the name was free a
+                    # moment ago, and another program taking
+                    # it meanwhile must not be overwritten.
+                    with open(path, "xb") as handle:
+                        handle.write(data)
+                except FileExistsError:
+                    path = unique_attachment_path(target, safe)
+                    with open(path, "xb") as handle:
+                        handle.write(data)
+                except OSError as exc:
+                    skipped.append(f"{shown} ({exc})")
+                else:
+                    saved.append(path.name)
+            self._report_progress(
+                progress, done, len(plan),
+                "添付ファイルを保存中")
+        return {"directory": str(target), "saved": saved,
+                "skipped": skipped, "total": len(plan)}
+
     def update_case(self, case_id: int, status: str, priority: str,
                     due_date: str, memo: str, tags: str,
-                    expected_token: str | None = None) -> bool:
+                    expected_token: str | None = None,
+                    label: str | None = None):
         if status not in STATUSES:
             raise ValueError(f"ステータスが不正です: {status}")
         if priority not in PRIORITIES:
@@ -8811,10 +9343,17 @@ class Store:
                 datetime.strptime(due_date, "%Y-%m-%d")
             except ValueError:
                 raise ValueError(f"期限の日付が不正です: {due_date}")
+        if label is not None:
+            # One short line shown framed in the list; line
+            # breaks would break that row layout.
+            label = " ".join(str(label).split())
+            if len(label) > 100:
+                raise ValueError(
+                    "ラベルは100文字以内で指定してください")
         with self.lock:
             current = self.conn.execute(
-                "SELECT status, priority, due_date, memo, tags, "
-                "new_flag FROM cases WHERE id = ?",
+                "SELECT status, priority, due_date, memo, label, "
+                "tags, new_flag FROM cases WHERE id = ?",
                 (case_id,)).fetchone()
             if current is None:
                 raise ValueError(
@@ -8856,9 +9395,10 @@ class Store:
 
             self._write_small(
                 "UPDATE cases SET status = ?, priority = ?, due_date = ?, "
-                "memo = ?, tags = ?, new_flag = 0, updated_at = ? "
-                "WHERE id = ?",
+                "memo = ?, label = ?, tags = ?, new_flag = 0, "
+                "updated_at = ? WHERE id = ?",
                 (status, priority, due_date or None, memo,
+                 current["label"] if label is None else label,
                  format_tags(tags), now_iso(), case_id),
                 drop=drop)
         return True
@@ -10735,6 +11275,8 @@ class Store:
                 others = rows[1:]
                 tags = parse_tags(target["tags"])
                 memos = [target["memo"].strip()] if target["memo"].strip() else []
+                labels = ([target["label"].strip()]
+                          if target["label"].strip() else [])
                 memo_markdown = bool(target["memo_markdown"])
                 status = target["status"] if target["status"] in STATUSES \
                     else STATUSES[0]
@@ -10753,6 +11295,9 @@ class Store:
                     memo = row["memo"].strip()
                     if memo and memo not in memos:
                         memos.append(memo)
+                    label = row["label"].strip()
+                    if label and label not in labels:
+                        labels.append(label)
                     memo_markdown = (memo_markdown
                                      or bool(row["memo_markdown"]))
                     if status_rank(row["status"]) < status_rank(status):
@@ -10778,11 +11323,12 @@ class Store:
                         "DELETE FROM cases WHERE id = ?", (row["id"],))
                 self.conn.execute(
                     "UPDATE cases SET status = ?, priority = ?, due_date = ?, "
-                    "memo = ?, memo_markdown = ?, tags = ?, new_flag = ?, "
-                    "last_message_at = ?, updated_at = ? WHERE id = ?",
+                    "memo = ?, label = ?, memo_markdown = ?, tags = ?, "
+                    "new_flag = ?, last_message_at = ?, updated_at = ? "
+                    "WHERE id = ?",
                     (status, display_priority(priority),
                      min(due_dates) if due_dates else None,
-                     "\n\n".join(memos),
+                     "\n\n".join(memos), " / ".join(labels),
                      1 if memo_markdown else 0,
                      format_tags(tags), new_flag,
                      last_message_at or None, now_iso(), target["id"]))
@@ -10936,10 +11482,10 @@ class Store:
                         thread = f"{thread}:split{first['id']}"
                     cursor = self.conn.execute(
                         "INSERT INTO cases(thread_key, title, status, "
-                        "priority, due_date, memo, memo_markdown, tags, "
-                        "new_flag, created_at, updated_at, "
+                        "priority, due_date, memo, label, memo_markdown, "
+                        "tags, new_flag, created_at, updated_at, "
                         "last_message_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (thread,
                          normalize_subject(first["subject"] or "")
                          or first["subject"] or case["title"],
@@ -10947,7 +11493,7 @@ class Store:
                          else STATUSES[0],
                          display_priority(case["priority"]),
                          case["due_date"],
-                         case["memo"],
+                         case["memo"], case["label"],
                          int(case["memo_markdown"]),
                          case["tags"], int(case["new_flag"]),
                          now_iso(), now_iso(),
@@ -11009,6 +11555,16 @@ table{width:100%;border-collapse:collapse;background:#fff;table-layout:auto}
 th,td{border-bottom:1px solid #e5e9f0;padding:8px;text-align:left;vertical-align:top;font-size:14px;overflow-wrap:anywhere;word-break:break-word}
 th{background:#eef2f8}
 .badge{display:inline-block;padding:1px 8px;border-radius:10px;background:#e8edf5;font-size:12px}
+.case-label{display:inline-block;font-size:15px;font-weight:700;line-height:1.35;
+ border:2px solid var(--accent);border-radius:6px;padding:2px 10px;
+ margin:4px 0 2px;background:#fff;color:var(--accent)}
+.fold-cards{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start}
+.fold-cards>details.fold-card{flex:0 1 auto;max-width:100%;margin-bottom:8px;
+ padding:8px 12px}
+.fold-cards>details.fold-card[open]{flex:1 1 100%}
+details.fold-card>summary{cursor:pointer;white-space:nowrap}
+details.checked-ops{margin-bottom:8px}
+details.checked-ops>summary{cursor:pointer;font-weight:700}
 .top-tag{font-size:15px;font-weight:700;padding:4px 14px;border:2px solid var(--accent);background:#fff;color:var(--accent);text-decoration:none}
 .top-tag.active{background:var(--accent);color:#fff}
 .new{background:#ffe1a8;color:#7a4a00;font-weight:700}button.badge.new{cursor:pointer;border:0;font:inherit;font-weight:700}.overdue{background:#ffc9c9}.missing{background:#e0e0e0;color:#666}
@@ -11155,8 +11711,10 @@ details.maint-help>div{margin-top:8px;max-width:560px;line-height:1.6}
 details.maint-help ul{margin:4px 0;padding-left:20px}
 :focus-visible{outline:3px solid var(--accent);outline-offset:2px}
 .warn-note{border-color:#e0b4b4;background:#fff4f4}
-.table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.table-wrap{overflow-x:scroll;overflow-y:hidden;
+ scrollbar-gutter:stable;-webkit-overflow-scrolling:touch}
 .table-wrap>table{min-width:640px}
+.table-wrap>table.cases{min-width:960px}
 table.sources{min-width:900px}
 input,select,textarea{max-width:100%}
 textarea{width:min(100%,720px)}
@@ -12685,6 +13243,24 @@ class App:
                 elapsed=int(now - started),
                 elapsed_text=format_elapsed(int(now - started)))
 
+    def take_finished_message(self, state_name: str) -> str:
+        """Finished scan/bulk/maintenance message, once.
+
+        The completion note used to stay in the state
+        forever, so every later page showed the same
+        "finished" card again.  Rendering a page takes the
+        message out; a running operation keeps its progress
+        message, and the finished_at stamp stays so the
+        polling scripts can still tell a new finish from
+        the one already shown.
+        """
+        with self.scan_lock:
+            state = getattr(self, state_name)
+            message = state.get("message", "")
+            if message and not state.get("running"):
+                state["message"] = ""
+            return message
+
     def bulk_progress_callback(self):
         return self.note_bulk_progress
 
@@ -13116,6 +13692,14 @@ def make_handler(app: App):
 新着あり {fmt_num(stats['new_cases'])} 件 / 期限超過 {fmt_num(stats['overdue'])} 件 /
 メール {fmt_num(stats['messages'])} 通</span>{shutdown_form}</header>
 <main>{warnings}{content}</main><script>
+// A completion message rides in the URL once; drop it from
+// the address bar so reloads and later navigation from
+// this page do not show it again.
+if (location.search.includes('msg=')) {{
+  const url = new URL(location.href);
+  url.searchParams.delete('msg');
+  history.replaceState(null, '', url);
+}}
 // Tag pickers: root groups and ungrouped tags show first.
 // Groups behave like a browser bookmark menu: hovering one
 // opens it, moving the pointer away closes it, and moving
@@ -13219,7 +13803,7 @@ document.querySelectorAll('.tag-group-toggle').forEach(
         // it and pushing the target down.
         node._tagGroupOpenTimer = setTimeout(function(){{
           openTagGroup(node);
-        }}, 180);
+        }}, 500);
       }}
     }});
     node.addEventListener('pointerleave', function(event){{
@@ -13233,7 +13817,7 @@ document.querySelectorAll('.tag-group-toggle').forEach(
             && !tagGroupFilterActive(node)) {{
           closeTagGroup(node);
         }}
-      }}, 250);
+      }}, 500);
     }});
     toggle.addEventListener('focus', function(){{
       openTagGroup(node);
@@ -13826,7 +14410,11 @@ window.addEventListener('beforeunload', function(event){{
                     trs = "".join(
                         f"<tr><td><a href='/case/{r['id']}{date_q}' "
                         f"title='{esc(case_title(r, title_mode)[1])}'>"
-                        f"{esc(case_title(r, title_mode)[0])}</a></td>"
+                        f"{esc(case_title(r, title_mode)[0])}</a>"
+                        + (f"<br><span class='case-label'>"
+                           f"{esc(r['label'])}</span>"
+                           if (r["label"] or "").strip() else "")
+                        + "</td>"
                         f"<td>{esc(status_label(r['status'], store.status_labels()))}</td>"
                         f"<td>{fmt_num(r['match_count'])} 通一致 / "
                         f"全 {fmt_num(r['message_count'])} 通</td>"
@@ -14170,6 +14758,12 @@ window.addEventListener('beforeunload', function(event){{
                     f"<a class='badge' href='/?tag={urllib.parse.quote(t)}'>"
                     f"{esc(t)}</a>" for t in case_tags)
                 tags_json = esc(json.dumps(case_tags, ensure_ascii=False))
+                case_label = (case["label"] or "").strip() \
+                    if "label" in case.keys() else ""
+                label_html = (
+                    f"<br><span class='case-label'>"
+                    f"{esc(case_label)}</span>"
+                    if case_label else "")
                 rows.append(
                     f"<tr{row_class}><td><input type='checkbox' name='case_id' "
                     f"value='{case['id']}'></td>"
@@ -14181,7 +14775,7 @@ window.addEventListener('beforeunload', function(event){{
                     f"{esc(shown_title)}</strong></a>"
                     f"<span class='tag-badges'>"
                     + (f"<br>{tag_badges}" if tag_badges else "")
-                    + "</span>"
+                    + "</span>" + label_html
                     + "<button type='button' class='sub tag-edit-btn' "
                       "aria-label='タグを編集'>タグ編集</button>"
                     + f"</td>{tds}</tr>")
@@ -14195,6 +14789,7 @@ window.addEventListener('beforeunload', function(event){{
                 q = dict(params)
                 q["sort"] = next_sort
                 q.pop("page", None)
+                q.pop("msg", None)
                 href = "/?" + urllib.parse.urlencode(q)
                 return (f"<th class='date col-last_date'><a href='{href}' "
                         f"title='クリックで並び替え'>"
@@ -14260,7 +14855,8 @@ window.addEventListener('beforeunload', function(event){{
                     for s in STATUSES))
 
             def page_url(n):
-                q = {k: v for k, v in params.items() if k != "page"}
+                q = {k: v for k, v in params.items()
+                     if k not in ("page", "msg")}
                 q["page"] = str(n)
                 q["page_size"] = str(page_size)
                 return "/?" + urllib.parse.urlencode(q)
@@ -14288,14 +14884,15 @@ window.addEventListener('beforeunload', function(event){{
                 pager_parts.append(f"<a href='{page_url(page_no + 1)}'>次へ</a>")
             hidden = "".join(
                 f"<input type='hidden' name='{esc(k)}' value='{esc(v)}'>"
-                for k, v in params.items() if k != "page")
+                for k, v in params.items()
+                if k not in ("page", "msg"))
             pager_parts.append(
                 f"<form method='get' action='/' class='inline'>{hidden}"
                 f"<input name='page' type='number' min='1' max='{pages}' "
                 f"size='5' placeholder='ページ'> "
                 f"<button type='submit' class='sub'>移動</button></form>")
             pager = " &nbsp; ".join(pager_parts)
-            scan_message = app.scan_state["message"]
+            scan_message = app.take_finished_message("scan_state")
             scan_note = (
                 f"<div class='card' id='scan-note'"
                 f"{'' if scan_message else ' style=display:none'}>"
@@ -14324,10 +14921,13 @@ window.addEventListener('beforeunload', function(event){{
                 f"{label} {v}</option>" for v, label in ACCENT_PRESETS.items())
             status_colors = status_colors_from_setting(
                 store.get_setting("status_colors", ""))
-            status_color_inputs = " ".join(
+            status_color_inputs = "<br>".join(
                 f"<label>{esc(status_label(status, status_labels))} "
                 f"<input type='color' name='status_color_{index}' "
-                f"value='{esc(status_colors[status])}'></label>"
+                f"value='{esc(status_colors[status])}'></label> "
+                f"<input name='status_color_text_{index}' size='18' "
+                f"placeholder='色名や #rrggbb で直接指定' "
+                f"aria-label='{esc(status_label(status, status_labels))}の背景色を直接指定'>"
                 for index, status in enumerate(STATUSES))
             status_label_inputs = " ".join(
                 f"<label>{esc(status)} "
@@ -14518,8 +15118,8 @@ window.addEventListener('beforeunload', function(event){{
                     store, tag_selections, app.csrf)
             content = f"""
 {msg_note}{scan_note}{self.bulk_note_html()}{truncated_note}
-<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
-<details class="card" style="flex:1 1 420px;margin-bottom:8px;padding:8px 12px"{' open' if search_always or query or status or tag_selections or source_id or folder or only_new or only_missing else ''}><summary>検索</summary>
+<div class="fold-cards">
+<details class="card fold-card"{' open' if search_always or query or status or tag_selections or source_id or folder or only_new or only_missing else ''}><summary>検索</summary>
 <form class="filters" method="get" action="/" id="search-form">
  <select name="qfield">{field_options}</select>
  <input name="q" value="{esc(query)}" placeholder="検索語 (-語で除外)" size="32">
@@ -14540,7 +15140,7 @@ window.addEventListener('beforeunload', function(event){{
  <a href="/search">詳細検索</a>
  <label style="margin-left:auto">表示件数 <select name="page_size">{size_options}</select></label>
 </form></details>
-<details class="card" style="flex:1 1 320px;margin-bottom:8px;padding:8px 12px"><summary>表示設定</summary>
+<details class="card fold-card"><summary>表示設定</summary>
 <div class="settings-section">
 <h4>表示する列</h4>
 <form method="post" action="/settings/columns">
@@ -14585,7 +15185,7 @@ window.addEventListener('beforeunload', function(event){{
  {status_color_inputs}
  <button type="submit" class="sub">背景色を保存</button>
  <label><input type="checkbox" name="reset_status_colors" value="1"> 既定に戻す</label>
- <span class="small">一覧では行全体の背景色になります。既定は対応中が薄い水色、別対応中が薄い緑色、保留が薄い黄色です。文字色は背景に合わせて自動で選ばれます。</span>
+ <span class="small">一覧では行全体の背景色になります。直接指定が空なら色ピッカーの色を使います。直接指定は red、teal などの英語の色名、#rrggbb、#rgb、rgb(255, 0, 0) の形が使えます。既定は対応中が薄い水色、別対応中が薄い緑色、保留が薄い黄色です。文字色は背景に合わせて自動で選ばれます。</span>
 </form>
 </div>
 <hr class="settings-sep">
@@ -14618,8 +15218,8 @@ window.addEventListener('beforeunload', function(event){{
 <p style="margin:6px 0">{pager}</p>
 <form method="post" action="/cases/bulk-status">
  <input type="hidden" name="csrf" value="{app.csrf}">
- <div class="card" style="margin-bottom:8px">
-  <strong>チェックした案件への操作</strong>
+ <details class="card checked-ops">
+  <summary>チェックした案件への操作</summary>
   <div class="filters" style="margin-top:8px">
    <span>ステータス:</span>
    <select name="status">{bulk_status_options}</select>
@@ -14627,7 +15227,7 @@ window.addEventListener('beforeunload', function(event){{
     onclick="return confirm('チェックした案件のステータスを変更しますか?')">変更する</button>
    <span style="margin-left:16px">統合:</span>
    <button type="submit" class="sub" formaction="/cases/merge"
-    onclick="return confirm('チェックした案件を1つにまとめます。いちばん古いメールのある案件が残り、タグは合算、メモは連結されます。後から案件画面で分けることはできますが、統合の取り消しにはなりません。分けた先にもメモ全体と新着マークがコピーされ、統合前のメモの分かれ方やステータス・期限の元の値は戻りません。よろしいですか?')">1つにまとめる</button>
+    onclick="return confirm('チェックした案件を1つにまとめます。いちばん古いメールのある案件が残り、タグは合算、メモは連結され、ラベルは重ならないものが並びます。後から案件画面で分けることはできますが、統合の取り消しにはなりません。分けた先にもメモ全体と新着マークがコピーされ、統合前のメモの分かれ方やステータス・期限の元の値は戻りません。よろしいですか?')">1つにまとめる</button>
   </div>
   <div class="filters">
    <span>タグ:</span>
@@ -14640,7 +15240,7 @@ window.addEventListener('beforeunload', function(event){{
     onclick="return confirm('チェックした案件から指定したタグを外しますか?')">外す</button>
    <span class="small">自動タグ付けの条件は<a href="/tags">タグ画面</a>で設定できます。</span>
   </div>
- </div>
+ </details>
 {top_tags_html}
 <div class="table-wrap"><table class="cases"><tr><th><input type="checkbox" aria-label="このページの案件をすべて選択" onclick="document.querySelectorAll('input[name=case_id]').forEach(c=>c.checked=this.checked)"></th><th class="col-title">案件</th>{header_cells}</tr>
 {''.join(rows) if rows else f'<tr><td colspan="{colspan}">案件がありません。メールソースを追加してスキャンしてください。</td></tr>'}
@@ -15187,7 +15787,7 @@ function renderTagMenuList(){{
       if (!holder.classList.contains('open')) {{
         holder._tagGroupOpenTimer = setTimeout(function(){{
           if (holder.isConnected) openMenuGroup(holder);
-        }}, 180);
+        }}, 500);
       }}
     }});
     holder.addEventListener('pointerleave', function(event){{
@@ -15200,7 +15800,7 @@ function renderTagMenuList(){{
             && !holder.contains(document.activeElement)) {{
           closeMenuGroup(holder);
         }}
-      }}, 250);
+      }}, 500);
     }});
     toggle.addEventListener('focus', function(){{
       openMenuGroup(holder);
@@ -15720,6 +16320,7 @@ pollScan();
             shown_due = override.get(
                 "due_date", case["due_date"] or "")
             shown_memo = override.get("memo", case["memo"])
+            shown_label = override.get("label", case["label"])
             shown_tags_new = override.get("tags_new", "")
             status_options = status_options_html(
                 store.status_labels(), shown_status)
@@ -15802,6 +16403,7 @@ pollScan();
                     f"<li>優先度: {esc(display_priority(cur.get('priority', '')))}</li>"
                     f"<li>期限: {esc(cur.get('due_date') or 'なし')}</li>"
                     f"<li>タグ: {esc(cur.get('tags') or 'なし')}</li>"
+                    f"<li>ラベル: {esc(cur.get('label') or 'なし')}</li>"
                     f"<li>メモ: {esc(cur.get('memo') or 'なし')}</li>"
                     "</ul>"
                     "このまま保存すると現在の保存内容を"
@@ -15819,6 +16421,7 @@ pollScan();
   <label>期限 <input type="date" name="due_date" value="{esc(shown_due)}"></label>
   <div style="margin-top:8px">タグ: {tag_checks}</div>
   {tag_memo_html}
+  <div style='margin:8px 0'><label>ラベル <input name="label" size="40" maxlength="100" value="{esc(shown_label)}" placeholder="一覧で案件名とタグの後ろに枠付きで表示"></label></div>
   <div style='margin:8px 0'>メモ<br>{case_memo_html}</div>
   <button type="submit">保存</button>
   <span class="small" id="case-dirty-note" hidden>未保存の変更があります</span>
@@ -15840,8 +16443,14 @@ pollScan();
   </select></label>
   <button type="submit" class="sub">表示を保存</button>
  </form>
+ <form method="post" action="/case/{case_id}/save-attachments" style="margin-top:8px">
+  <input type="hidden" name="csrf" value="{app.csrf}">
+  <label>保存先ディレクトリ <input name="directory" size="50" value="{esc(store.get_setting('attachment_save_dir', ''))}" placeholder="例: C:\\Users\\名前\\Downloads\\案件添付"></label>
+  <button type="submit" class="sub">すべての添付ファイルを保存</button>
+  <span class="small">この案件の全メールの添付 {fmt_num(store.case_attachment_count(case_id))} 件を保存します。表示中のメールだけではありません。保存先がなければ作ります。同名ファイルは上書きせず、名前の後ろに (1)、(2) を付けます。原本が見つからない添付は飛ばして、終わったときに知らせます。このPCから開いているときだけ使えます。</span>
+ </form>
  <form method="post" action="/case/{case_id}/split" style="margin-top:8px"
-  onsubmit="return confirm('In-Reply-ToやReferencesで辿れないメールを別の案件に分けます。分けた先にもステータス・優先度・期限・タグ・メモ・新着マークがコピーされます。統合の取り消しにはならず、連結されたメモは両方に残ります。よろしいですか?')">
+  onsubmit="return confirm('In-Reply-ToやReferencesで辿れないメールを別の案件に分けます。分けた先にもステータス・優先度・期限・タグ・ラベル・メモ・新着マークがコピーされます。統合の取り消しにはならず、連結されたメモは両方に残ります。よろしいですか?')">
   <input type="hidden" name="csrf" value="{app.csrf}">
   <button type="submit" class="sub">辿れないメールを分ける</button>
  </form>
@@ -16409,7 +17018,7 @@ pollScan();
                 f"{' selected' if preserved.get('type') == key else ''}>"
                 f"{label}</option>"
                 for key, label in SOURCE_TYPES.items())
-            scan_message = app.scan_state["message"]
+            scan_message = app.take_finished_message("scan_state")
             scan_note = (
                 f"<div class='card' id='scan-note'"
                 f"{'' if scan_message else ' style=display:none'}>"
@@ -16465,7 +17074,7 @@ pollScan();
             bg_status = store.background_status()
             bg_note = (f"<div class='card' id='bg-note'>背景処理: "
                        f"{esc(bg_status['message'])}</div>")
-            maint_message = app.maint_state["message"]
+            maint_message = app.take_finished_message("maint_state")
             if app.maint_state["running"]:
                 maint_message += ("(経過 "
                                   + app.maint_state["elapsed_text"] + ")")
@@ -16820,7 +17429,7 @@ CIDR表記(例: 192.168.1.0/24)も使えます。IPv6アドレスも登録でき
             r"|/cases/clear-new-by-period")
 
         def bulk_note_html(self) -> str:
-            message = app.bulk_state["message"]
+            message = app.take_finished_message("bulk_state")
             return (f"<div class='card' id='bulk-note'"
                     f"{'' if message else ' style=display:none'}>"
                     f"{esc(message)}</div>")
@@ -17097,6 +17706,7 @@ pollBulk();
                     "priority": form.get("priority", ""),
                     "due_date": form.get("due_date", ""),
                     "memo": form.get("memo", ""),
+                    "label": form.get("label", ""),
                     "tags": multi.get("tag_check", []),
                     "tags_new": form.get("tags_new", ""),
                 }
@@ -17107,7 +17717,7 @@ pollBulk();
                         form.get("due_date", ""),
                         form.get("memo", ""), tags_value,
                         expected_token=form.get("edit_token")
-                        or None)
+                        or None, label=form.get("label", ""))
                 except ConflictError as exc:
                     self.view_case(
                         case_id, {}, override=override,
@@ -17120,6 +17730,51 @@ pollBulk();
                     return
                 self.redirect(f"/case/{case_id}?msg="
                               + urllib.parse.quote("保存しました"))
+            elif re.fullmatch(r"/case/\d+/save-attachments", path):
+                case_id = int(path.split("/")[2])
+                if store.get_case(case_id) is None:
+                    self.redirect("/?msg=" + urllib.parse.quote(
+                        "対象の案件が見つかりません"))
+                    return
+                if not self.is_loopback_client():
+                    self.redirect(
+                        f"/case/{case_id}?msg="
+                        + urllib.parse.quote(
+                            "添付ファイルの保存は、このPCから"
+                            "開いているときだけできます"))
+                    return
+                directory = form.get("directory", "").strip()
+                result = {}
+                def work(progress):
+                    result.update(store.save_case_attachments(
+                        case_id, directory, progress=progress))
+                    return "添付ファイルの保存が終わりました"
+                try:
+                    self.run_bulk("添付ファイルの保存", work)
+                except ValueError as exc:
+                    self.redirect(
+                        f"/case/{case_id}?msg="
+                        + urllib.parse.quote(
+                            f"保存できませんでした: {exc}"))
+                    return
+                store.set_setting(
+                    "attachment_save_dir", result["directory"])
+                message = (
+                    f"添付ファイルを {fmt_num(len(result['saved']))} 件"
+                    f"保存しました: {result['directory']}")
+                if result["skipped"]:
+                    names = "、".join(result["skipped"][:10])
+                    if len(result["skipped"]) > 10:
+                        names += " ほか"
+                    message += (
+                        f"。原本が見つからないなどして "
+                        f"{fmt_num(len(result['skipped']))} 件を"
+                        f"飛ばしました: {names}")
+                if not result["total"]:
+                    message = "この案件に添付ファイルはありません"
+                self.redirect(
+                    f"/case/{case_id}?msg="
+                    + urllib.parse.quote(message))
             elif path == "/settings/auto-quick-scan":
                 try:
                     minutes = int(form.get("minutes") or "")
@@ -17908,13 +18563,17 @@ pollBulk();
                 else:
                     colors = {}
                     for index, status in enumerate(STATUSES):
+                        direct = form.get(
+                            f"status_color_text_{index}", "").strip()
                         color = valid_status_color(
-                            form.get(f"status_color_{index}", ""))
+                            direct or form.get(
+                                f"status_color_{index}", ""))
                         if color is None:
                             self.redirect(
                                 "/?msg=" + urllib.parse.quote(
                                     f"{status}の背景色が不正です。"
-                                    "保存していません"))
+                                    "色名か #rrggbb などで指定して"
+                                    "ください。保存していません"))
                             return
                         colors[status] = color
                     store.set_setting(
