@@ -7036,5 +7036,424 @@ class V0928Test(unittest.TestCase):
             self.store.get_tag_group_memo(group), "メモ")
 
 
+class V0932Test(unittest.TestCase):
+    """Case labels, filtered-first search, folding cards,
+    direct status colors, hover delay, scrollbars,
+    one-time completion notes, save-all-attachments."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = mcm.Store(self.root / "data")
+        inbox = self.root / "mail" / "inbox"
+        inbox.mkdir(parents=True)
+        self.inbox = inbox
+        (inbox / "1").write_bytes(make_mail(
+            "v32a@example.jp", "請求書の件", "共通の本文です",
+            date="Wed, 10 Dec 2025 10:00:00 +0900"))
+        (inbox / "2").write_bytes(make_mail(
+            "v32b@example.jp", "別の請求書", "共通の本文です",
+            date="Thu, 11 Dec 2025 10:00:00 +0900"))
+        self.source = self.store.get_source(
+            self.store.add_source(
+                "mail", "sylpheed", str(self.root / "mail")))
+        self.store.scan_source(self.source)
+        self.cases = {c["title"]: c
+                      for c in self.store.list_cases()}
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def start_server(self):
+        app = mcm.App(self.store)
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0), mcm.make_handler(app))
+        threading.Thread(target=server.serve_forever,
+                         daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        return app, server.server_address[1]
+
+    def request(self, port, method, path, form=None):
+        body = (urllib.parse.urlencode(form)
+                if isinstance(form, (dict, list)) else form)
+        headers = {}
+        if body is not None:
+            headers["Content-Type"] = \
+                "application/x-www-form-urlencoded"
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", port, timeout=10)
+        try:
+            conn.request(method, path, body=body,
+                         headers=headers)
+            response = conn.getresponse()
+            return (response.status,
+                    response.read().decode("utf-8", "replace"))
+        finally:
+            conn.close()
+
+    def test_case_label_lifecycle(self):
+        case_id = int(self.cases["請求書の件"]["id"])
+        other_id = int(self.cases["別の請求書"]["id"])
+        self.store.update_case(
+            case_id, "対応中", "中", "", "メモ", "仕事",
+            label="  要確認\n至急  ")
+        # One line, whitespace folded.
+        self.assertEqual(
+            self.store.get_case(case_id)["label"],
+            "要確認 至急")
+        # List rows carry it; the memo stays separate.
+        row = [c for c in self.store.list_cases()
+               if int(c["id"]) == case_id][0]
+        self.assertEqual(row["label"], "要確認 至急")
+        self.assertEqual(row["memo"], "メモ")
+        # Annotation backup includes it.
+        payload = self.store.annotation_payload()
+        labels = {c["title"]: c.get("label")
+                  for c in payload["cases"]}
+        self.assertEqual(labels["請求書の件"], "要確認 至急")
+        # A save without a label keeps the stored one.
+        self.store.update_case(
+            case_id, "保留", "中", "", "メモ", "仕事")
+        self.assertEqual(
+            self.store.get_case(case_id)["label"],
+            "要確認 至急")
+        # Too long is refused with nothing saved.
+        with self.assertRaises(ValueError):
+            self.store.update_case(
+                case_id, "保留", "中", "", "メモ", "仕事",
+                label="あ" * 101)
+        self.assertEqual(
+            self.store.get_case(case_id)["label"],
+            "要確認 至急")
+        # Merge lines distinct labels up; split copies it.
+        self.store.update_case(
+            other_id, "未対応", "中", "", "", "",
+            label="先方待ち")
+        merged = self.store.merge_cases([case_id, other_id])
+        self.assertEqual(
+            self.store.get_case(merged)["label"],
+            "要確認 至急 / 先方待ち")
+
+    def test_case_label_split_copies_and_migration(self):
+        # Two unthreaded mails in one case via merge, then
+        # split copies the label to the new case.
+        case_id = int(self.cases["請求書の件"]["id"])
+        other_id = int(self.cases["別の請求書"]["id"])
+        self.store.update_case(
+            case_id, "対応中", "中", "", "", "", label="重要")
+        merged = self.store.merge_cases([case_id, other_id])
+        self.store.split_case(merged)
+        labels = sorted(
+            c["label"] for c in self.store.list_cases())
+        self.assertEqual(labels, ["重要", "重要"])
+        # An older database gains the column on open.
+        self.store.conn.execute(
+            "ALTER TABLE cases DROP COLUMN label")
+        self.store.conn.execute("PRAGMA user_version = 5")
+        self.store.conn.commit()
+        self.store.close()
+        self.store = mcm.Store(self.root / "data")
+        self.assertEqual(
+            self.store.conn.execute(
+                "PRAGMA user_version").fetchone()[0],
+            mcm.SCHEMA_VERSION)
+        self.assertEqual(
+            self.store.list_cases()[0]["label"], "")
+
+    def test_label_shown_framed_and_edited_on_case_page(self):
+        case_id = int(self.cases["請求書の件"]["id"])
+        self.store.update_case(
+            case_id, "対応中", "中", "", "", "仕事",
+            label="要確認")
+        app, port = self.start_server()
+        _status, body = self.request(port, "GET", "/")
+        self.assertIn(
+            "<span class='case-label'>要確認</span>", body)
+        self.assertIn(".case-label", body)
+        _status, body = self.request(
+            port, "GET", f"/case/{case_id}")
+        self.assertIn("name=\"label\"", body)
+        self.assertIn("value=\"要確認\"", body)
+        self.assertIn("すべての添付ファイルを保存", body)
+        # Saving from the case page stores the label.
+        _status, body = self.request(
+            port, "GET", f"/case/{case_id}")
+        token = re.search(
+            r'name="expected_token" value="([^"]*)"', body)
+        form = {"csrf": app.csrf, "status": "対応中",
+                "priority": "中", "due_date": "", "memo": "",
+                "label": "差し替え", "tags_new": ""}
+        if token:
+            form["expected_token"] = token.group(1)
+        status, _body = self.request(
+            port, "POST", f"/case/{case_id}/update", form=form)
+        self.assertEqual(status, 303)
+        self.assertEqual(
+            self.store.get_case(case_id)["label"], "差し替え")
+        # Advanced search results show it framed too.
+        rows = self.store.search_cases({"subject": "請求書"})
+        self.assertTrue(any(
+            r.get("label") == "差し替え" for r in rows))
+
+    def test_filtered_first_search_same_results(self):
+        case_id = int(self.cases["請求書の件"]["id"])
+        other_id = int(self.cases["別の請求書"]["id"])
+        self.store.update_case(
+            case_id, "保留", "中", "", "", "希少")
+        self.store.update_case(
+            other_id, "完了", "中", "", "", "")
+        # Top search: common term, narrow status/tag.
+        self.assertEqual(
+            [int(c["id"]) for c in self.store.list_cases(
+                query="請求書", status="保留")], [case_id])
+        self.assertEqual(
+            [int(c["id"]) for c in self.store.list_cases(
+                query="請求書", tag="希少")], [case_id])
+        self.assertEqual(
+            self.store.list_cases(
+                query="請求書", status="対応中"), [])
+        # Advanced: folder, exclude, OR, 2-char, date,
+        # tag, status combinations keep their meaning.
+        meta = {}
+        rows = self.store.search_cases(
+            {"folder": "inbox", "status": "保留"}, meta=meta)
+        self.assertEqual([r["id"] for r in rows], [case_id])
+        self.assertTrue(meta.get("direct_filtered"))
+        rows = self.store.search_cases(
+            {"subject": "請求書", "subject_match": "exclude",
+             "status": "保留"})
+        self.assertEqual(rows, [])
+        rows = self.store.search_cases(
+            {"subject": "請求", "tag": "希少"})
+        self.assertEqual([r["id"] for r in rows], [case_id])
+        rows = self.store.search_cases(
+            {"subject": "請求書", "body": "共通",
+             "joiner": "OR", "status": "完了"})
+        self.assertEqual([r["id"] for r in rows], [other_id])
+        rows = self.store.search_cases(
+            {"date_from": "2025-12-10",
+             "date_to": "2025-12-10"})
+        self.assertEqual([r["id"] for r in rows], [case_id])
+        rows = self.store.search_cases(
+            {"subject": "請求書",
+             "date_from": "2025-12-11",
+             "date_to": "2025-12-11"})
+        self.assertEqual([r["id"] for r in rows], [other_id])
+        # Light form, as condition bulk operations use.
+        rows = self.store.search_cases(
+            {"folder": "inbox", "status": "保留"}, light=True)
+        self.assertEqual([r["id"] for r in rows], [case_id])
+        # Folder that matches nothing, and negated folder.
+        self.assertEqual(self.store.search_cases(
+            {"folder": "存在しない", "status": "保留"}), [])
+        rows = self.store.search_cases(
+            {"folder": "存在しない",
+             "folder_match": "exclude", "status": "保留"})
+        self.assertEqual([r["id"] for r in rows], [case_id])
+
+    def test_folding_cards_and_checked_ops(self):
+        _app, port = self.start_server()
+        _status, body = self.request(port, "GET", "/")
+        self.assertIn('class="fold-cards"', body)
+        self.assertIn('class="card fold-card"', body)
+        self.assertIn('class="card checked-ops"', body)
+        self.assertIn("チェックした案件への操作", body)
+        self.assertIn(".fold-cards>details.fold-card[open]",
+                      body)
+        # Horizontal scrollbar is always offered on the
+        # table wrapper, and the cases table keeps a
+        # minimum width so a narrow window scrolls.
+        self.assertIn("overflow-x:scroll", body)
+        self.assertIn("table.cases{min-width:960px}", body)
+        # Tag hover open/close wait half a second.
+        self.assertIn("}, 500);", body)
+        self.assertNotIn("}, 180);", body)
+        self.assertNotIn("}, 250);", body)
+
+    def test_status_color_direct_input(self):
+        self.assertEqual(mcm.valid_status_color("teal"),
+                         "#008080")
+        self.assertEqual(mcm.valid_status_color("#abc"),
+                         "#aabbcc")
+        self.assertEqual(
+            mcm.valid_status_color("rgb(1, 2, 3)"), "#010203")
+        self.assertIsNone(mcm.valid_status_color("rgb(999,0,0)"))
+        self.assertIsNone(mcm.valid_status_color("red;evil"))
+        app, port = self.start_server()
+        _status, body = self.request(port, "GET", "/")
+        self.assertIn("name='status_color_text_1'", body)
+        form = {"csrf": app.csrf}
+        for index in range(len(mcm.STATUSES)):
+            form[f"status_color_{index}"] = "#aabbcc"
+            form[f"status_color_text_{index}"] = ""
+        form["status_color_text_1"] = "teal"
+        form["status_color_text_3"] = "#123"
+        status, _body = self.request(
+            port, "POST", "/settings/status-colors", form=form)
+        self.assertEqual(status, 303)
+        _status, body = self.request(port, "GET", "/")
+        self.assertIn("--status-1-bg:#008080", body)
+        self.assertIn("--status-3-bg:#112233", body)
+        # A bad direct value is refused, nothing saved.
+        form["status_color_text_1"] = "not-a-color"
+        self.request(
+            port, "POST", "/settings/status-colors", form=form)
+        _status, body = self.request(port, "GET", "/")
+        self.assertIn("--status-1-bg:#008080", body)
+
+    def test_completion_notes_shown_once(self):
+        app, port = self.start_server()
+        app.bulk_state["message"] = "タグ一括変更が終わりました"
+        app.scan_state["message"] = "スキャン完了"
+        _status, body = self.request(port, "GET", "/")
+        self.assertIn("タグ一括変更が終わりました", body)
+        self.assertIn("スキャン完了", body)
+        _status, body = self.request(port, "GET", "/")
+        self.assertNotIn("タグ一括変更が終わりました", body)
+        self.assertNotIn("スキャン完了", body)
+        _status, body = self.request(port, "GET", "/sources")
+        self.assertNotIn("スキャン完了", body)
+        # A running operation keeps its progress note.
+        app.scan_state["running"] = True
+        app.scan_state["message"] = "スキャン中"
+        _status, body = self.request(port, "GET", "/")
+        self.assertIn("スキャン中", body)
+        _status, body = self.request(port, "GET", "/")
+        self.assertIn("スキャン中", body)
+        app.scan_state["running"] = False
+        # The msg parameter is stripped from the address
+        # bar and does not ride along on pager links.
+        _status, body = self.request(
+            port, "GET", "/?msg=" + urllib.parse.quote("済み"))
+        self.assertIn("url.searchParams.delete('msg')", body)
+
+    def _attachment_mail(self, message_id, subject, files,
+                         references=None):
+        boundary = "B32"
+        lines = [
+            "From: Sender <sender@example.jp>",
+            "To: me@example.jp",
+            f"Subject: {subject}",
+            "Date: Wed, 10 Dec 2025 10:00:00 +0900",
+            f"Message-ID: <{message_id}>",
+        ]
+        if references:
+            lines.append(
+                "References: "
+                + " ".join(f"<{r}>" for r in references))
+            lines.append(f"In-Reply-To: <{references[-1]}>")
+        lines += [
+            f'Content-Type: multipart/mixed; boundary="{boundary}"',
+            "",
+            f"--{boundary}",
+            "Content-Type: text/plain; charset=utf-8",
+            "",
+            "本文です",
+        ]
+        for name, data in files:
+            encoded = urllib.parse.quote(name)
+            lines += [
+                f"--{boundary}",
+                "Content-Type: application/octet-stream; "
+                f"name*=UTF-8''{encoded}",
+                "Content-Transfer-Encoding: base64",
+                "Content-Disposition: attachment; "
+                f"filename*=UTF-8''{encoded}",
+                "",
+                base64.b64encode(data).decode(),
+            ]
+        lines += [f"--{boundary}--", ""]
+        return ("\r\n".join(lines)).encode("utf-8")
+
+    def test_save_all_attachments(self):
+        (self.inbox / "3").write_bytes(self._attachment_mail(
+            "v32c@example.jp", "添付の件",
+            [("資料.txt", "一つ目".encode()),
+             ("../evil.txt", b"evil")]))
+        (self.inbox / "4").write_bytes(self._attachment_mail(
+            "v32d@example.jp", "Re: 添付の件",
+            [("資料.txt", "二つ目".encode())],
+            references=["v32c@example.jp"]))
+        self.store.scan_source(
+            self.store.get_source(self.source.id))
+        case = [c for c in self.store.list_cases()
+                if c["title"] == "添付の件"][0]
+        case_id = int(case["id"])
+        self.assertEqual(
+            self.store.case_attachment_count(case_id), 3)
+        dest = self.root / "saved" / "sub"
+        dest.mkdir(parents=True)
+        (dest / "資料.txt").write_text(
+            "既存", encoding="utf-8")
+        result = self.store.save_case_attachments(
+            case_id, str(dest))
+        self.assertEqual(result["total"], 3)
+        self.assertEqual(result["skipped"], [])
+        # Existing file untouched, same names numbered,
+        # a path in the name cannot escape the directory.
+        self.assertEqual(
+            (dest / "資料.txt").read_text(encoding="utf-8"),
+            "既存")
+        self.assertTrue((dest / "資料 (1).txt").exists())
+        self.assertTrue((dest / "資料 (2).txt").exists())
+        self.assertTrue((dest / "evil.txt").exists())
+        self.assertFalse((self.root / "saved" / "evil.txt")
+                         .exists())
+        bodies = {
+            (dest / name).read_bytes()
+            for name in ("資料 (1).txt", "資料 (2).txt")}
+        self.assertEqual(
+            bodies, {"一つ目".encode(), "二つ目".encode()})
+        # A missing directory is created; a file as the
+        # destination and an empty destination are refused.
+        fresh = self.root / "fresh" / "deep"
+        result = self.store.save_case_attachments(
+            case_id, str(fresh))
+        self.assertEqual(len(result["saved"]), 3)
+        with self.assertRaises(ValueError):
+            self.store.save_case_attachments(
+                case_id, str(dest / "資料.txt"))
+        with self.assertRaises(ValueError):
+            self.store.save_case_attachments(case_id, "  ")
+        # Original gone: skipped and reported, rest saved.
+        (self.inbox / "3").unlink()
+        self.store.scan_source(
+            self.store.get_source(self.source.id))
+        dest2 = self.root / "saved2"
+        result = self.store.save_case_attachments(
+            case_id, str(dest2))
+        self.assertEqual(len(result["saved"]), 1)
+        self.assertEqual(len(result["skipped"]), 2)
+        # Through the case page form, and the directory is
+        # remembered for the next time.
+        app, port = self.start_server()
+        dest3 = self.root / "saved3"
+        status, _body = self.request(
+            port, "POST", f"/case/{case_id}/save-attachments",
+            form={"csrf": app.csrf, "directory": str(dest3)})
+        self.assertEqual(status, 303)
+        self.assertTrue((dest3 / "資料.txt").exists())
+        _status, body = self.request(
+            port, "GET", f"/case/{case_id}")
+        self.assertIn(str(dest3), body)
+
+    def test_sanitize_attachment_filename(self):
+        self.assertEqual(
+            mcm.sanitize_attachment_filename(
+                "..\\..\\evil.txt", "attachment-1"), "evil.txt")
+        self.assertEqual(
+            mcm.sanitize_attachment_filename(
+                "CON.txt", "attachment-1"), "_CON.txt")
+        self.assertEqual(
+            mcm.sanitize_attachment_filename(
+                "bad:name?.txt", "attachment-1"),
+            "bad_name_.txt")
+        self.assertEqual(
+            mcm.sanitize_attachment_filename(
+                "...", "attachment-1"), "attachment-1")
+
+
 if __name__ == "__main__":
     unittest.main()
