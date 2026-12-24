@@ -61,7 +61,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.32"
+VERSION = "0.9.33"
 # Database schema version, recorded in PRAGMA user_version.
 # Bump when a release changes the schema in a way older
 # releases cannot safely read; a database newer than this is
@@ -2993,6 +2993,153 @@ def unique_attachment_path(directory: Path, name: str) -> Path:
         if not candidate.exists():
             return candidate
     raise ValueError(f"同名ファイルが多すぎます: {name}")
+
+
+# One folder dialog at a time: a double click, or two tabs,
+# must not stack dialogs on the PC screen.  The second request
+# is refused with a message instead of opening another one.
+_directory_dialog_lock = threading.Lock()
+
+
+def choose_directory_dialog(initial_dir: str = "") -> str | None:
+    """Open the OS folder picker on the PC running this app.
+
+    Returns the chosen directory, or None when the user
+    cancels.  Raises ValueError when no dialog can be shown
+    (not Windows, a dialog already open, or the shell call
+    failing), so the caller can say so instead of silently
+    doing nothing.
+
+    The browser cannot hand the server an absolute folder
+    path, and the bundled embeddable Python has no tkinter,
+    so on Windows the shell folder browser is called through
+    ctypes, the same way the tray icon already talks to
+    Win32.  The dialog therefore appears on this PC, not on
+    the device showing the page; callers keep the operation
+    loopback-only so an allowed device cannot pop a dialog
+    (or write files) on the PC from elsewhere.
+    """
+    if sys.platform != "win32":
+        raise ValueError(
+            "この環境ではフォルダ選択ダイアログを開けません。"
+            "保存先を直接入力してください")
+    if not _directory_dialog_lock.acquire(blocking=False):
+        raise ValueError(
+            "保存先を選ぶダイアログがすでに開いています。"
+            "そちらで選ぶか、キャンセルしてください")
+    try:
+        return _choose_directory_dialog_windows(initial_dir)
+    finally:
+        _directory_dialog_lock.release()
+
+
+def _choose_directory_dialog_windows(initial_dir: str) -> str | None:
+    import ctypes
+    from ctypes import wintypes
+
+    shell32 = ctypes.windll.shell32
+    ole32 = ctypes.windll.ole32
+    user32 = ctypes.windll.user32
+
+    BIF_RETURNONLYFSDIRS = 0x0001
+    BIF_NEWDIALOGSTYLE = 0x0040
+    BFFM_INITIALIZED = 1
+    BFFM_SETSELECTIONW = 0x0400 + 103
+    RPC_E_CHANGED_MODE = -2147417850
+
+    class BROWSEINFOW(ctypes.Structure):
+        _fields_ = [
+            ("hwndOwner", wintypes.HWND),
+            ("pidlRoot", ctypes.c_void_p),
+            ("pszDisplayName", wintypes.LPWSTR),
+            ("lpszTitle", wintypes.LPCWSTR),
+            ("ulFlags", wintypes.UINT),
+            ("lpfn", ctypes.c_void_p),
+            ("lParam", wintypes.LPARAM),
+            ("iImage", ctypes.c_int),
+        ]
+
+    # Explicit prototypes: without them ctypes truncates
+    # 64-bit handles and pointers to 32-bit ints.
+    shell32.SHBrowseForFolderW.restype = ctypes.c_void_p
+    shell32.SHBrowseForFolderW.argtypes = [ctypes.c_void_p]
+    shell32.SHGetPathFromIDListW.restype = wintypes.BOOL
+    shell32.SHGetPathFromIDListW.argtypes = [
+        ctypes.c_void_p, wintypes.LPWSTR]
+    ole32.OleInitialize.restype = ctypes.c_long
+    ole32.OleInitialize.argtypes = [ctypes.c_void_p]
+    ole32.OleUninitialize.argtypes = []
+    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetForegroundWindow.argtypes = []
+    user32.SendMessageW.restype = wintypes.LPARAM
+    user32.SendMessageW.argtypes = [
+        wintypes.HWND, wintypes.UINT,
+        wintypes.WPARAM, wintypes.LPARAM]
+
+    initial = str(initial_dir or "").strip()
+    initial_buffer = None
+    if initial and Path(initial).expanduser().is_dir():
+        initial_buffer = ctypes.create_unicode_buffer(
+            str(Path(initial).expanduser()))
+
+    browse_callback_type = ctypes.WINFUNCTYPE(
+        ctypes.c_int, wintypes.HWND, wintypes.UINT,
+        wintypes.LPARAM, wintypes.LPARAM)
+
+    def browse_callback(hwnd, message, _lparam, _data):
+        if message == BFFM_INITIALIZED and initial_buffer is not None:
+            user32.SendMessageW(
+                hwnd, BFFM_SETSELECTIONW, 1,
+                ctypes.cast(initial_buffer, ctypes.c_void_p).value)
+        return 0
+
+    # Kept referenced for the whole call: the shell invokes
+    # it from its own modal loop on this thread.
+    callback = browse_callback_type(browse_callback)
+    display_name = ctypes.create_unicode_buffer(260)
+    info = BROWSEINFOW()
+    # Owning the dialog to the foreground window (the
+    # browser the button was clicked in) keeps it in front
+    # of that window instead of possibly behind it.
+    info.hwndOwner = user32.GetForegroundWindow()
+    info.pszDisplayName = ctypes.cast(
+        display_name, wintypes.LPWSTR)
+    info.lpszTitle = "添付ファイルの保存先を選んでください"
+    # New dialog style gives the make-new-folder button;
+    # only real file-system folders can be chosen.
+    info.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE
+    info.lpfn = ctypes.cast(callback, ctypes.c_void_p).value
+
+    # The shell folder browser, in its new dialog style,
+    # wants OLE initialized on the calling thread.  A
+    # handler thread normally has none; if it is already in
+    # another apartment mode, proceed without balancing an
+    # initialization we did not make.
+    hr = ole32.OleInitialize(None)
+    initialized = hr >= 0
+    if not initialized and hr != RPC_E_CHANGED_MODE:
+        raise ValueError(
+            "フォルダ選択ダイアログを開けませんでした "
+            f"(初期化エラー {hr})")
+    try:
+        pidl = shell32.SHBrowseForFolderW(ctypes.byref(info))
+        if not pidl:
+            return None  # cancelled
+        try:
+            # Long paths included: the classic MAX_PATH
+            # buffer would cut a deep folder off.
+            path_buffer = ctypes.create_unicode_buffer(32768)
+            if not shell32.SHGetPathFromIDListW(
+                    pidl, path_buffer):
+                raise ValueError(
+                    "選んだフォルダの場所を取得できませんでした")
+            return path_buffer.value
+        finally:
+            ole32.CoTaskMemFree(pidl)
+    finally:
+        if initialized:
+            ole32.OleUninitialize()
 
 
 # --------------------------------------------------------------------------
@@ -9247,7 +9394,26 @@ class Store:
     def save_case_attachments(self, case_id: int,
                               directory: str,
                               progress=None) -> dict:
-        """Save every attachment of every mail in the case.
+        """Save every attachment of every mail in the case."""
+        return self._save_attachments(
+            self.case_messages(case_id), directory,
+            progress=progress)
+
+    def save_message_attachments(self, message_id: int,
+                                 directory: str,
+                                 progress=None) -> dict:
+        """Save every attachment of one mail."""
+        message = self.get_message(message_id)
+        if message is None:
+            raise ValueError(
+                "対象のメールが見つかりません。"
+                "すでに削除されている可能性があります")
+        return self._save_attachments(
+            [message], directory, progress=progress)
+
+    def _save_attachments(self, messages, directory: str,
+                          progress=None) -> dict:
+        """Save the attachments of the given mails.
 
         The directory is created when missing.  Existing
         files are never overwritten (see
@@ -9268,7 +9434,6 @@ class Store:
         except OSError as exc:
             raise ValueError(
                 f"保存先ディレクトリを作れませんでした: {exc}")
-        messages = self.case_messages(case_id)
         plan = []
         for message in messages:
             try:
@@ -16171,6 +16336,28 @@ pollScan();
             locations_by_id = store.locations_for_messages(shown_ids)
             if date_order == "desc":
                 messages = list(reversed(messages))
+
+            def attachment_save_html(action, button_label, note):
+                # The button asks the server to open the OS
+                # folder dialog on this PC and save into the
+                # chosen folder.  The folded manual form is
+                # the fallback for when no dialog can be
+                # shown; it posts a typed directory instead.
+                return f"""
+ <form method="post" action="{action}" class="save-attachments-form" style="margin-top:8px">
+  <input type="hidden" name="csrf" value="{app.csrf}">
+  <button type="submit" class="sub">{esc(button_label)}</button>
+  <span class="small">{note}</span>
+ </form>
+ <details>
+  <summary class="small">ダイアログが開けない場合は保存先を直接入力</summary>
+  <form method="post" action="{action}" style="margin-top:4px">
+   <input type="hidden" name="csrf" value="{app.csrf}">
+   <label>保存先ディレクトリ <input name="directory" size="50" placeholder="例: C:\\Users\\名前\\Downloads\\案件添付"></label>
+   <button type="submit" class="sub">入力した保存先へ保存</button>
+  </form>
+ </details>"""
+
             blocks = []
             for message in messages:
                 locations = locations_by_id.get(int(message["id"]), [])
@@ -16239,6 +16426,14 @@ pollScan();
                         else:
                             items.append(label)
                     attachment_links += "<div>添付: " + " / ".join(items) + "</div>"
+                    attachment_links += attachment_save_html(
+                        f"/message/{message['id']}/save-attachments",
+                        "このメールの添付ファイルを保存",
+                        f"このメールの添付 {fmt_num(len(attachments))} 件を"
+                        "保存します。ボタンを押すと、このPCで保存先を"
+                        "選ぶダイアログが開きます。同名ファイルは"
+                        "上書きせず、名前の後ろに (1)、(2) を付けます。"
+                        "このPCから開いているときだけ使えます。")
                 raw_link = (f" <a href='/message/{message['id']}/raw'>.emlで保存</a>"
                             if original["status"] == "matched"
                             and original["raw"] else "")
@@ -16409,6 +16604,22 @@ pollScan();
                     "このまま保存すると現在の保存内容を"
                     "上書きします。不要ならページを"
                     "再読み込みしてください。</div>")
+            last_save_dir = store.get_setting(
+                "attachment_save_dir", "")
+            case_attachment_save_html = attachment_save_html(
+                f"/case/{case_id}/save-attachments",
+                "すべての添付ファイルを保存",
+                f"この案件の全メールの添付 "
+                f"{fmt_num(store.case_attachment_count(case_id))} 件を"
+                "保存します。表示中のメールだけではありません。"
+                "ボタンを押すと、このPCで保存先を選ぶダイアログが"
+                "開きます。"
+                + (f"前回の保存先 {esc(last_save_dir)} から開きます。"
+                   if last_save_dir else "")
+                + "同名ファイルは上書きせず、名前の後ろに "
+                "(1)、(2) を付けます。原本が見つからない添付は"
+                "飛ばして、終わったときに知らせます。"
+                "このPCから開いているときだけ使えます。")
             content = f"""
 {notice}
 <div class="card">
@@ -16443,12 +16654,7 @@ pollScan();
   </select></label>
   <button type="submit" class="sub">表示を保存</button>
  </form>
- <form method="post" action="/case/{case_id}/save-attachments" style="margin-top:8px">
-  <input type="hidden" name="csrf" value="{app.csrf}">
-  <label>保存先ディレクトリ <input name="directory" size="50" value="{esc(store.get_setting('attachment_save_dir', ''))}" placeholder="例: C:\\Users\\名前\\Downloads\\案件添付"></label>
-  <button type="submit" class="sub">すべての添付ファイルを保存</button>
-  <span class="small">この案件の全メールの添付 {fmt_num(store.case_attachment_count(case_id))} 件を保存します。表示中のメールだけではありません。保存先がなければ作ります。同名ファイルは上書きせず、名前の後ろに (1)、(2) を付けます。原本が見つからない添付は飛ばして、終わったときに知らせます。このPCから開いているときだけ使えます。</span>
- </form>
+ {case_attachment_save_html}
  <form method="post" action="/case/{case_id}/split" style="margin-top:8px"
   onsubmit="return confirm('In-Reply-ToやReferencesで辿れないメールを別の案件に分けます。分けた先にもステータス・優先度・期限・タグ・ラベル・メモ・新着マークがコピーされます。統合の取り消しにはならず、連結されたメモは両方に残ります。よろしいですか?')">
   <input type="hidden" name="csrf" value="{app.csrf}">
@@ -16554,6 +16760,25 @@ pollScan();
     }});
   }});
 }})();
+</script>
+<script>
+// The save button opens the folder dialog on this PC and
+// the request waits for the choice, so say that on the
+// button instead of leaving the page looking stuck, and
+// stop a second click from queueing another dialog.
+// Registered after the unsaved-edits guard above, so a
+// cancelled confirmation leaves the button usable.
+document.querySelectorAll(
+    'form.save-attachments-form').forEach(function(saveForm){{
+  saveForm.addEventListener('submit', function(event){{
+    if (event.defaultPrevented) return;
+    const button = saveForm.querySelector('button[type=submit]');
+    if (button) {{
+      button.disabled = true;
+      button.textContent = '保存先を選んでください...';
+    }}
+  }});
+}});
 </script>"""
             self.send_html(self.page(shown_title, content), status)
 
@@ -17477,6 +17702,69 @@ pollBulk();
             app.end_bulk(message)
             return message
 
+        def save_attachments_redirect(self, case_id, form,
+                                      save, empty_message):
+            """Choose a folder, save attachments, report.
+
+            save(directory, progress) does the saving for a
+            whole case or for one mail.  A typed directory
+            (the folded fallback form) is used as given;
+            otherwise the OS folder dialog opens on this PC
+            and this request waits for the choice.  The
+            dialog and the file writing both happen on the
+            PC running the app, so an allowed device may
+            not start this: only a browser on this PC can.
+            """
+            def back(message):
+                self.redirect(
+                    f"/case/{case_id}?msg="
+                    + urllib.parse.quote(message))
+
+            if not self.is_loopback_client():
+                back("添付ファイルの保存は、このPCから"
+                     "開いているときだけできます")
+                return
+            directory = form.get("directory", "").strip()
+            if not directory:
+                try:
+                    directory = choose_directory_dialog(
+                        store.get_setting(
+                            "attachment_save_dir", ""))
+                except ValueError as exc:
+                    back(f"保存できませんでした: {exc}")
+                    return
+                if directory is None:
+                    back("添付ファイルの保存を"
+                         "キャンセルしました")
+                    return
+            result = {}
+
+            def work(progress):
+                result.update(save(directory, progress))
+                return "添付ファイルの保存が終わりました"
+
+            try:
+                self.run_bulk("添付ファイルの保存", work)
+            except ValueError as exc:
+                back(f"保存できませんでした: {exc}")
+                return
+            store.set_setting(
+                "attachment_save_dir", result["directory"])
+            message = (
+                f"添付ファイルを {fmt_num(len(result['saved']))} 件"
+                f"保存しました: {result['directory']}")
+            if result["skipped"]:
+                names = "、".join(result["skipped"][:10])
+                if len(result["skipped"]) > 10:
+                    names += " ほか"
+                message += (
+                    f"。原本が見つからないなどして "
+                    f"{fmt_num(len(result['skipped']))} 件を"
+                    f"飛ばしました: {names}")
+            if not result["total"]:
+                message = empty_message
+            back(message)
+
         def _busy_redirect(self, path: str, message: str):
             if path.startswith(("/sources", "/messages")):
                 target = "/sources"
@@ -17736,45 +18024,29 @@ pollBulk();
                     self.redirect("/?msg=" + urllib.parse.quote(
                         "対象の案件が見つかりません"))
                     return
-                if not self.is_loopback_client():
-                    self.redirect(
-                        f"/case/{case_id}?msg="
-                        + urllib.parse.quote(
-                            "添付ファイルの保存は、このPCから"
-                            "開いているときだけできます"))
+                self.save_attachments_redirect(
+                    case_id, form,
+                    lambda directory, progress:
+                        store.save_case_attachments(
+                            case_id, directory,
+                            progress=progress),
+                    "この案件に添付ファイルはありません")
+            elif re.fullmatch(
+                    r"/message/\d+/save-attachments", path):
+                message_id = int(path.split("/")[2])
+                message = store.get_message(message_id)
+                if message is None:
+                    self.redirect("/?msg=" + urllib.parse.quote(
+                        "対象のメールが見つかりません。"
+                        "すでに削除されている可能性があります"))
                     return
-                directory = form.get("directory", "").strip()
-                result = {}
-                def work(progress):
-                    result.update(store.save_case_attachments(
-                        case_id, directory, progress=progress))
-                    return "添付ファイルの保存が終わりました"
-                try:
-                    self.run_bulk("添付ファイルの保存", work)
-                except ValueError as exc:
-                    self.redirect(
-                        f"/case/{case_id}?msg="
-                        + urllib.parse.quote(
-                            f"保存できませんでした: {exc}"))
-                    return
-                store.set_setting(
-                    "attachment_save_dir", result["directory"])
-                message = (
-                    f"添付ファイルを {fmt_num(len(result['saved']))} 件"
-                    f"保存しました: {result['directory']}")
-                if result["skipped"]:
-                    names = "、".join(result["skipped"][:10])
-                    if len(result["skipped"]) > 10:
-                        names += " ほか"
-                    message += (
-                        f"。原本が見つからないなどして "
-                        f"{fmt_num(len(result['skipped']))} 件を"
-                        f"飛ばしました: {names}")
-                if not result["total"]:
-                    message = "この案件に添付ファイルはありません"
-                self.redirect(
-                    f"/case/{case_id}?msg="
-                    + urllib.parse.quote(message))
+                self.save_attachments_redirect(
+                    int(message["case_id"]), form,
+                    lambda directory, progress:
+                        store.save_message_attachments(
+                            message_id, directory,
+                            progress=progress),
+                    "このメールに添付ファイルはありません")
             elif path == "/settings/auto-quick-scan":
                 try:
                     minutes = int(form.get("minutes") or "")
