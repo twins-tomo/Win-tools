@@ -7455,5 +7455,253 @@ class V0932Test(unittest.TestCase):
                 "...", "attachment-1"), "attachment-1")
 
 
+class V0933Test(unittest.TestCase):
+    """Folder dialog for attachment saving, per-mail button.
+
+    The dialog itself is the OS one on the PC running the
+    app, so the tests stand in for it by replacing
+    choose_directory_dialog; what is checked here is the
+    flow around it: choice saves, cancel saves nothing,
+    a dialog that cannot open is reported, and the
+    per-mail button saves only that mail's attachments.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = mcm.Store(self.root / "data")
+        inbox = self.root / "mail" / "inbox"
+        inbox.mkdir(parents=True)
+        self.inbox = inbox
+        (inbox / "1").write_bytes(self._attachment_mail(
+            "v33a@example.jp", "添付の件",
+            [("一通目.txt", "一つ目".encode())]))
+        (inbox / "2").write_bytes(self._attachment_mail(
+            "v33b@example.jp", "Re: 添付の件",
+            [("二通目.txt", "二つ目".encode()),
+             ("二通目の二つ目.txt", "三つ目".encode())],
+            references=["v33a@example.jp"]))
+        source = self.store.get_source(
+            self.store.add_source(
+                "mail", "sylpheed", str(self.root / "mail")))
+        self.store.scan_source(source)
+        case = [c for c in self.store.list_cases()
+                if c["title"] == "添付の件"][0]
+        self.case_id = int(case["id"])
+        self.messages = self.store.case_messages(self.case_id)
+        self.assertEqual(len(self.messages), 2)
+        self.dialog_calls = []
+        self.original_dialog = mcm.choose_directory_dialog
+        self.addCleanup(
+            setattr, mcm, "choose_directory_dialog",
+            self.original_dialog)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _attachment_mail(self, message_id, subject, files,
+                         references=None):
+        boundary = "B33"
+        lines = [
+            "From: Sender <sender@example.jp>",
+            "To: me@example.jp",
+            f"Subject: {subject}",
+            "Date: Wed, 10 Dec 2025 10:00:00 +0900",
+            f"Message-ID: <{message_id}>",
+        ]
+        if references:
+            lines.append(
+                "References: "
+                + " ".join(f"<{r}>" for r in references))
+            lines.append(f"In-Reply-To: <{references[-1]}>")
+        lines += [
+            f'Content-Type: multipart/mixed; boundary="{boundary}"',
+            "",
+            f"--{boundary}",
+            "Content-Type: text/plain; charset=utf-8",
+            "",
+            "本文です",
+        ]
+        for name, data in files:
+            encoded = urllib.parse.quote(name)
+            lines += [
+                f"--{boundary}",
+                "Content-Type: application/octet-stream; "
+                f"name*=UTF-8''{encoded}",
+                "Content-Transfer-Encoding: base64",
+                "Content-Disposition: attachment; "
+                f"filename*=UTF-8''{encoded}",
+                "",
+                base64.b64encode(data).decode(),
+            ]
+        lines += [f"--{boundary}--", ""]
+        return ("\r\n".join(lines)).encode("utf-8")
+
+    def start_server(self):
+        app = mcm.App(self.store)
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0), mcm.make_handler(app))
+        threading.Thread(target=server.serve_forever,
+                         daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        return app, server.server_address[1]
+
+    def request(self, port, method, path, form=None):
+        body = (urllib.parse.urlencode(form)
+                if isinstance(form, (dict, list)) else form)
+        headers = {}
+        if body is not None:
+            headers["Content-Type"] = \
+                "application/x-www-form-urlencoded"
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", port, timeout=10)
+        try:
+            conn.request(method, path, body=body,
+                         headers=headers)
+            response = conn.getresponse()
+            return (response.status,
+                    response.read().decode("utf-8", "replace"),
+                    response.getheader("Location") or "")
+        finally:
+            conn.close()
+
+    def fake_dialog(self, answer):
+        def choose(initial_dir=""):
+            self.dialog_calls.append(initial_dir)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        mcm.choose_directory_dialog = choose
+
+    def test_dialog_choice_saves_case_attachments(self):
+        previous = self.root / "previous"
+        previous.mkdir()
+        self.store.set_setting(
+            "attachment_save_dir", str(previous))
+        dest = self.root / "chosen"
+        self.fake_dialog(str(dest))
+        app, port = self.start_server()
+        # The case page offers the dialog button for the
+        # whole case and one per mail, plus the folded
+        # manual fallback.
+        _status, body, _loc = self.request(
+            port, "GET", f"/case/{self.case_id}")
+        self.assertIn("すべての添付ファイルを保存", body)
+        self.assertEqual(
+            body.count("このメールの添付ファイルを保存"), 2)
+        self.assertIn(
+            "ダイアログが開けない場合は保存先を直接入力", body)
+        self.assertIn(str(previous), body)
+        status, _body, location = self.request(
+            port, "POST",
+            f"/case/{self.case_id}/save-attachments",
+            form={"csrf": app.csrf})
+        self.assertEqual(status, 303)
+        # The dialog opened at the previous directory, all
+        # three attachments landed in the chosen one, and
+        # the choice is remembered for next time.
+        self.assertEqual(self.dialog_calls, [str(previous)])
+        self.assertEqual(
+            sorted(p.name for p in dest.iterdir()),
+            ["一通目.txt", "二通目.txt", "二通目の二つ目.txt"])
+        self.assertEqual(
+            self.store.get_setting("attachment_save_dir", ""),
+            str(dest))
+        self.assertIn(
+            urllib.parse.quote("添付ファイルを 3 件保存しました"),
+            location)
+
+    def test_dialog_cancel_and_failure_save_nothing(self):
+        self.store.set_setting(
+            "attachment_save_dir", str(self.root / "keep"))
+        app, port = self.start_server()
+        self.fake_dialog(None)
+        status, _body, location = self.request(
+            port, "POST",
+            f"/case/{self.case_id}/save-attachments",
+            form={"csrf": app.csrf})
+        self.assertEqual(status, 303)
+        self.assertIn(
+            urllib.parse.quote(
+                "添付ファイルの保存をキャンセルしました"),
+            location)
+        self.assertEqual(
+            self.store.get_setting("attachment_save_dir", ""),
+            str(self.root / "keep"))
+        # A dialog that cannot open is reported, not
+        # silently ignored, and still saves nothing.
+        self.fake_dialog(ValueError(
+            "この環境ではフォルダ選択ダイアログを開けません。"
+            "保存先を直接入力してください"))
+        status, _body, location = self.request(
+            port, "POST",
+            f"/case/{self.case_id}/save-attachments",
+            form={"csrf": app.csrf})
+        self.assertEqual(status, 303)
+        self.assertIn(
+            urllib.parse.quote("保存できませんでした"), location)
+        self.assertIn(
+            urllib.parse.quote("直接入力してください"), location)
+        self.assertEqual(
+            self.store.get_setting("attachment_save_dir", ""),
+            str(self.root / "keep"))
+
+    def test_per_message_button_saves_only_that_mail(self):
+        second_id = int(self.messages[1]["id"])
+        dest = self.root / "one-mail"
+        self.fake_dialog(str(dest))
+        app, port = self.start_server()
+        status, _body, location = self.request(
+            port, "POST",
+            f"/message/{second_id}/save-attachments",
+            form={"csrf": app.csrf})
+        self.assertEqual(status, 303)
+        self.assertEqual(
+            sorted(p.name for p in dest.iterdir()),
+            ["二通目.txt", "二通目の二つ目.txt"])
+        self.assertIn(
+            urllib.parse.quote("添付ファイルを 2 件保存しました"),
+            location)
+        # The typed-directory fallback works per mail too,
+        # without opening the dialog.
+        self.dialog_calls.clear()
+        manual = self.root / "manual"
+        first_id = int(self.messages[0]["id"])
+        status, _body, _loc = self.request(
+            port, "POST",
+            f"/message/{first_id}/save-attachments",
+            form={"csrf": app.csrf, "directory": str(manual)})
+        self.assertEqual(status, 303)
+        self.assertEqual(self.dialog_calls, [])
+        self.assertEqual(
+            [p.name for p in manual.iterdir()], ["一通目.txt"])
+        # An unknown mail is refused with a message.
+        status, _body, location = self.request(
+            port, "POST", "/message/999999/save-attachments",
+            form={"csrf": app.csrf})
+        self.assertEqual(status, 303)
+        self.assertIn(
+            urllib.parse.quote("対象のメールが見つかりません"),
+            location)
+        # Store level: one mail only, unknown mail refused.
+        direct = self.root / "direct"
+        result = self.store.save_message_attachments(
+            second_id, str(direct))
+        self.assertEqual(result["total"], 2)
+        self.assertEqual(len(result["saved"]), 2)
+        with self.assertRaises(ValueError):
+            self.store.save_message_attachments(
+                999999, str(direct))
+
+    def test_dialog_unavailable_off_windows(self):
+        if sys.platform == "win32":
+            self.skipTest("Windowsでは実際のダイアログが開く")
+        with self.assertRaises(ValueError) as caught:
+            self.original_dialog(str(self.root))
+        self.assertIn("直接入力", str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
