@@ -17,7 +17,7 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("Title Database")]
 [assembly: AssemblyCompany("Win-tools")]
 [assembly: AssemblyDescription("Episode and title lists in SQLite, with import, search and display.")]
-[assembly: AssemblyVersion("0.6.0.0")]
+[assembly: AssemblyVersion("0.7.0.0")]
 [assembly: AssemblyFileVersion("0.6.0.0")]
 
 namespace TitleDatabaseApp
@@ -468,6 +468,7 @@ namespace TitleDatabaseApp
         public string TableName;
         public List<string> Columns;
         public string EditedAt = "";
+        public string Uuid = "";
     }
 
     internal sealed class ImportData
@@ -619,7 +620,6 @@ namespace TitleDatabaseApp
                 if (name.Length == 0) name = "項目" + (i + 1).ToString(CultureInfo.InvariantCulture);
                 if (string.Equals(name, "_edited_at", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(name, "_deleted", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(name, "_uuid", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(name, "rowid", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(name, "oid", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(name, "_rowid_", StringComparison.OrdinalIgnoreCase))
@@ -726,6 +726,9 @@ namespace TitleDatabaseApp
         private CheckBox selectModeCheck;
         private TreeNode lastCheckedNode;
         private List<string> displayedColumns = new List<string>();
+        private string linkParentUuid; // filter: _parent_uuid equals this
+        private string linkParentLabel;
+        private Button clearLinkButton;
         private System.Windows.Forms.Timer searchTimer;
 
         private DatabaseInfo current;
@@ -782,6 +785,8 @@ namespace TitleDatabaseApp
             toolbar.Controls.Add(MakeButton("貼り付けて取り込む", delegate { ImportFromPaste(); }));
             toolbar.Controls.Add(MakeButton("フォルダごと取り込む", delegate { ImportFolder(); }));
             toolbar.Controls.Add(MakeButton("新規データベース", delegate { CreateDatabase(); }));
+            toolbar.Controls.Add(MakeButton("アルバムDBを作る",
+                delegate { CreateAlbumDatabases(); }));
             addRowButton = MakeButton("行を追加", delegate { AddRow(); });
             editRowButton = MakeButton("行を編集", delegate { EditRow(); });
             deleteRowButton = MakeButton("行を削除", delegate { DeleteRow(); });
@@ -957,6 +962,14 @@ namespace TitleDatabaseApp
             showEditedCheck.Margin = new Padding(8, 7, 3, 3);
             showEditedCheck.CheckedChanged += delegate { SearchAndDisplay(); };
             searchPanel.Controls.Add(showEditedCheck);
+            clearLinkButton = MakeButton("絞り込み解除", delegate
+            {
+                linkParentUuid = null;
+                linkParentLabel = null;
+                SearchAndDisplay();
+            });
+            clearLinkButton.Enabled = false;
+            searchPanel.Controls.Add(clearLinkButton);
             countLabel = new Label();
             countLabel.AutoSize = true;
             countLabel.Margin = new Padding(10, 7, 3, 3);
@@ -974,7 +987,10 @@ namespace TitleDatabaseApp
             grid.RowHeadersVisible = false;
             grid.AutoGenerateColumns = false;
             grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize;
-            grid.CellDoubleClick += delegate { EditRow(); };
+            grid.CellDoubleClick += delegate
+            {
+                if (!OpenLinkedDatabase()) EditRow();
+            };
             grid.ColumnHeaderMouseClick += OnColumnHeaderClick;
             grid.KeyDown += OnGridKeyDown;
             grid.AllowDrop = true;
@@ -1295,6 +1311,13 @@ namespace TitleDatabaseApp
             FolderInfo folder = node != null ? node.Tag as FolderInfo : null;
             DatabaseInfo info = node != null ? node.Tag as DatabaseInfo : null;
             selectedFolder = folder;
+            if (info != null && !refreshingTree && current != null &&
+                !string.Equals(current.Name, info.Name,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                linkParentUuid = null;
+                linkParentLabel = null;
+            }
             if (info != null)
             {
                 if (current == null || !string.Equals(current.Name, info.Name,
@@ -2037,7 +2060,7 @@ namespace TitleDatabaseApp
             foreach (string column in GetAllColumns(tableName))
             {
                 if (column != "_edited_at" && column != "_deleted" &&
-                    column != "_uuid")
+                    column != "_uuid" && column != "_parent_uuid")
                     columns.Add(column);
             }
             return columns;
@@ -2164,11 +2187,19 @@ namespace TitleDatabaseApp
                     sql.Append("SELECT rowid");
                     foreach (string column in columns)
                         sql.Append(", ").Append(SqliteDb.QuoteIdent(column));
-                    sql.Append(", \"_edited_at\" FROM ")
+                    sql.Append(", \"_edited_at\", \"_uuid\" FROM ")
                        .Append(SqliteDb.QuoteIdent(info.TableName))
-                       .Append(" WHERE COALESCE(\"_deleted\", 0) = 0")
-                       .Append(" ORDER BY rowid");
-                    List<string[]> rows = db.Query(sql.ToString(), null);
+                       .Append(" WHERE COALESCE(\"_deleted\", 0) = 0");
+                    string[] queryParameters = null;
+                    if (!cross && linkParentUuid != null &&
+                        GetAllColumns(info.TableName).Contains("_parent_uuid"))
+                    {
+                        sql.Append(" AND \"_parent_uuid\" = ?");
+                        queryParameters = new string[] { linkParentUuid };
+                    }
+                    sql.Append(" ORDER BY rowid");
+                    List<string[]> rows = db.Query(sql.ToString(),
+                        queryParameters);
                     totalCount += rows.Count;
                     foreach (string[] row in rows)
                     {
@@ -2182,6 +2213,8 @@ namespace TitleDatabaseApp
                             data.Values[i] = i + 1 < row.Length ? row[i + 1] : "";
                         data.EditedAt = row.Length > columns.Count + 1
                             ? row[columns.Count + 1] : "";
+                        data.Uuid = row.Length > columns.Count + 2
+                            ? row[columns.Count + 2] : "";
                         if (MatchesSearch(data, terms, regex, targetName))
                             displayedRows.Add(data);
                     }
@@ -2214,7 +2247,11 @@ namespace TitleDatabaseApp
 
             PopulateGrid();
             countLabel.Text = "表示 " + displayedRows.Count.ToString("N0", CultureInfo.CurrentCulture) +
-                "件 / 全" + totalCount.ToString("N0", CultureInfo.CurrentCulture) + "件";
+                "件 / 全" + totalCount.ToString("N0", CultureInfo.CurrentCulture) + "件" +
+                (linkParentUuid != null
+                    ? "（" + (linkParentLabel ?? "") + "で絞り込み中）" : "");
+            if (clearLinkButton != null)
+                clearLinkButton.Enabled = linkParentUuid != null;
             statusLabel.Text = cross
                 ? "横断検索: " + scope.Count.ToString(CultureInfo.InvariantCulture) +
                     "データベース / " + dbPath
@@ -2399,6 +2436,34 @@ namespace TitleDatabaseApp
                 sortAscending = true;
             }
             SearchAndDisplay();
+        }
+
+        // Double-clicking a row opens a child database (one that has a
+        // hidden _parent_uuid column) filtered to rows whose
+        // _parent_uuid equals the clicked row's UUID. Returns false when
+        // no such child database exists, so the caller can edit instead.
+        private bool OpenLinkedDatabase()
+        {
+            RowData row = SelectedRow();
+            if (row == null || string.IsNullOrEmpty(row.Uuid) ||
+                current == null || CrossSearchEnabled())
+                return false;
+            foreach (DatabaseInfo info in LoadDatabaseInfos())
+            {
+                if (string.Equals(info.Name, current.Name,
+                        StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!GetAllColumns(info.TableName).Contains("_parent_uuid"))
+                    continue;
+                string label = row.Values != null && row.Values.Length > 0
+                    ? row.Values[0] : current.Name;
+                RefreshDatabases(info.Name);
+                linkParentUuid = row.Uuid;
+                linkParentLabel = label;
+                SearchAndDisplay();
+                return true;
+            }
+            return false;
         }
 
         private RowData SelectedRow()
@@ -2673,7 +2738,16 @@ namespace TitleDatabaseApp
         private void InsertRows(string tableName, List<string> targetColumns,
             List<string[]> rows, int[] mapping)
         {
+            InsertRows(tableName, targetColumns, rows, mapping, null);
+        }
+
+        private void InsertRows(string tableName, List<string> targetColumns,
+            List<string[]> rows, int[] mapping, string[] suppliedUuids)
+        {
             if (rows.Count == 0 || targetColumns.Count == 0) return;
+            bool fillParentUuid = linkParentUuid != null &&
+                !targetColumns.Contains("_parent_uuid") &&
+                GetAllColumns(tableName).Contains("_parent_uuid");
             StringBuilder sql = new StringBuilder();
             sql.Append("INSERT INTO ").Append(SqliteDb.QuoteIdent(tableName)).Append(" (");
             for (int i = 0; i < targetColumns.Count; i++)
@@ -2681,25 +2755,40 @@ namespace TitleDatabaseApp
                 if (i > 0) sql.Append(", ");
                 sql.Append(SqliteDb.QuoteIdent(targetColumns[i]));
             }
+            if (fillParentUuid) sql.Append(", \"_parent_uuid\"");
             sql.Append(", \"_uuid\", \"_edited_at\", \"_deleted\") VALUES (");
             for (int i = 0; i < targetColumns.Count; i++)
             {
                 if (i > 0) sql.Append(", ");
                 sql.Append("?");
             }
-            sql.Append(", ?, ?, 0)");
+            sql.Append(fillParentUuid ? ", ?, ?, ?, 0)" : ", ?, ?, 0)");
 
             List<string[]> parameterSets = new List<string[]>();
+            int rowIndex = 0;
             foreach (string[] row in rows)
             {
-                string[] parameters = new string[targetColumns.Count + 2];
+                string[] parameters = new string[targetColumns.Count +
+                    (fillParentUuid ? 3 : 2)];
                 for (int i = 0; i < targetColumns.Count; i++)
                 {
                     int source = mapping == null ? i : mapping[i];
                     parameters[i] = source >= 0 && source < row.Length ? row[source] : "";
                 }
-                parameters[targetColumns.Count] = Guid.NewGuid().ToString("D");
-                parameters[targetColumns.Count + 1] = NowText();
+                int parameterIndex = targetColumns.Count;
+                if (fillParentUuid)
+                    parameters[parameterIndex++] = linkParentUuid;
+                string suppliedUuid = suppliedUuids != null &&
+                    rowIndex < suppliedUuids.Length
+                    ? suppliedUuids[rowIndex] : null;
+                Guid parsedUuid;
+                parameters[parameterIndex++] =
+                    !string.IsNullOrEmpty(suppliedUuid) &&
+                    Guid.TryParse(suppliedUuid, out parsedUuid)
+                    ? parsedUuid.ToString("D")
+                    : Guid.NewGuid().ToString("D");
+                rowIndex++;
+                parameters[parameterIndex] = NowText();
                 parameterSets.Add(parameters);
             }
             db.ExecuteMany(sql.ToString(), parameterSets);
@@ -2713,6 +2802,27 @@ namespace TitleDatabaseApp
         private void ExecuteImport(ImportData data, DatabaseInfo existing,
             int mode, string folderOverride)
         {
+            // A _uuid column in the import file supplies each record's
+            // UUID, so another database can link to these records by
+            // _parent_uuid. It is not stored as a visible column.
+            string[] suppliedUuids = null;
+            int uuidColumnIndex = -1;
+            for (int i = 0; i < data.Columns.Count; i++)
+            {
+                if (string.Equals(data.Columns[i], "_uuid",
+                        StringComparison.OrdinalIgnoreCase))
+                    uuidColumnIndex = i;
+            }
+            if (uuidColumnIndex >= 0)
+            {
+                suppliedUuids = new string[data.Rows.Count];
+                for (int r = 0; r < data.Rows.Count; r++)
+                {
+                    suppliedUuids[r] = uuidColumnIndex < data.Rows[r].Length
+                        ? data.Rows[r][uuidColumnIndex] : "";
+                }
+                data.Columns.RemoveAt(uuidColumnIndex);
+            }
             db.Execute("BEGIN IMMEDIATE", null);
             try
             {
@@ -2725,6 +2835,8 @@ namespace TitleDatabaseApp
                     List<int> mappingList = new List<int>();
                     for (int i = 0; i < data.Columns.Count; i++)
                     {
+                        int sourceIndex = uuidColumnIndex >= 0 &&
+                            i >= uuidColumnIndex ? i + 1 : i;
                         string columnName;
                         if (data.UseHeader)
                         {
@@ -2756,10 +2868,10 @@ namespace TitleDatabaseApp
                             existingColumns.Add(columnName);
                         }
                         targetColumns.Add(columnName);
-                        mappingList.Add(i);
+                        mappingList.Add(sourceIndex);
                     }
                     InsertRows(existing.TableName, targetColumns, data.Rows,
-                        mappingList.ToArray());
+                        mappingList.ToArray(), suppliedUuids);
                     if (folderOverride != null)
                     {
                         db.Execute("UPDATE \"_title_databases\" SET \"updated_at\" = ?, " +
@@ -2807,7 +2919,16 @@ namespace TitleDatabaseApp
                             folderPath,
                             sortOrder.ToString(CultureInfo.InvariantCulture),
                             NowText() });
-                    InsertRows(tableName, data.Columns, data.Rows, null);
+                    int[] createMapping = null;
+                    if (uuidColumnIndex >= 0)
+                    {
+                        createMapping = new int[data.Columns.Count];
+                        for (int i = 0; i < data.Columns.Count; i++)
+                            createMapping[i] = i >= uuidColumnIndex
+                                ? i + 1 : i;
+                    }
+                    InsertRows(tableName, data.Columns, data.Rows,
+                        createMapping, suppliedUuids);
                 }
                 db.Execute("COMMIT", null);
             }
@@ -2816,6 +2937,85 @@ namespace TitleDatabaseApp
                 try { db.Execute("ROLLBACK", null); } catch { }
                 throw;
             }
+        }
+
+        // Creates a linked pair for one artist: an album list and a
+        // track list whose hidden _parent_uuid points at the album
+        // record. Double-clicking an album shows its tracks; adding a
+        // row while filtered links the new track automatically.
+        private void CreateAlbumDatabases()
+        {
+            using (InputDialog dialog = new InputDialog("アルバムDBを作る",
+                "アーティスト名", ""))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                string artistName = dialog.Value.Trim();
+                if (artistName.Length == 0) return;
+                string albumDbName = artistName + "アルバム";
+                string trackDbName = artistName + "曲名";
+                if (FindDatabase(albumDbName) != null ||
+                    FindDatabase(trackDbName) != null)
+                {
+                    MessageBox.Show("同じ名前のデータベースがすでにあります。",
+                        "アルバムDBを作る", MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                    return;
+                }
+                try
+                {
+                    db.Execute("BEGIN IMMEDIATE", null);
+                    try
+                    {
+                        string folderPath = TargetFolderPath();
+                        CreateLinkedDatabase(albumDbName,
+                            new List<string> { "アルバム名", "邦題",
+                                "発表年月日", "種別" }, folderPath);
+                        CreateLinkedDatabase(trackDbName,
+                            new List<string> { "曲順", "曲名", "邦題",
+                                "クレジット", "_parent_uuid" }, folderPath);
+                        db.Execute("COMMIT", null);
+                    }
+                    catch
+                    {
+                        try { db.Execute("ROLLBACK", null); } catch { }
+                        throw;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Write("Create album databases failed: " + ex);
+                    MessageBox.Show("作成に失敗しました。\n\n" + ex.Message,
+                        "アルバムDBを作る", MessageBoxButtons.OK,
+                        MessageBoxIcon.Error);
+                    return;
+                }
+                RefreshDatabases(albumDbName);
+                MessageBox.Show(
+                    "「" + albumDbName + "」と「" + trackDbName +
+                    "」を作りました。\n" +
+                    "アルバム一覧に行を追加し、その行をダブルクリックすると" +
+                    "曲一覧がそのアルバムで絞り込まれて表示されます。" +
+                    "絞り込み中に「行を追加」すると、曲はそのアルバムに" +
+                    "自動で結び付きます。",
+                    "アルバムDBを作る", MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+        }
+
+        private void CreateLinkedDatabase(string databaseName,
+            List<string> columns, string folderPath)
+        {
+            string tableName = MakeTableName(databaseName);
+            CreateTable(tableName, columns);
+            db.Execute("INSERT INTO \"_title_databases\" " +
+                "(\"uuid\", \"name\", \"table_name\", \"created_at\", " +
+                "\"updated_at\", \"folder_path\", \"sort_order\", " +
+                "\"edited_at\", \"deleted\") " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                new string[] { Guid.NewGuid().ToString("D"), databaseName,
+                    tableName, NowText(), NowText(), folderPath,
+                    NextDatabaseSortOrder(folderPath).ToString(
+                        CultureInfo.InvariantCulture), NowText() });
         }
 
         private void CreateDatabase()
@@ -3237,6 +3437,10 @@ namespace TitleDatabaseApp
                 "取り込むときに、1行目をデータベース名にするか、" +
                 "2行目を項目名にするかを確認します。" +
                 "同じ名前のデータベースがある場合は、追記か置き換えかを確認します。\n\n" +
+                "「アルバムDBを作る」でアーティスト名を入れると、" +
+                "アルバム一覧と曲一覧の組を作ります。アルバムの行を" +
+                "ダブルクリックすると曲一覧がそのアルバムで絞り込まれ、" +
+                "絞り込み中に行を追加すると曲がそのアルバムに結び付きます。\n\n" +
                 "左側ではフォルダを5階層まで作ってデータベースを分けられます。" +
                 "ドラッグや「フォルダへ移動」で移動し、「上へ」「下へ」で" +
                 "表示順を変えられます。「複数選択」にチェックすると、" +
