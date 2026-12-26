@@ -24,7 +24,7 @@ namespace TitleDatabaseApp
 {
     internal static class Program
     {
-        public const string Version = "0.9.0";
+        public const string Version = "0.9.1";
         private static Mutex singleInstance;
 
         [STAThread]
@@ -699,8 +699,8 @@ namespace TitleDatabaseApp
 
     internal sealed class MainForm : Form
     {
-        private readonly SqliteDb db;
-        private readonly string dbPath;
+        private SqliteDb db;
+        private string dbPath;
         private readonly string[] startupFiles;
         private bool startupImportDone;
 
@@ -3392,8 +3392,8 @@ namespace TitleDatabaseApp
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
                 try
                 {
-                    SetLink(current, dialog.Child);
-                    SetLink(dialog.Parent, current);
+                    SetLink(current, dialog.ChildDb);
+                    SetLink(dialog.ParentDb, current);
                 }
                 catch (Exception ex)
                 {
@@ -4272,7 +4272,7 @@ namespace TitleDatabaseApp
         private readonly ComboBox parentCombo;
         private readonly List<DatabaseInfo> others;
 
-        public DatabaseInfo Child
+        public DatabaseInfo ChildDb
         {
             get
             {
@@ -4281,7 +4281,7 @@ namespace TitleDatabaseApp
             }
         }
 
-        public DatabaseInfo Parent
+        public DatabaseInfo ParentDb
         {
             get
             {
