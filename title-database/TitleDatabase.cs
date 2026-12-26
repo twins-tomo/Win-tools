@@ -24,7 +24,7 @@ namespace TitleDatabaseApp
 {
     internal static class Program
     {
-        public const string Version = "0.6.0";
+        public const string Version = "0.9.0";
         private static Mutex singleInstance;
 
         [STAThread]
@@ -152,6 +152,9 @@ namespace TitleDatabaseApp
                     "\"sort_order\" INTEGER NOT NULL DEFAULT 0, " +
                     "\"edited_at\" TEXT, " +
                     "\"deleted\" INTEGER NOT NULL DEFAULT 0)", null);
+            Execute("CREATE TABLE IF NOT EXISTS \"_title_links\" (" +
+                    "\"parent_uuid\" TEXT PRIMARY KEY, " +
+                    "\"child_uuid\" TEXT NOT NULL UNIQUE)", null);
             Execute("CREATE TABLE IF NOT EXISTS \"_title_settings\" (" +
                     "\"key\" TEXT PRIMARY KEY, \"value\" TEXT)", null);
             EnsureColumn("_title_databases", "folder_path",
@@ -735,6 +738,9 @@ namespace TitleDatabaseApp
         private bool populatingGrid;
         private string cellFilterColumn;
         private string cellFilterValue;
+        private bool suppressCrossCheck;
+        private bool crossTargetsChosen;
+        private string preserveSelectionUuid;
         private System.Windows.Forms.Timer searchTimer;
 
         private DatabaseInfo current;
@@ -746,8 +752,7 @@ namespace TitleDatabaseApp
         public MainForm(string[] args)
         {
             startupFiles = args ?? new string[0];
-            dbPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
-                "title-database.sqlite3");
+            dbPath = ReadLastDbPath();
             db = new SqliteDb(dbPath);
             Logger.Write("Started. Database: " + dbPath);
             BuildUi();
@@ -791,8 +796,12 @@ namespace TitleDatabaseApp
             toolbar.Controls.Add(MakeButton("貼り付けて取り込む", delegate { ImportFromPaste(); }));
             toolbar.Controls.Add(MakeButton("フォルダごと取り込む", delegate { ImportFolder(); }));
             toolbar.Controls.Add(MakeButton("新規データベース", delegate { CreateDatabase(); }));
-            toolbar.Controls.Add(MakeButton("アルバムDBを作る",
-                delegate { CreateAlbumDatabases(); }));
+            toolbar.Controls.Add(MakeButton("関連付け",
+                delegate { EditLinks(); }));
+            toolbar.Controls.Add(MakeButton("DBファイルを開く",
+                delegate { OpenDbFile(); }));
+            toolbar.Controls.Add(MakeButton("新規DBファイル",
+                delegate { CreateDbFile(); }));
             addRowButton = MakeButton("行を追加", delegate { AddRow(); });
             editRowButton = MakeButton("行を編集", delegate { EditRow(); });
             deleteRowButton = MakeButton("行を削除", delegate { DeleteRow(); });
@@ -963,7 +972,19 @@ namespace TitleDatabaseApp
             crossSearchCheck.Text = "横断検索";
             crossSearchCheck.AutoSize = true;
             crossSearchCheck.Margin = new Padding(8, 7, 3, 3);
-            crossSearchCheck.CheckedChanged += delegate { SearchAndDisplay(); };
+            crossSearchCheck.CheckedChanged += delegate
+            {
+                if (suppressCrossCheck) return;
+                if (crossSearchCheck.Checked && !crossTargetsChosen &&
+                    !ChooseCrossTargets())
+                {
+                    suppressCrossCheck = true;
+                    crossSearchCheck.Checked = false;
+                    suppressCrossCheck = false;
+                    return;
+                }
+                SearchAndDisplay();
+            };
             searchPanel.Controls.Add(crossSearchCheck);
             crossTargetButton = MakeButton("対象DBを選ぶ",
                 delegate { ChooseCrossTargets(); });
@@ -1007,10 +1028,12 @@ namespace TitleDatabaseApp
             grid.RowHeadersVisible = false;
             grid.AutoGenerateColumns = false;
             grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize;
-            grid.CellDoubleClick += delegate
-            {
-                if (!OpenLinkedDatabase()) EditRow();
-            };
+            grid.CellDoubleClick +=
+                delegate(object sender, DataGridViewCellEventArgs e)
+                {
+                    if (e.RowIndex < 0) return;
+                    if (!OpenLinkedDatabase()) EditRow();
+                };
             grid.ColumnHeaderMouseClick += OnColumnHeaderClick;
             grid.ColumnDividerDoubleClick +=
                 delegate(object sender, DataGridViewColumnDividerDoubleClickEventArgs e)
@@ -1269,7 +1292,8 @@ namespace TitleDatabaseApp
                 foreach (DatabaseInfo info in infos)
                 {
                     TreeNode node = new TreeNode(info.Name + " (" +
-                        info.Count.ToString("N0", CultureInfo.CurrentCulture) + ")");
+                        info.Count.ToString("N0", CultureInfo.CurrentCulture) +
+                        ")" + LinkMarker(info, infos));
                     node.Tag = info;
                     TreeNode parentNode;
                     if (!string.IsNullOrEmpty(info.FolderPath) &&
@@ -2143,22 +2167,24 @@ namespace TitleDatabaseApp
             return crossSearchCheck != null && crossSearchCheck.Checked;
         }
 
-        private void ChooseCrossTargets()
+        private bool ChooseCrossTargets()
         {
-            List<DatabaseInfo> infos = LoadDatabaseInfos();
-            List<string> names = new List<string>();
-            foreach (DatabaseInfo info in infos) names.Add(info.Name);
-            using (CrossTargetDialog dialog =
-                new CrossTargetDialog(names, crossTargets))
+            using (CrossTargetDialog dialog = new CrossTargetDialog(
+                LoadDatabaseInfos(), LoadFolders(), crossTargets))
             {
-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                if (dialog.ShowDialog(this) != DialogResult.OK) return false;
                 crossTargets = dialog.SelectedNames;
-                SearchAndDisplay();
+                crossTargetsChosen = true;
+                if (CrossSearchEnabled()) SearchAndDisplay();
+                return true;
             }
         }
 
         private void SearchAndDisplay()
         {
+            RowData selectedBefore = SelectedRow();
+            preserveSelectionUuid = selectedBefore != null
+                ? selectedBefore.Uuid : null;
             bool cross = CrossSearchEnabled();
             if (!cross && (current == null || currentColumns.Count == 0))
             {
@@ -2502,6 +2528,9 @@ namespace TitleDatabaseApp
             string value = Convert.ToString(
                 grid.Rows[e.RowIndex].Cells[e.ColumnIndex].Value) ?? "";
             ContextMenuStrip menu = new ContextMenuStrip();
+            ToolStripMenuItem editItem = new ToolStripMenuItem("編集する");
+            editItem.Click += delegate { EditRow(); };
+            menu.Items.Add(editItem);
             string label = value.Length == 0
                 ? "「" + columnName + "」が空の行で絞り込む"
                 : "「" + columnName + "」が「" + value + "」の行で絞り込む";
@@ -2561,6 +2590,22 @@ namespace TitleDatabaseApp
                 grid.Rows[index].Tag = row;
             }
             ShrinkColumnsToFit();
+            if (!string.IsNullOrEmpty(preserveSelectionUuid))
+            {
+                foreach (DataGridViewRow gridRow in grid.Rows)
+                {
+                    RowData rowData = gridRow.Tag as RowData;
+                    if (rowData != null && string.Equals(rowData.Uuid,
+                            preserveSelectionUuid, StringComparison.Ordinal))
+                    {
+                        grid.ClearSelection();
+                        gridRow.Selected = true;
+                        if (gridRow.Cells.Count > 0)
+                            grid.CurrentCell = gridRow.Cells[0];
+                        break;
+                    }
+                }
+            }
             grid.ResumeLayout();
             populatingGrid = false;
             grid.SelectionChanged -= OnGridSelectionChanged;
@@ -2629,17 +2674,37 @@ namespace TitleDatabaseApp
         {
             RowData row = SelectedRow();
             if (row == null || string.IsNullOrEmpty(row.Uuid) ||
-                current == null || CrossSearchEnabled())
+                current == null || CrossSearchEnabled() ||
+                linkParentUuid != null)
                 return false;
+            DatabaseInfo explicitChild = GetLinkedChild(current);
+            List<DatabaseInfo> candidates = new List<DatabaseInfo>();
+            if (explicitChild != null) candidates.Add(explicitChild);
             foreach (DatabaseInfo info in LoadDatabaseInfos())
+            {
+                if (explicitChild == null) candidates.Add(info);
+            }
+            foreach (DatabaseInfo info in candidates)
             {
                 if (string.Equals(info.Name, current.Name,
                         StringComparison.OrdinalIgnoreCase))
                     continue;
                 if (!GetAllColumns(info.TableName).Contains("_parent_uuid"))
                     continue;
+                // Only dive in when the child actually holds rows for
+                // this record; otherwise fall through to editing.
+                List<string[]> linked = db.Query(
+                    "SELECT COUNT(*) FROM " +
+                    SqliteDb.QuoteIdent(info.TableName) +
+                    " WHERE \"_parent_uuid\" = ? AND " +
+                    "COALESCE(\"_deleted\", 0) = 0",
+                    new string[] { row.Uuid });
+                if (linked.Count == 0 || linked[0][0] == "0")
+                    continue;
                 string label = row.Values != null && row.Values.Length > 0
                     ? row.Values[0] : current.Name;
+                cellFilterColumn = null;
+                cellFilterValue = null;
                 RefreshDatabases(info.Name);
                 linkParentUuid = row.Uuid;
                 linkParentLabel = label;
@@ -3153,83 +3218,193 @@ namespace TitleDatabaseApp
             }
         }
 
-        // Creates a linked pair for one artist: an album list and a
-        // track list whose hidden _parent_uuid points at the album
-        // record. Double-clicking an album shows its tracks; adding a
-        // row while filtered links the new track automatically.
-        private void CreateAlbumDatabases()
+        private static string IniPath()
         {
-            using (InputDialog dialog = new InputDialog("アルバムDBを作る",
-                "アーティスト名", ""))
+            return Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
+                "title-database.ini");
+        }
+
+        private static string ReadLastDbPath()
+        {
+            string fallback = Path.Combine(
+                AppDomain.CurrentDomain.BaseDirectory,
+                "title-database.sqlite3");
+            try
             {
-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
-                string artistName = dialog.Value.Trim();
-                if (artistName.Length == 0) return;
-                string albumDbName = artistName + "アルバム";
-                string trackDbName = artistName + "曲名";
-                if (FindDatabase(albumDbName) != null ||
-                    FindDatabase(trackDbName) != null)
+                if (File.Exists(IniPath()))
                 {
-                    MessageBox.Show("同じ名前のデータベースがすでにあります。",
-                        "アルバムDBを作る", MessageBoxButtons.OK,
-                        MessageBoxIcon.Warning);
-                    return;
-                }
-                try
-                {
-                    db.Execute("BEGIN IMMEDIATE", null);
-                    try
+                    foreach (string line in File.ReadAllLines(IniPath()))
                     {
-                        string folderPath = TargetFolderPath();
-                        CreateLinkedDatabase(albumDbName,
-                            new List<string> { "アルバム名", "邦題",
-                                "発表年月日", "種別" }, folderPath);
-                        CreateLinkedDatabase(trackDbName,
-                            new List<string> { "曲順", "曲名", "邦題",
-                                "クレジット", "_parent_uuid" }, folderPath);
-                        db.Execute("COMMIT", null);
-                    }
-                    catch
-                    {
-                        try { db.Execute("ROLLBACK", null); } catch { }
-                        throw;
+                        if (line.StartsWith("dbPath=") &&
+                            line.Length > 7)
+                        {
+                            string path = line.Substring(7).Trim();
+                            if (path.Length > 0) return path;
+                        }
                     }
                 }
-                catch (Exception ex)
-                {
-                    Logger.Write("Create album databases failed: " + ex);
-                    MessageBox.Show("作成に失敗しました。\n\n" + ex.Message,
-                        "アルバムDBを作る", MessageBoxButtons.OK,
-                        MessageBoxIcon.Error);
-                    return;
-                }
-                RefreshDatabases(albumDbName);
-                MessageBox.Show(
-                    "「" + albumDbName + "」と「" + trackDbName +
-                    "」を作りました。\n" +
-                    "アルバム一覧に行を追加し、その行をダブルクリックすると" +
-                    "曲一覧がそのアルバムで絞り込まれて表示されます。" +
-                    "絞り込み中に「行を追加」すると、曲はそのアルバムに" +
-                    "自動で結び付きます。",
-                    "アルバムDBを作る", MessageBoxButtons.OK,
-                    MessageBoxIcon.Information);
+            }
+            catch { }
+            return fallback;
+        }
+
+        private void SwitchDbFile(string path)
+        {
+            try
+            {
+                SqliteDb newDb = new SqliteDb(path);
+                db.Dispose();
+                db = newDb;
+                dbPath = path;
+                current = null;
+                currentColumns = new List<string>();
+                linkParentUuid = null;
+                linkParentLabel = null;
+                cellFilterColumn = null;
+                cellFilterValue = null;
+                crossTargets = null;
+                crossTargetsChosen = false;
+                try { File.WriteAllText(IniPath(), "dbPath=" + path); }
+                catch { }
+                Logger.Write("Switched database: " + path);
+                RefreshDatabases(null);
+            }
+            catch (Exception ex)
+            {
+                Logger.Write("Switch database failed: " + ex);
+                MessageBox.Show("データベースファイルを開けませんでした。\n\n" +
+                    ex.Message, "タイトルデータベース",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
-        private void CreateLinkedDatabase(string databaseName,
-            List<string> columns, string folderPath)
+        private void OpenDbFile()
         {
-            string tableName = MakeTableName(databaseName);
-            CreateTable(tableName, columns);
-            db.Execute("INSERT INTO \"_title_databases\" " +
-                "(\"uuid\", \"name\", \"table_name\", \"created_at\", " +
-                "\"updated_at\", \"folder_path\", \"sort_order\", " +
-                "\"edited_at\", \"deleted\") " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
-                new string[] { Guid.NewGuid().ToString("D"), databaseName,
-                    tableName, NowText(), NowText(), folderPath,
-                    NextDatabaseSortOrder(folderPath).ToString(
-                        CultureInfo.InvariantCulture), NowText() });
+            using (OpenFileDialog dialog = new OpenFileDialog())
+            {
+                dialog.Title = "データベースファイルを開く";
+                dialog.Filter =
+                    "SQLiteデータベース (*.sqlite3;*.db)|*.sqlite3;*.db|" +
+                    "すべてのファイル (*.*)|*.*";
+                string directory = Path.GetDirectoryName(dbPath);
+                if (!string.IsNullOrEmpty(directory) &&
+                    Directory.Exists(directory))
+                    dialog.InitialDirectory = directory;
+                if (dialog.ShowDialog(this) == DialogResult.OK)
+                    SwitchDbFile(dialog.FileName);
+            }
+        }
+
+        private void CreateDbFile()
+        {
+            using (SaveFileDialog dialog = new SaveFileDialog())
+            {
+                dialog.Title = "新規データベースファイル";
+                dialog.Filter = "SQLiteデータベース (*.sqlite3)|*.sqlite3";
+                dialog.FileName = "title-database.sqlite3";
+                if (dialog.ShowDialog(this) == DialogResult.OK)
+                    SwitchDbFile(dialog.FileName);
+            }
+        }
+
+        private DatabaseInfo GetLinkedChild(DatabaseInfo parent)
+        {
+            if (parent == null || string.IsNullOrEmpty(parent.Uuid))
+                return null;
+            List<string[]> rows = db.Query(
+                "SELECT \"child_uuid\" FROM \"_title_links\" " +
+                "WHERE \"parent_uuid\" = ?",
+                new string[] { parent.Uuid });
+            if (rows.Count == 0) return null;
+            foreach (DatabaseInfo info in LoadDatabaseInfos())
+            {
+                if (string.Equals(info.Uuid, rows[0][0],
+                        StringComparison.OrdinalIgnoreCase))
+                    return info;
+            }
+            return null;
+        }
+
+        private DatabaseInfo GetLinkedParent(DatabaseInfo child)
+        {
+            if (child == null || string.IsNullOrEmpty(child.Uuid))
+                return null;
+            List<string[]> rows = db.Query(
+                "SELECT \"parent_uuid\" FROM \"_title_links\" " +
+                "WHERE \"child_uuid\" = ?",
+                new string[] { child.Uuid });
+            if (rows.Count == 0) return null;
+            foreach (DatabaseInfo info in LoadDatabaseInfos())
+            {
+                if (string.Equals(info.Uuid, rows[0][0],
+                        StringComparison.OrdinalIgnoreCase))
+                    return info;
+            }
+            return null;
+        }
+
+        private string LinkMarker(DatabaseInfo info,
+            List<DatabaseInfo> infos)
+        {
+            string marker = "";
+            DatabaseInfo child = GetLinkedChild(info);
+            if (child != null) marker += " →" + child.Name;
+            DatabaseInfo parent = GetLinkedParent(info);
+            if (parent != null) marker += " ←" + parent.Name;
+            return marker;
+        }
+
+        private void SetLink(DatabaseInfo parent, DatabaseInfo child)
+        {
+            if (parent != null)
+                db.Execute("DELETE FROM \"_title_links\" " +
+                    "WHERE \"parent_uuid\" = ?",
+                    new string[] { parent.Uuid });
+            if (child != null)
+                db.Execute("DELETE FROM \"_title_links\" " +
+                    "WHERE \"child_uuid\" = ?",
+                    new string[] { child.Uuid });
+            if (parent == null || child == null) return;
+            if (!GetAllColumns(child.TableName).Contains("_parent_uuid"))
+                db.Execute("ALTER TABLE " +
+                    SqliteDb.QuoteIdent(child.TableName) +
+                    " ADD COLUMN \"_parent_uuid\" TEXT", null);
+            db.Execute("INSERT INTO \"_title_links\" " +
+                "(\"parent_uuid\", \"child_uuid\") VALUES (?, ?)",
+                new string[] { parent.Uuid, child.Uuid });
+        }
+
+        private void EditLinks()
+        {
+            if (current == null)
+            {
+                MessageBox.Show("先にデータベースを選んでください。",
+                    "関連付け", MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+                return;
+            }
+            List<DatabaseInfo> infos = LoadDatabaseInfos();
+            DatabaseInfo childNow = GetLinkedChild(current);
+            DatabaseInfo parentNow = GetLinkedParent(current);
+            using (LinkDialog dialog = new LinkDialog(current, infos,
+                childNow, parentNow))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                try
+                {
+                    SetLink(current, dialog.Child);
+                    SetLink(dialog.Parent, current);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Write("Edit links failed: " + ex);
+                    MessageBox.Show("関連付けに失敗しました。\n\n" +
+                        ex.Message, "関連付け", MessageBoxButtons.OK,
+                        MessageBoxIcon.Error);
+                    return;
+                }
+                RefreshDatabases(current.Name);
+            }
         }
 
         private void CreateDatabase()
@@ -3651,10 +3826,10 @@ namespace TitleDatabaseApp
                 "取り込むときに、1行目をデータベース名にするか、" +
                 "2行目を項目名にするかを確認します。" +
                 "同じ名前のデータベースがある場合は、追記か置き換えかを確認します。\n\n" +
-                "「アルバムDBを作る」でアーティスト名を入れると、" +
-                "アルバム一覧と曲一覧の組を作ります。アルバムの行を" +
-                "ダブルクリックすると曲一覧がそのアルバムで絞り込まれ、" +
-                "絞り込み中に行を追加すると曲がそのアルバムに結び付きます。\n\n" +
+                "「関連付け」でデータベース同士を結び付けると、" +
+                "親の行をダブルクリックしたときに子のデータベースが" +
+                "その行で絞り込まれて表示されます。絞り込み中に行を" +
+                "追加すると、その行に自動で結び付きます。\n\n" +
                 "左側ではフォルダを5階層まで作ってデータベースを分けられます。" +
                 "ドラッグや「フォルダへ移動」で移動し、「上へ」「下へ」で" +
                 "表示順を変えられます。「複数選択」にチェックすると、" +
@@ -3953,44 +4128,202 @@ namespace TitleDatabaseApp
 
     internal sealed class CrossTargetDialog : Form
     {
-        private readonly CheckedListBox listBox;
-        private readonly List<string> names;
-        // null when all are checked
+        private readonly TreeView tree;
+        private readonly List<string> allNames = new List<string>();
+        private bool updating;
+
         public HashSet<string> SelectedNames
         {
             get
             {
-                if (listBox.CheckedItems.Count == names.Count) return null;
                 HashSet<string> selected = new HashSet<string>();
-                foreach (object item in listBox.CheckedItems)
-                    selected.Add(item.ToString());
-                return selected;
+                CollectChecked(tree.Nodes, selected);
+                return selected.Count == allNames.Count ? null : selected;
             }
         }
 
-        public CrossTargetDialog(List<string> databaseNames,
-            HashSet<string> currentSelection)
+        private static void CollectChecked(TreeNodeCollection nodes,
+            HashSet<string> selected)
         {
-            names = databaseNames;
+            foreach (TreeNode node in nodes)
+            {
+                DatabaseInfo info = node.Tag as DatabaseInfo;
+                if (info != null && node.Checked) selected.Add(info.Name);
+                CollectChecked(node.Nodes, selected);
+            }
+        }
+
+        public CrossTargetDialog(List<DatabaseInfo> infos,
+            List<FolderInfo> folders, HashSet<string> currentSelection)
+        {
             Text = "横断検索の対象";
-            Width = 440;
-            Height = 460;
+            Width = 460;
+            Height = 520;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterParent;
             Font = new Font("Yu Gothic UI", 9.5f);
 
-            listBox = new CheckedListBox();
-            listBox.Dock = DockStyle.Fill;
-            listBox.CheckOnClick = true;
-            foreach (string name in names)
+            tree = new TreeView();
+            tree.Dock = DockStyle.Fill;
+            tree.CheckBoxes = true;
+            tree.AfterCheck += delegate(object sender, TreeViewEventArgs e)
             {
-                bool check = currentSelection == null ||
-                    currentSelection.Contains(name);
-                listBox.Items.Add(name, check);
+                if (updating) return;
+                updating = true;
+                SetCheckedRecursive(e.Node, e.Node.Checked);
+                updating = false;
+            };
+            Dictionary<string, TreeNode> folderNodes =
+                new Dictionary<string, TreeNode>();
+            folders.Sort(delegate(FolderInfo a, FolderInfo b)
+            {
+                return a.Path.Split('/').Length.CompareTo(
+                    b.Path.Split('/').Length);
+            });
+            foreach (FolderInfo folder in folders)
+            {
+                string name = folder.Path;
+                int slash = name.LastIndexOf('/');
+                if (slash >= 0) name = name.Substring(slash + 1);
+                TreeNode node = new TreeNode(name);
+                node.Tag = folder;
+                string parent = slash >= 0
+                    ? folder.Path.Substring(0, slash) : "";
+                TreeNode parentNode;
+                if (parent.Length > 0 &&
+                    folderNodes.TryGetValue(parent, out parentNode))
+                    parentNode.Nodes.Add(node);
+                else
+                    tree.Nodes.Add(node);
+                folderNodes[folder.Path] = node;
             }
-            Controls.Add(listBox);
+            foreach (DatabaseInfo info in infos)
+            {
+                allNames.Add(info.Name);
+                TreeNode node = new TreeNode(info.Name);
+                node.Tag = info;
+                node.Checked = currentSelection == null ||
+                    currentSelection.Contains(info.Name);
+                TreeNode parentNode;
+                if (!string.IsNullOrEmpty(info.FolderPath) &&
+                    folderNodes.TryGetValue(info.FolderPath, out parentNode))
+                    parentNode.Nodes.Add(node);
+                else
+                    tree.Nodes.Add(node);
+            }
+            tree.ExpandAll();
+            Controls.Add(tree);
+
+            FlowLayoutPanel buttons = new FlowLayoutPanel();
+            buttons.Dock = DockStyle.Bottom;
+            buttons.FlowDirection = FlowDirection.RightToLeft;
+            buttons.Padding = new Padding(6);
+            buttons.AutoSize = true;
+            Button ok = new Button();
+            ok.Text = "OK";
+            ok.DialogResult = DialogResult.OK;
+            Button cancel = new Button();
+            cancel.Text = "キャンセル";
+            cancel.DialogResult = DialogResult.Cancel;
+            Button all = new Button();
+            all.Text = "すべて選ぶ";
+            all.AutoSize = true;
+            all.Click += delegate { SetAllChecked(true); };
+            Button none = new Button();
+            none.Text = "すべて外す";
+            none.AutoSize = true;
+            none.Click += delegate { SetAllChecked(false); };
+            buttons.Controls.Add(ok);
+            buttons.Controls.Add(cancel);
+            buttons.Controls.Add(all);
+            buttons.Controls.Add(none);
+            Controls.Add(buttons);
+            tree.BringToFront();
+            AcceptButton = ok;
+            CancelButton = cancel;
+        }
+
+        private void SetAllChecked(bool value)
+        {
+            updating = true;
+            foreach (TreeNode node in tree.Nodes)
+            {
+                node.Checked = value;
+                SetCheckedRecursive(node, value);
+            }
+            updating = false;
+        }
+
+        private static void SetCheckedRecursive(TreeNode node, bool value)
+        {
+            foreach (TreeNode child in node.Nodes)
+            {
+                child.Checked = value;
+                SetCheckedRecursive(child, value);
+            }
+        }
+    }
+
+    internal sealed class LinkDialog : Form
+    {
+        private readonly ComboBox childCombo;
+        private readonly ComboBox parentCombo;
+        private readonly List<DatabaseInfo> others;
+
+        public DatabaseInfo Child
+        {
+            get
+            {
+                return childCombo.SelectedIndex <= 0
+                    ? null : others[childCombo.SelectedIndex - 1];
+            }
+        }
+
+        public DatabaseInfo Parent
+        {
+            get
+            {
+                return parentCombo.SelectedIndex <= 0
+                    ? null : others[parentCombo.SelectedIndex - 1];
+            }
+        }
+
+        public LinkDialog(DatabaseInfo current, List<DatabaseInfo> infos,
+            DatabaseInfo childNow, DatabaseInfo parentNow)
+        {
+            others = new List<DatabaseInfo>();
+            foreach (DatabaseInfo info in infos)
+            {
+                if (!string.Equals(info.Name, current.Name,
+                        StringComparison.OrdinalIgnoreCase))
+                    others.Add(info);
+            }
+            Text = "関連付け: " + current.Name;
+            Width = 460;
+            Height = 240;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterParent;
+            Font = new Font("Yu Gothic UI", 9.5f);
+
+            Label childLabel = new Label();
+            childLabel.Text = "行をダブルクリックしたときに開く子データベース";
+            childLabel.SetBounds(14, 14, 420, 22);
+            Controls.Add(childLabel);
+            childCombo = MakeCombo(others, childNow);
+            childCombo.SetBounds(14, 40, 420, 26);
+            Controls.Add(childCombo);
+
+            Label parentLabel = new Label();
+            parentLabel.Text = "このデータベースの親データベース";
+            parentLabel.SetBounds(14, 80, 420, 22);
+            Controls.Add(parentLabel);
+            parentCombo = MakeCombo(others, parentNow);
+            parentCombo.SetBounds(14, 106, 420, 26);
+            Controls.Add(parentCombo);
 
             FlowLayoutPanel buttons = new FlowLayoutPanel();
             buttons.Dock = DockStyle.Bottom;
@@ -4002,20 +4335,29 @@ namespace TitleDatabaseApp
             Button cancel = new Button();
             cancel.Text = "キャンセル";
             cancel.DialogResult = DialogResult.Cancel;
-            Button all = new Button();
-            all.Text = "すべて選ぶ";
-            all.Click += delegate
-            {
-                for (int i = 0; i < listBox.Items.Count; i++)
-                    listBox.SetItemChecked(i, true);
-            };
             buttons.Controls.Add(ok);
             buttons.Controls.Add(cancel);
-            buttons.Controls.Add(all);
             Controls.Add(buttons);
-            listBox.BringToFront();
             AcceptButton = ok;
             CancelButton = cancel;
+        }
+
+        private static ComboBox MakeCombo(List<DatabaseInfo> others,
+            DatabaseInfo selected)
+        {
+            ComboBox combo = new ComboBox();
+            combo.DropDownStyle = ComboBoxStyle.DropDownList;
+            combo.Items.Add("(なし)");
+            int index = 0;
+            for (int i = 0; i < others.Count; i++)
+            {
+                combo.Items.Add(others[i].Name);
+                if (selected != null && string.Equals(others[i].Name,
+                        selected.Name, StringComparison.OrdinalIgnoreCase))
+                    index = i + 1;
+            }
+            combo.SelectedIndex = index;
+            return combo;
         }
     }
 
