@@ -7435,9 +7435,14 @@ class V0932Test(unittest.TestCase):
             form={"csrf": app.csrf, "directory": str(dest3)})
         self.assertEqual(status, 303)
         self.assertTrue((dest3 / "資料.txt").exists())
+        # The remembered directory is where the dialog
+        # opens next time; it is not shown on the page.
+        self.assertEqual(
+            self.store.get_setting("attachment_save_dir", ""),
+            str(dest3))
         _status, body = self.request(
             port, "GET", f"/case/{case_id}")
-        self.assertIn(str(dest3), body)
+        self.assertNotIn(str(dest3), body)
 
     def test_sanitize_attachment_filename(self):
         self.assertEqual(
@@ -7584,16 +7589,17 @@ class V0933Test(unittest.TestCase):
         self.fake_dialog(str(dest))
         app, port = self.start_server()
         # The case page offers the dialog button for the
-        # whole case and one per mail, plus the folded
-        # manual fallback.
+        # whole case and one per mail.  No explanation and
+        # no manual fallback are shown normally; those
+        # appear only after a dialog failure.
         _status, body, _loc = self.request(
             port, "GET", f"/case/{self.case_id}")
         self.assertIn("すべての添付ファイルを保存", body)
         self.assertEqual(
             body.count("このメールの添付ファイルを保存"), 2)
-        self.assertIn(
-            "ダイアログが開けない場合は保存先を直接入力", body)
-        self.assertIn(str(previous), body)
+        self.assertNotIn("保存先を直接入力", body)
+        self.assertNotIn("ダイアログが開きます", body)
+        self.assertNotIn(str(previous), body)
         status, _body, location = self.request(
             port, "POST",
             f"/case/{self.case_id}/save-attachments",
@@ -7647,6 +7653,24 @@ class V0933Test(unittest.TestCase):
         self.assertEqual(
             self.store.get_setting("attachment_save_dir", ""),
             str(self.root / "keep"))
+        # The failure redirect comes back with the typed
+        # directory form shown under the pressed button.
+        self.assertIn("save_fallback=case", location)
+        _status, body, _loc = self.request(port, "GET", location)
+        self.assertIn("保存先を直接入力してください", body)
+        self.assertEqual(body.count('name="directory"'), 1)
+        # A per-mail dialog failure shows the form only
+        # under that mail's button.
+        first_id = int(self.messages[0]["id"])
+        status, _body, location = self.request(
+            port, "POST",
+            f"/message/{first_id}/save-attachments",
+            form={"csrf": app.csrf})
+        self.assertEqual(status, 303)
+        self.assertIn(
+            f"save_fallback=message-{first_id}", location)
+        _status, body, _loc = self.request(port, "GET", location)
+        self.assertEqual(body.count('name="directory"'), 1)
 
     def test_per_message_button_saves_only_that_mail(self):
         second_id = int(self.messages[1]["id"])
@@ -7701,6 +7725,246 @@ class V0933Test(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             self.original_dialog(str(self.root))
         self.assertIn("直接入力", str(caught.exception))
+
+
+
+class V0934Test(unittest.TestCase):
+    """Cover index routes, read pool, search diagnostics.
+
+    Enough matching mail is inserted directly (over the
+    5,000 candidate estimate cap) so the common-term routes
+    are the ones exercised, with rare, 2-character, exact,
+    exclude, OR, and non-ASCII-case terms beside them to
+    pin the meaning of each route.
+    """
+
+    COMMON = 6200
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = mcm.Store(self.root / "data")
+        conn = self.store.conn
+        statuses = ["未対応", "対応中", "保留"]
+        cases = []
+        messages = []
+        for i in range(1, self.COMMON + 1):
+            date = (f"2025-{(i % 12) + 1:02d}-{(i % 28) + 1:02d}"
+                    f"T{i % 24:02d}:{i % 60:02d}:00+00:00")
+            cases.append((
+                i, f"thread-{i}", f"請求書の件{i}",
+                statuses[i % 3], "中", date, date, date))
+            messages.append((
+                i, f"identity-{i}", f"m{i}@example.jp", i,
+                f"請求書の件{i}",
+                "田中太郎 <tanaka@example.co.jp>",
+                "me@example.jp", date, "共通の本文です",
+                date, date))
+        # Special cases after the common ones.
+        specials = [
+            (self.COMMON + 1, "ゼブラの件", "佐藤花子 <sato@example.jp>",
+             "2026-01-01T00:00:00+00:00"),
+            (self.COMMON + 2, "ＡＢＣの件", "田中太郎 <tanaka@example.co.jp>",
+             "2026-01-02T00:00:00+00:00"),
+        ]
+        for case_id, subject, sender, date in specials:
+            cases.append((case_id, f"thread-{case_id}", subject,
+                          "保留", "中", date, date, date))
+            messages.append((
+                case_id, f"identity-{case_id}",
+                f"m{case_id}@example.jp", case_id, subject,
+                sender, "me@example.jp", date, "特別な本文です",
+                date, date))
+        conn.executemany(
+            "INSERT INTO cases(id, thread_key, title, status, "
+            "priority, created_at, updated_at, last_message_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", cases)
+        conn.executemany(
+            "INSERT INTO messages(id, identity_key, message_id, "
+            "case_id, subject, sender, recipients, date_iso, "
+            "body_text, first_seen_at, last_seen_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", messages)
+        conn.execute(
+            "INSERT INTO messages_fts(rowid, subject, sender, "
+            "recipients, body_text) SELECT id, subject, sender, "
+            "recipients, body_text FROM messages")
+        conn.commit()
+        self.timing = []
+        self.original_log_timing = mcm.log_timing
+        mcm.log_timing = lambda label, seconds=None, detail="": \
+            self.timing.append((label, detail))
+        self.addCleanup(
+            setattr, mcm, "log_timing", self.original_log_timing)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def last_detail(self, label):
+        rows = [detail for name, detail in self.timing
+                if name == label]
+        self.assertTrue(rows, label)
+        return rows[-1]
+
+    def test_cover_index_exists_and_background_build(self):
+        names = {r[0] for r in self.store.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'")}
+        self.assertIn("idx_messages_cover", names)
+        # Without the index the old path still answers, and
+        # reopening builds it in the background.
+        self.store.conn.execute("DROP INDEX idx_messages_cover")
+        self.store.conn.commit()
+        rows = self.store.search_cases({"subject": "ゼブラ"})
+        self.assertEqual(len(rows), 1)
+        self.store.close()
+        self.store = mcm.Store(self.root / "data",
+                               background_delay=0)
+        self.assertTrue(self.store.wait_index_build(timeout=30))
+        names = {r[0] for r in self.store.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'")}
+        self.assertIn("idx_messages_cover", names)
+
+    def test_top_search_cover_and_rare_routes(self):
+        ids, case_ids, truncated = self.store._search_message_ids(
+            "請求書", "subject")
+        self.assertEqual(len(ids), 5000)
+        self.assertTrue(truncated)
+        detail = self.last_detail("トップ検索")
+        self.assertIn("カバー索引走査", detail)
+        self.assertIn("新着標本一致", detail)
+        self.assertIn("結合・並べ替え・その他", detail)
+        # 2-character term: no trigram candidates, cover walk.
+        self.store._clear_search_cache()
+        ids, _cases, truncated = self.store._search_message_ids(
+            "請求", "subject")
+        self.assertEqual(len(ids), 5000)
+        self.assertTrue(truncated)
+        self.assertIn("カバー索引走査",
+                      self.last_detail("トップ検索"))
+        # Rare term keeps the candidate path.
+        ids, _cases, truncated = self.store._search_message_ids(
+            "ゼブラ", "subject")
+        self.assertEqual(ids, [self.COMMON + 1])
+        self.assertFalse(truncated)
+        self.assertIn("候補から", self.last_detail("トップ検索"))
+        # Sender domain, exclusion only, and a term whose
+        # case folding is not ASCII-only.
+        ids, _cases, _trunc = self.store._search_message_ids(
+            "example.co.jp", "sender")
+        self.assertEqual(len(ids), 5000)
+        ids, _cases, _trunc = self.store._search_message_ids(
+            "-請求書", "subject")
+        self.assertEqual(
+            sorted(ids), [self.COMMON + 1, self.COMMON + 2])
+        ids, _cases, _trunc = self.store._search_message_ids(
+            "ａｂｃ", "subject")
+        self.assertEqual(ids, [self.COMMON + 2])
+
+    def test_advanced_and_bulk_cover_routes(self):
+        meta = {}
+        rows = self.store.search_cases(
+            {"subject": "請求書"}, meta=meta)
+        self.assertEqual(len(rows), 500)
+        self.assertEqual(meta["path"], "案件走査")
+        self.assertIsNone(meta["candidates_estimate"])
+        self.assertTrue(all(r["match_count"] == 1 for r in rows))
+        detail = self.last_detail("詳細検索")
+        self.assertIn("案件走査", detail)
+        self.assertIn("候補作成", detail)
+        self.assertIn("結合・並べ替え・判定", detail)
+        self.assertIn("詳細取得", detail)
+        # 2-character, exact, exclude, and OR keep meaning.
+        meta = {}
+        rows = self.store.search_cases(
+            {"subject": "請求"}, meta=meta)
+        self.assertEqual(len(rows), 500)
+        self.assertEqual(meta["path"], "案件走査")
+        rows = self.store.search_cases(
+            {"subject": f"請求書の件{self.COMMON}",
+             "subject_match": "exact"})
+        self.assertEqual([r["id"] for r in rows], [self.COMMON])
+        rows = self.store.search_cases(
+            {"subject": "請求書", "subject_match": "exclude"})
+        self.assertEqual(
+            sorted(r["id"] for r in rows),
+            [self.COMMON + 1, self.COMMON + 2])
+        rows = self.store.search_cases(
+            {"subject": "ゼブラ", "sender": "佐藤",
+             "joiner": "OR"})
+        self.assertEqual([r["id"] for r in rows],
+                         [self.COMMON + 1])
+        # Rare term keeps the candidate path.
+        meta = {}
+        rows = self.store.search_cases(
+            {"subject": "ゼブラ"}, meta=meta)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(meta["path"], "候補から")
+        # Narrow status filter still judges filtered mail
+        # directly, ahead of the cover routes.
+        meta = {}
+        rows = self.store.search_cases(
+            {"subject": "ゼブラ", "status": "保留"}, meta=meta)
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(meta["direct_filtered"])
+        # Condition bulk form: every case, cover grouping.
+        meta = {}
+        rows = self.store.search_cases(
+            {"subject": "請求書"}, limit=100000, light=True,
+            meta=meta)
+        self.assertEqual(len(rows), self.COMMON)
+        self.assertEqual(meta["path"], "カバー索引集計")
+        self.assertIn("カバー索引集計",
+                      self.last_detail("条件一括検索"))
+        rows = self.store.search_cases(
+            {"sender": "田中"}, limit=100000, light=True)
+        self.assertEqual(len(rows), self.COMMON + 1)
+
+    def test_read_pool_reuse_and_reset(self):
+        first = self.store._read_connection()
+        underlying = first._conn
+        first.execute(
+            "CREATE TEMP TABLE cand (mid INTEGER PRIMARY KEY)")
+        first.execute("INSERT INTO cand VALUES (1)")
+        first.set_progress_handler(lambda: 1, 1)
+        first.close()
+        second = self.store._read_connection()
+        try:
+            # Same connection, temp table and progress
+            # handler gone, and data written since is seen.
+            self.assertIs(second._conn, underlying)
+            self.assertEqual(second.execute(
+                "SELECT COUNT(*) FROM sqlite_temp_master "
+                "WHERE name = 'cand'").fetchone()[0], 0)
+            self.store.conn.execute(
+                "UPDATE cases SET memo = '新しいメモ' WHERE id = 1")
+            self.store.conn.commit()
+            self.assertEqual(second.execute(
+                "SELECT memo FROM cases WHERE id = 1"
+            ).fetchone()[0], "新しいメモ")
+            # A concurrent borrower gets its own connection.
+            third = self.store._read_connection()
+            try:
+                self.assertIsNot(third._conn, underlying)
+            finally:
+                third.close()
+        finally:
+            second.close()
+
+    def test_db_diagnostics(self):
+        info = self.store.db_info(breakdown=True)
+        diag = info["diagnostics"]
+        self.assertEqual(diag["messages"], self.COMMON + 2)
+        self.assertEqual(diag["cases"], self.COMMON + 2)
+        self.assertEqual(diag["distinct_senders"], 2)
+        self.assertEqual(
+            diag["distinct_subjects"], self.COMMON + 2)
+        self.assertGreater(diag["cover_bytes"], 0)
+        self.assertGreaterEqual(
+            diag["index_bytes"], diag["cover_bytes"])
+        self.assertGreater(diag["fts_bytes"], 0)
+        self.assertIn("索引合計", self.last_detail("容量診断"))
+        self.assertIn("差出人の種類 2",
+                      self.last_detail("容量診断"))
 
 
 if __name__ == "__main__":
