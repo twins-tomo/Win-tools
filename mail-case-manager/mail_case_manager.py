@@ -61,7 +61,7 @@ from pathlib import Path
 
 APP_NAME = "Mail Case Manager"
 DEFAULT_PORT = 39187
-VERSION = "0.9.33"
+VERSION = "0.9.34"
 # Database schema version, recorded in PRAGMA user_version.
 # Bump when a release changes the schema in a way older
 # releases cannot safely read; a database newer than this is
@@ -4137,6 +4137,44 @@ def _normalized_path(path: str) -> str:
         str(Path(path or "").expanduser())))
 
 
+class _PooledReadConnection:
+    """A read connection whose close() returns it to the pool.
+
+    Callers keep the old shape (open, query, close in a
+    finally) while the underlying connection, and its SQLite
+    page cache, survive for the next search or page.  The
+    store resets the connection on return: progress handler
+    cleared, transaction rolled back so no read snapshot is
+    held, and temp tables dropped so the next borrower does
+    not inherit a candidate table."""
+
+    __slots__ = ("_store", "_conn", "_returned")
+
+    def __init__(self, store, conn):
+        object.__setattr__(self, "_store", store)
+        object.__setattr__(self, "_conn", conn)
+        object.__setattr__(self, "_returned", False)
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_conn"),
+                       name)
+
+    def __setattr__(self, name, value):
+        if name in _PooledReadConnection.__slots__:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(object.__getattribute__(self, "_conn"),
+                    name, value)
+
+    def close(self) -> None:
+        if object.__getattribute__(self, "_returned"):
+            return
+        object.__setattr__(self, "_returned", True)
+        object.__getattribute__(self, "_store") \
+            ._release_read_connection(
+                object.__getattribute__(self, "_conn"))
+
+
 class Store:
     # Seconds background migration / index refill wait after
     # startup before touching the disk, so the first page load
@@ -4233,6 +4271,7 @@ class Store:
         # only computed on request and then reused.
         self._db_breakdown: list = []
         self._db_breakdown_at: float | None = None
+        self._db_diagnostics: dict = {}
         # Cases whose title was already synced in the running
         # scan, so an unchanged mail does not re-check it.
         self._title_synced_cases: set[int] | None = None
@@ -4242,6 +4281,13 @@ class Store:
         self._scan_title_changed = 0
         self._prewarm_thread: threading.Thread | None = None
         self._prewarm_pending = False
+        # Idle read connections kept for reuse (see
+        # _read_connection): a fresh connection starts with an
+        # empty SQLite page cache, so every search re-read the
+        # index pages the previous one had just used.
+        self._read_pool: list = []
+        self._read_pool_lock = threading.Lock()
+        self._cover_prewarmed = False
         self._refill_timer: threading.Timer | None = None
         self._closed = False
         self._background_delay = (self.BACKGROUND_DELAY
@@ -4467,12 +4513,22 @@ class Store:
                 args=(missing_indexes,), daemon=True)
             self._index_thread.start()
 
-    # (name, DDL) pairs; the attachment index covers only mail
-    # that has an attachment, so an attachment-name search reads
-    # those rows from the index instead of scanning every body
-    # page to find attachments_json != '[]'.  The missing index
-    # covers only locations already judged missing.
+    # (name, DDL) pairs built in the background on an existing
+    # mailbox.  The attachment index covers only mail that has
+    # an attachment, so an attachment-name search reads those
+    # rows from the index instead of scanning every body page
+    # to find attachments_json != '[]'.  The missing index
+    # covers only locations already judged missing.  The cover
+    # index holds date, case, subject, and sender in date
+    # order, so a subject/sender search can walk it newest
+    # first and stop at the cap without touching message rows
+    # (bodies included) at all; it is tens of MB on a large
+    # mailbox, against the body index at gigabytes.
     _PARTIAL_INDEXES = (
+        ("idx_messages_cover",
+         "CREATE INDEX IF NOT EXISTS idx_messages_cover "
+         "ON messages(date_iso DESC, id DESC, case_id, "
+         "subject, sender)"),
         ("idx_messages_attachments",
          "CREATE INDEX IF NOT EXISTS idx_messages_attachments "
          "ON messages(case_id, date_iso, attachments_json) "
@@ -4498,7 +4554,8 @@ class Store:
             conn.execute("PRAGMA busy_timeout = 2000")
             conn.execute("PRAGMA synchronous = NORMAL")
             done = 0
-            for _name, ddl in indexes:
+            for name, ddl in indexes:
+                build_started = time.monotonic()
                 while True:
                     self._wait_scan_idle()
                     try:
@@ -4508,6 +4565,11 @@ class Store:
                         if "locked" not in str(exc).lower():
                             raise
                         time.sleep(0.5)
+                # How long the first build actually took on
+                # this mailbox, so the next version's estimate
+                # rests on the real figure, not a synthetic one.
+                log_timing("索引作成", time.monotonic()
+                           - build_started, detail=name)
                 done += 1
                 self._bg_set("index", done=done)
             self._bg_set("index", state="done", done=done)
@@ -4519,6 +4581,10 @@ class Store:
             conn.close()
             with self.lock:
                 self._index_building = False
+            # The cover index may just have appeared; pull its
+            # pages in now instead of on the first search.
+            if not self._closed:
+                self.start_prewarm()
 
     def wait_index_build(self, timeout: float | None = None) -> bool:
         self._background_wake.set()
@@ -4987,6 +5053,14 @@ class Store:
                           self._snapshot_timer):
                 if timer is not None:
                     timer.cancel()
+        with self._read_pool_lock:
+            pooled = list(self._read_pool)
+            self._read_pool.clear()
+        for conn in pooled:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
         self.checkpoint_wal()
         with self.lock:
             self.conn.close()
@@ -5014,23 +5088,98 @@ class Store:
             freelist = conn.execute(
                 "PRAGMA freelist_count").fetchone()[0]
             if breakdown:
+                diag_started = time.monotonic()
                 try:
                     # dbstat is not in every SQLite build; the
                     # page and freelist figures above are the
-                    # fallback.
-                    rows = [(r[0], int(r[1])) for r in conn.execute(
-                        "SELECT name, SUM(pgsize) FROM dbstat "
-                        "GROUP BY name ORDER BY 2 DESC LIMIT 8")]
+                    # fallback.  Every name is read so the
+                    # totals below (all indexes, the full-text
+                    # index) are exact, not top-8 sums.
+                    all_rows = [(r[0], int(r[1]))
+                                for r in conn.execute(
+                                    "SELECT name, SUM(pgsize) "
+                                    "FROM dbstat GROUP BY name "
+                                    "ORDER BY 2 DESC")]
                 except sqlite3.Error:
-                    rows = []
+                    all_rows = []
+                rows = all_rows[:8]
+                sizes = dict(all_rows)
+                total_bytes = page_size * page_count
+                diagnostics = {
+                    "index_bytes": sum(
+                        size for name, size in all_rows
+                        if name.startswith("idx_")),
+                    "fts_bytes": sum(
+                        size for name, size in all_rows
+                        if name.startswith("messages_fts")),
+                    "cover_bytes": sizes.get(
+                        "idx_messages_cover", 0),
+                    "messages_bytes": sizes.get("messages", 0),
+                    "total_bytes": total_bytes,
+                }
+                # Distinct subject/sender counts say how much
+                # a dictionary form could save; counted only
+                # here, on request, index-only when the cover
+                # index exists.
+                indexed = (" INDEXED BY idx_messages_cover"
+                           if self._cover_index_ready(conn)
+                           else "")
+                try:
+                    diagnostics["messages"] = int(conn.execute(
+                        "SELECT COUNT(*) FROM messages"
+                    ).fetchone()[0])
+                    diagnostics["cases"] = int(conn.execute(
+                        "SELECT COUNT(*) FROM cases"
+                    ).fetchone()[0])
+                    diagnostics["distinct_subjects"] = int(
+                        conn.execute(
+                            "SELECT COUNT(DISTINCT subject) "
+                            f"FROM messages{indexed}"
+                        ).fetchone()[0])
+                    diagnostics["distinct_senders"] = int(
+                        conn.execute(
+                            "SELECT COUNT(DISTINCT sender) "
+                            f"FROM messages{indexed}"
+                        ).fetchone()[0])
+                except sqlite3.Error:
+                    pass
                 with self.lock:
                     self._db_breakdown = rows
                     self._db_breakdown_at = time.time()
+                    self._db_diagnostics = diagnostics
+                # One log line with the figures a speed
+                # question needs, so they can be read back
+                # from app.log without reopening the page.
+                def share(size):
+                    return (f"{size * 100 / total_bytes:.1f}%"
+                            if total_bytes else "-")
+                log_timing(
+                    "容量診断",
+                    time.monotonic() - diag_started,
+                    detail=(
+                        f"DB {fmt_bytes(total_bytes)} / "
+                        f"索引合計 "
+                        f"{fmt_bytes(diagnostics['index_bytes'])} "
+                        f"({share(diagnostics['index_bytes'])}) / "
+                        f"全文索引 "
+                        f"{fmt_bytes(diagnostics['fts_bytes'])} "
+                        f"({share(diagnostics['fts_bytes'])}) / "
+                        f"件名・差出人索引 "
+                        f"{fmt_bytes(diagnostics['cover_bytes'])} / "
+                        f"メール表 "
+                        f"{fmt_bytes(diagnostics['messages_bytes'])} / "
+                        f"案件 {diagnostics.get('cases', '-')} 件 / "
+                        f"メール {diagnostics.get('messages', '-')} 通 / "
+                        f"件名の種類 "
+                        f"{diagnostics.get('distinct_subjects', '-')} / "
+                        f"差出人の種類 "
+                        f"{diagnostics.get('distinct_senders', '-')}"))
         finally:
             conn.close()
         with self.lock:
             cached = list(self._db_breakdown)
             cached_at = self._db_breakdown_at
+            diagnostics = dict(self._db_diagnostics)
         return {
             "db_bytes": file_size(self.db_path),
             "wal_bytes": file_size(
@@ -5041,6 +5190,7 @@ class Store:
             "freelist_bytes": freelist * page_size,
             "breakdown": cached,
             "breakdown_at": cached_at,
+            "diagnostics": diagnostics,
             "fts_external": self._fts_external,
             "fts_rebuilding": self._fts_rebuilding,
             "storage_migrating": self._storage_migrating,
@@ -6752,8 +6902,14 @@ class Store:
         self._search_generation += 1
         self._search_cache.clear()
 
+    # Idle read connections retained for reuse.  Each carries
+    # a 128MB page cache ceiling, so the pool stays small;
+    # concurrent borrowers beyond it get a fresh connection
+    # that is closed on return instead of retained.
+    _READ_POOL_MAX = 4
+
     def _read_connection(self):
-        """A short-lived read connection for aggregate/list queries.
+        """A pooled read connection for aggregate/list queries.
 
         Running these on the store connection meant holding the
         store lock for the whole cold scan, which blocked small
@@ -6763,17 +6919,131 @@ class Store:
         connection reads a WAL snapshot without either lock.
         Background migration/refill write from other connections
         and never move this connection's total_changes, so they
-        do not invalidate the aggregate cache either."""
-        conn = sqlite3.connect(str(self.db_path), timeout=30)
-        conn.row_factory = sqlite3.Row
+        do not invalidate the aggregate cache either.
+
+        The connection itself is reused (close() returns it):
+        a fresh connection has an empty page cache, so every
+        search used to re-read the index pages the previous
+        search or page had just brought in.  Reuse is safe
+        because returning resets it (see
+        _release_read_connection); in particular the read
+        transaction is rolled back, so the next borrower sees
+        current data, not the snapshot the last one held."""
+        with self._read_pool_lock:
+            conn = (self._read_pool.pop()
+                    if self._read_pool else None)
+        if conn is None:
+            conn = sqlite3.connect(
+                str(self.db_path), timeout=30,
+                check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA busy_timeout = 30000")
+                conn.execute("PRAGMA cache_size = -131072")
+                conn.execute("PRAGMA mmap_size = 268435456")
+                conn.execute("PRAGMA temp_store = MEMORY")
+            except sqlite3.Error:
+                pass
+            self._register_functions(conn)
+        return _PooledReadConnection(self, conn)
+
+    def _release_read_connection(self, conn) -> None:
+        """Reset a borrowed read connection and pool it.
+
+        Anything left behind by the borrower -- a regex
+        progress handler, an open read transaction holding a
+        WAL snapshot, candidate/filter temp tables -- must
+        not leak into the next borrower's work.  A connection
+        that cannot be reset cleanly is closed instead."""
         try:
-            conn.execute("PRAGMA busy_timeout = 30000")
-            conn.execute("PRAGMA cache_size = -131072")
-            conn.execute("PRAGMA mmap_size = 268435456")
+            conn.set_progress_handler(None, 0)
+            if conn.in_transaction:
+                conn.rollback()
+            leftovers = conn.execute(
+                "SELECT type, name FROM sqlite_temp_master "
+                "WHERE type IN ('table', 'view')").fetchall()
+            for kind, name in leftovers:
+                quoted = '"' + str(name).replace('"', '""') + '"'
+                conn.execute(
+                    f"DROP {kind.upper()} IF EXISTS temp.{quoted}")
+            if conn.in_transaction:
+                conn.rollback()
         except sqlite3.Error:
-            pass
-        self._register_functions(conn)
-        return conn
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+            return
+        with self._read_pool_lock:
+            keep = (not self._closed
+                    and len(self._read_pool) < self._READ_POOL_MAX)
+            if keep:
+                self._read_pool.append(conn)
+        if not keep:
+            conn.close()
+
+    @staticmethod
+    def _cover_index_ready(conn) -> bool:
+        """Whether the subject/sender cover index exists yet.
+
+        It is built in the background on an existing mailbox,
+        so searches check and keep the old path until it
+        appears; the check itself is one schema lookup."""
+        try:
+            return conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' "
+                "AND name = 'idx_messages_cover'").fetchone() \
+                is not None
+        except sqlite3.Error:
+            return False
+
+    @staticmethod
+    def _fts_candidate_estimate(conn, match_expr: str,
+                                cap: int = 5001) -> int:
+        """Candidate count for a MATCH, counted only to cap.
+
+        Route choice (cover-index walk against candidate join)
+        needs to know whether a term is common, not its exact
+        count, and counting tens of thousands of postings to
+        learn that would spend the time being saved.  A
+        return of cap means "at least cap"."""
+        return int(conn.execute(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM messages_fts "
+            "WHERE messages_fts MATCH ? LIMIT ?)",
+            (match_expr, cap)).fetchone()[0])
+
+    # Newest-mail sample for route choice, and how many of
+    # them must match to call a term common without asking
+    # the full-text index.  200 of 10,000 is 2 percent, the
+    # density at which a 260,000-mail mailbox holds about
+    # 5,000 matches, matching the estimate cap above.  The
+    # sample is also the whole added cost of a rare term,
+    # so it stays at a few milliseconds of index entries.
+    _COVER_SAMPLE = 10000
+    _COVER_SAMPLE_COMMON = 200
+
+    @classmethod
+    def _cover_sample_matches(cls, conn, where: str,
+                              params: list) -> int:
+        """Matches among the newest sample of the cover index.
+
+        Asking the full-text index whether a term is common
+        can itself be the expensive part cold (a common
+        address domain's trigram postings), which would spend
+        the saving before the cover walk starts.  The cover
+        index is prewarmed and sequential, so counting
+        matches in its newest entries is cheap; a term common
+        in recent mail takes the cover route on that alone.
+        A term rare recently but common long ago falls
+        through to the capped full-text estimate, so the
+        sample never makes that shape slower than before."""
+        return int(conn.execute(
+            "SELECT COUNT(*) FROM ("
+            "SELECT subject, sender, date_iso, case_id "
+            "FROM messages INDEXED BY idx_messages_cover "
+            "ORDER BY date_iso DESC, id DESC LIMIT ?) m "
+            f"WHERE {where}",
+            [cls._COVER_SAMPLE] + list(params)).fetchone()[0])
 
     def _cached(self, key, compute):
         """Aggregate cache.  compute(conn) runs on a read
@@ -7157,6 +7427,30 @@ class Store:
             return not thread.is_alive()
         return True
 
+    def _prewarm_cover_index(self) -> None:
+        """Pull the subject/sender cover index into cache.
+
+        One index-only pass over date/subject/sender brings
+        its pages into the OS cache and into the pooled read
+        connection that later searches borrow, so the first
+        subject/sender search after launch does not pay the
+        cold reads.  Once per launch is enough; while the
+        index is still being built in the background this is
+        a no-op and the build's completion re-runs prewarm."""
+        if self._cover_prewarmed or self._scan_active:
+            return
+        conn = self._read_connection()
+        try:
+            if not self._cover_index_ready(conn):
+                return
+            conn.execute(
+                "SELECT SUM(length(subject) + length(sender)) "
+                "FROM messages INDEXED BY idx_messages_cover"
+            ).fetchone()
+            self._cover_prewarmed = True
+        finally:
+            conn.close()
+
     def _prewarm(self) -> None:
         _lower_thread_priority()
         started = time.monotonic()
@@ -7198,6 +7492,7 @@ class Store:
             # aggregates already cached, and prewarm reads would
             # only compete for the same disk.
             steps = [
+                ("件名・差出人索引", self._prewarm_cover_index),
                 ("統計", lambda: self.stats()),
                 ("件数", lambda: self.count_cases(
                     date_from=date_from, date_to=date_to)),
@@ -7547,6 +7842,10 @@ class Store:
         whole result."""
         started = time.monotonic()
         fetch_limit = limit + 1
+        diag: dict = {"path": "", "candidates": None,
+                      "candidates_estimate": None,
+                      "cand_seconds": 0.0, "folder_seconds": 0.0,
+                      "finish_seconds": 0.0}
         use_regex = bool(cond.get("regex"))
         case_sensitive = bool(cond.get("case_sensitive"))
 
@@ -7676,15 +7975,21 @@ class Store:
         # Both forms are the definition of the condition,
         # so the result is the same either way.
         parts_direct: list[tuple[str, list]] = []
+        # Which field each part judges, so a search made only
+        # of subject/sender conditions can take the cover
+        # index routes below.
+        part_fields: list[str] = []
         folder_spec: dict | None = None
 
         def add_part(sql, params, fts_expr, covered,
-                     direct_sql=None, direct_params=None):
+                     direct_sql=None, direct_params=None,
+                     field=""):
             parts.append((sql, params, fts_expr, covered))
             parts_direct.append((
                 sql if direct_sql is None else direct_sql,
                 params if direct_params is None
                 else direct_params))
+            part_fields.append(field)
         keyword_terms = cond_terms(cond, "keyword")
         if keyword_terms:
             term_clauses = []
@@ -7702,12 +8007,14 @@ class Store:
                     "keyword", sql, params, keyword_terms,
                     ["subject", "sender", "recipients", "body_text"])
                 add_part(sql, params, None, False,
-                         direct_sql, direct_params)
+                         direct_sql, direct_params,
+                         field="keyword")
             else:
                 fts_expr, covered = fts_narrowing(
                     "keyword", keyword_terms,
                     ["subject", "sender", "recipients", "body_text"])
-                add_part(sql, params, fts_expr, covered)
+                add_part(sql, params, fts_expr, covered,
+                         field="keyword")
         for key, column in field_map.items():
             terms = cond_terms(cond, key)
             if not terms:
@@ -7731,13 +8038,14 @@ class Store:
                         f"NOT ({sql})", params
                     sql, params = negate(key, sql, params, terms, [])
                     add_part(sql, params, None, False,
-                             direct_sql, direct_params)
+                             direct_sql, direct_params,
+                             field=key)
                 else:
                     # Skip the JSON parse for the majority of
                     # mail that has no attachment at all.
                     sql = ("(m.attachments_json != '[]' AND "
                            f"({sql}))")
-                    add_part(sql, params, None, False)
+                    add_part(sql, params, None, False, field=key)
                 continue
             sql, params = combine(
                 [expr(column, term, exact_mode(key)) for term in terms],
@@ -7755,7 +8063,7 @@ class Store:
                 sql, params = negate(key, sql, params, terms,
                                      fts_columns)
                 add_part(sql, params, None, False,
-                         direct_sql, direct_params)
+                         direct_sql, direct_params, field=key)
                 continue
             fts_expr, covered = (None, False)
             if key in ("subject", "sender", "recipients", "body"):
@@ -7772,7 +8080,7 @@ class Store:
                 fts_expr, _covered = fts_narrowing(
                     key, terms, ["recipients"])
                 covered = False
-            add_part(sql, params, fts_expr, covered)
+            add_part(sql, params, fts_expr, covered, field=key)
         header_name = (cond.get("header_name") or "").strip()
         header_terms = cond_terms(cond, "header_value")
         if header_name and header_terms:
@@ -7790,7 +8098,8 @@ class Store:
                  cond_terms_joiner(cond, "header_value"),
                  1 if use_regex else 0,
                  1 if case_sensitive else 0,
-                 1 if exact_mode("header_value") else 0], None, False)
+                 1 if exact_mode("header_value") else 0], None, False,
+                field="header_value")
         folder_terms = cond_terms(cond, "folder")
         if folder_terms:
             inner, params = combine(
@@ -7823,7 +8132,7 @@ class Store:
                 f"WHERE l.message_id = m.id AND l.present = 1 "
                 f"AND ({inner}))")
             add_part(folder_sql, [], None, False,
-                     direct_sql, params)
+                     direct_sql, params, field="folder")
 
         joiner = "OR" if cond.get("joiner") == "OR" else "AND"
         # Case-level conditions (status, new flag, tag) do not
@@ -7835,6 +8144,7 @@ class Store:
         case_params: list = []
         msg_where: list[str] = []
         msg_params: list = []
+        msg_where_kinds: list[str] = []
         if cond.get("date_from") or cond.get("date_to"):
             # Local calendar dates, like every other date
             # filter (see local_date_range_utc); the plain
@@ -7845,13 +8155,16 @@ class Store:
                     cond.get("date_from", ""), cond.get("date_to", ""))
             except ValueError:
                 msg_where.append("1 = 0")
+                msg_where_kinds.append("date")
             else:
                 if start:
                     msg_where.append("m.date_iso >= ?")
                     msg_params.append(start)
+                    msg_where_kinds.append("date")
                 if end:
                     msg_where.append("m.date_iso < ?")
                     msg_params.append(end)
+                    msg_where_kinds.append("date")
         if cond.get("status"):
             case_where.append("c.status = ?")
             case_params.append(cond["status"])
@@ -7873,12 +8186,14 @@ class Store:
             case_params.extend(clause_params)
         if cond.get("has_attachment"):
             msg_where.append("m.attachments_json != '[]'")
+            msg_where_kinds.append("attachment")
         if cond.get("only_new"):
             case_where.append("c.new_flag = 1")
         if cond.get("only_missing"):
             msg_where.append(
                 "NOT EXISTS (SELECT 1 FROM locations l "
                 "WHERE l.message_id = m.id AND l.present = 1)")
+            msg_where_kinds.append("missing")
         extra_where = case_where + msg_where
         extra_params = case_params + msg_params
 
@@ -8173,9 +8488,18 @@ class Store:
                 picked = conn.execute(
                     sql, params + [fetch_limit]).fetchall()
             direct_used = True
+            diag["path"] = "絞り込み案件から直接判定"
             return finish(conn, picked)
 
         def finish(conn, picked):
+            finish_started = time.monotonic()
+            try:
+                return finish_rows(conn, picked)
+            finally:
+                diag["finish_seconds"] += \
+                    time.monotonic() - finish_started
+
+        def finish_rows(conn, picked):
             if light:
                 return [{"id": int(r["cid"]),
                          "new_flag": int(r["new_flag"])}
@@ -8209,6 +8533,140 @@ class Store:
                     rows.append(row)
             return rows
 
+        cover_used = False
+
+        def run_cover(conn):
+            """Subject/sender-only search without the join.
+
+            The candidate path joins every matching mail back
+            to its row and groups all of them before the limit
+            can cut, which is the slow shape for a common
+            subject/sender term, and a 2-character term has no
+            candidates at all.  Two shapes avoid it, chosen by
+            a capped candidate estimate so a rare term keeps
+            the candidate path and does not get slower:
+
+            - Detail search walks cases newest-first, judging
+              each case's mail, and stops at the limit.  The
+              walk is budgeted: if the limit is not reached
+              within the budget and more cases remain, it
+              falls back instead of walking the whole mailbox
+              for a term that turned out rare in recent cases.
+            - The fallback, and condition bulk operations
+              (which need every case, so cannot stop early),
+              group matches from the cover index alone, then
+              join only the distinct cases.
+
+            Narrow status/tag/date filters have already had
+            their chance in run_direct, which runs first.
+            Every clause is the same parts_direct/msg_where/
+            case_where the other paths judge, so the meaning
+            is unchanged; only the driving order differs."""
+            nonlocal cover_used
+            if (use_regex or not parts
+                    or any(field not in ("subject", "sender")
+                           for field in part_fields)
+                    or not self._cover_index_ready(conn)):
+                return None
+            date_only = all(kind == "date"
+                            for kind in msg_where_kinds)
+            match_clauses = ["(" + f" {joiner} ".join(
+                sql for sql, _p in parts_direct) + ")"]
+            match_params: list = []
+            for _sql, part_params in parts_direct:
+                match_params.extend(part_params)
+            match_clauses.extend(msg_where)
+            match_params.extend(msg_params)
+            match_where = " AND ".join(match_clauses)
+            if candidate_match:
+                estimate_started = time.monotonic()
+                sample = self._cover_sample_matches(
+                    conn, match_where, match_params)
+                diag["sample_matches"] = sample
+                if sample < self._COVER_SAMPLE_COMMON:
+                    estimate = self._fts_candidate_estimate(
+                        conn, candidate_match)
+                    diag["candidates_estimate"] = estimate
+                    diag["cand_seconds"] += \
+                        time.monotonic() - estimate_started
+                    if estimate <= 5000:
+                        return None
+                else:
+                    diag["cand_seconds"] += \
+                        time.monotonic() - estimate_started
+
+            def cover_grouping():
+                nonlocal cover_used
+                if not date_only:
+                    return None
+                picked_cols = (
+                    "c.id AS cid, c.new_flag AS new_flag"
+                    if light else
+                    "c.id AS cid, g.match_count AS match_count")
+                where = ""
+                params = list(match_params)
+                if case_where:
+                    where = (" WHERE "
+                             + " AND ".join(case_where))
+                    params.extend(case_params)
+                picked = conn.execute(
+                    f"SELECT {picked_cols} FROM ("
+                    "SELECT m.case_id AS cid, COUNT(*) AS match_count "
+                    "FROM messages m "
+                    "INDEXED BY idx_messages_cover "
+                    f"WHERE {match_where} GROUP BY m.case_id) g "
+                    "CROSS JOIN cases c ON c.id = g.cid"
+                    + where
+                    + " ORDER BY c.last_message_at DESC, c.id DESC "
+                      "LIMIT ?",
+                    params + [fetch_limit]).fetchall()
+                cover_used = True
+                diag["path"] = "カバー索引集計"
+                return finish(conn, picked)
+
+            if light:
+                return cover_grouping()
+            budget = 10000
+            case_clauses = list(case_where)
+            exists_sql = (
+                "EXISTS (SELECT 1 FROM messages m "
+                "WHERE m.case_id = c.id AND " + match_where + ")")
+            case_clauses.append(exists_sql)
+            # Pick first, count after: the match count is
+            # only needed for the picked cases, not for every
+            # matching case inside the budget.
+            picked = conn.execute(
+                "SELECT p.cid AS cid, "
+                "(SELECT COUNT(*) FROM messages m "
+                "WHERE m.case_id = p.cid AND " + match_where
+                + ") AS match_count FROM ("
+                "SELECT c.id AS cid, c.last_message_at "
+                "FROM (SELECT id, status, tags, new_flag, "
+                "last_message_at FROM cases "
+                "ORDER BY last_message_at DESC, id DESC "
+                "LIMIT ?) c WHERE "
+                + " AND ".join(case_clauses)
+                + " ORDER BY c.last_message_at DESC, c.id DESC "
+                  "LIMIT ?) p "
+                "ORDER BY p.last_message_at DESC, p.cid DESC",
+                match_params + [budget] + case_params
+                + match_params + [fetch_limit]).fetchall()
+            if len(picked) >= fetch_limit:
+                cover_used = True
+                diag["path"] = "案件走査"
+                return finish(conn, picked)
+            more = conn.execute(
+                "SELECT 1 FROM cases "
+                "ORDER BY last_message_at DESC, id DESC "
+                "LIMIT 1 OFFSET ?", (budget,)).fetchone()
+            if more is None:
+                # The budget covered every case, so the
+                # picked set is complete.
+                cover_used = True
+                diag["path"] = "案件走査"
+                return finish(conn, picked)
+            return cover_grouping()
+
         # A read connection, not the store lock: a long search must
         # not block badge clicks and page loads behind it (and
         # background writes do not block it either, under WAL).
@@ -8225,36 +8683,81 @@ class Store:
                   else contextlib.nullcontext()):
                 rows = self._search_cases_run(
                     conn, candidate_match, parts, run,
-                    run_case_driven, run_direct, folder_spec)
+                    run_case_driven, run_direct, folder_spec,
+                    run_cover=run_cover, diag=diag)
         except sqlite3.OperationalError:
             if getattr(_regex_deadline_local, "timed_out", False):
                 raise RegexTimeoutError(regex_timeout_message())
             raise
         finally:
             conn.close()
-            log_timing(
-                "詳細検索", time.monotonic() - started,
+            total_seconds = time.monotonic() - started
+            # Stage breakdown like the top search: candidate
+            # creation, the main join/group/sort (the residue),
+            # and fetching picked cases' details.  The light
+            # form is the condition bulk operations' search,
+            # logged under its own name so the two entrances
+            # can be told apart in the log.
+            join_seconds = max(
+                0.0, total_seconds - diag["cand_seconds"]
+                - diag["folder_seconds"]
+                - diag["finish_seconds"])
+            detail = (
                 f"結果 {len(rows) if 'rows' in locals() else 0} 件 / "
+                f"経路 {diag['path'] or '-'} / "
                 f"FTS候補絞り込み {'あり' if candidate_match else 'なし'} / "
-                f"組み合わせ {joiner}"
-                + (" / 正規表現" if use_regex else ""))
+                f"組み合わせ {joiner}")
+            if diag["candidates"] is not None:
+                detail += f" / 候補 {diag['candidates']} 件"
+            if diag["candidates_estimate"] is not None:
+                estimate = diag["candidates_estimate"]
+                detail += (f" / 候補推定 {estimate} 件"
+                           + ("以上" if estimate >= 5001 else ""))
+            if diag.get("sample_matches") is not None:
+                detail += (f" / 新着標本一致 "
+                           f"{diag['sample_matches']} 件")
+            detail += (
+                f" / 候補作成 {diag['cand_seconds']:.3f}秒")
+            if diag["folder_seconds"]:
+                detail += (
+                    f" / フォルダ作成 "
+                    f"{diag['folder_seconds']:.3f}秒")
+            detail += (
+                f" / 結合・並べ替え・判定 {join_seconds:.3f}秒"
+                f" / 詳細取得 {diag['finish_seconds']:.3f}秒")
+            if use_regex:
+                detail += " / 正規表現"
+            log_timing(
+                "条件一括検索" if light else "詳細検索",
+                total_seconds, detail)
         if meta is not None:
             meta["truncated"] = len(rows) > limit
             meta["full_scan_reasons"] = (
-                [] if direct_used else full_scan_reasons)
+                [] if direct_used or cover_used
+                else full_scan_reasons)
             meta["fts_narrowed"] = bool(candidate_match)
             meta["direct_filtered"] = direct_used
+            meta["path"] = diag["path"]
+            meta["candidates_estimate"] = \
+                diag["candidates_estimate"]
         return rows[:limit]
 
     @staticmethod
     def _search_cases_run(conn, candidate_match, parts, run,
                           run_case_driven, run_direct=None,
-                          folder_spec=None):
+                          folder_spec=None, run_cover=None,
+                          diag=None):
+        diag = diag if diag is not None else {}
         if run_direct is not None:
             rows = run_direct(conn)
             if rows is not None:
                 return rows
+        if run_cover is not None:
+            rows = run_cover(conn)
+            if rows is not None:
+                return rows
         if folder_spec is not None:
+            folder_started = time.monotonic()
             conn.execute(
                 "CREATE TEMP TABLE folder_ids "
                 "(mid INTEGER PRIMARY KEY)")
@@ -8264,12 +8767,16 @@ class Store:
                 "WHERE l.present = 1 AND ("
                 + folder_spec["inner"] + ")",
                 folder_spec["params"])
+            diag["folder_seconds"] = \
+                diag.get("folder_seconds", 0.0) \
+                + time.monotonic() - folder_started
         if candidate_match:
             # Materialize candidates in a temp table: the
             # planner then scans the messages case index and
             # probes the temp table instead of fetching every
             # candidate message row, and an empty candidate
             # set is known before the main query runs.
+            cand_started = time.monotonic()
             conn.execute(
                 "CREATE TEMP TABLE cand (mid INTEGER PRIMARY KEY)")
             conn.execute(
@@ -8277,10 +8784,16 @@ class Store:
                 "WHERE messages_fts MATCH ?", (candidate_match,))
             count = conn.execute(
                 "SELECT COUNT(*) FROM cand").fetchone()[0]
+            diag["candidates"] = int(count)
+            diag["cand_seconds"] = diag.get("cand_seconds", 0.0) \
+                + time.monotonic() - cand_started
+            diag["path"] = "候補から" if count else "候補なし"
             rows = run(conn, True, count) if count else []
         elif not parts:
+            diag["path"] = "案件から"
             rows = run_case_driven(conn)
         else:
+            diag["path"] = "全体走査"
             rows = run(conn, False)
         # No exact-scan fallback when the index yields
         # nothing: fts_trigram is only true once the index is
@@ -8704,21 +9217,37 @@ class Store:
                 f"FTS候補絞り込み {'あり' if fts_used else 'なし'}")
             if diag["candidates"] is not None:
                 detail += f" / 候補 {diag['candidates']} 件"
+            if diag.get("candidates_estimate") is not None:
+                estimate = diag["candidates_estimate"]
+                detail += (f" / 候補推定 {estimate} 件"
+                           + ("以上" if estimate >= 5001 else ""))
+            if diag.get("sample_matches") is not None:
+                detail += (f" / 新着標本一致 "
+                           f"{diag['sample_matches']} 件")
             if diag["filter_cases"] is not None:
                 detail += (f" / 絞り込み案件 "
                            f"{diag['filter_cases']} 件")
             if diag["range_messages"] is not None:
                 detail += (f" / 範囲内メール "
                            f"{diag['range_messages']} 通")
+            total_seconds = time.monotonic() - started
+            # What the named stages do not cover is the main
+            # query itself: joining candidates back to mail
+            # rows, sorting, and the cap.  Naming the residue
+            # is what separates that cost from candidate
+            # creation in the log.
+            join_seconds = max(0.0, total_seconds
+                               - diag["filter_seconds"]
+                               - diag["cand_seconds"])
             detail += (
                 f" / 絞り込み作成 {diag['filter_seconds']:.3f}秒"
-                f" / 候補作成 {diag['cand_seconds']:.3f}秒")
+                f" / 候補作成 {diag['cand_seconds']:.3f}秒"
+                f" / 結合・並べ替え・その他 {join_seconds:.3f}秒")
             if use_regex:
                 detail += " / 正規表現"
             if truncated:
                 detail += " / 上限で切り捨て"
-            log_timing("トップ検索",
-                       time.monotonic() - started, detail)
+            log_timing("トップ検索", total_seconds, detail)
         with self.lock:
             if self._search_generation == generation:
                 if len(self._search_cache) > 32:
@@ -8964,6 +9493,65 @@ class Store:
                 + " LIMIT ?",
                 params + [fetch_limit]).fetchall()
             return capped(rows, False)
+
+        # Subject/sender searches can walk the cover index
+        # newest first and stop at the cap, judging the exact
+        # clauses on index entries alone.  That is the fast
+        # shape for a common term (the candidate join reads
+        # every matching message row before the cap can cut)
+        # and for a 2-character term (no trigram candidates
+        # exist, so the old path scanned message rows).  A
+        # rare indexable term keeps the candidate path, which
+        # answers from a handful of postings; the capped
+        # estimate is what tells the two apart without
+        # counting every posting.  A narrow status/tag/date
+        # filter still goes first (direct_exact), as before.
+        if columns in (["subject"], ["sender"]) \
+                and self._cover_index_ready(conn):
+            if case_filter:
+                direct = direct_exact()
+                if direct is not None:
+                    return direct
+            covered_terms = [t for t in terms if indexable(t)]
+            clauses, params = [], []
+            for term in terms:
+                clause, sub_params = exact_clause(term)
+                clauses.append(clause)
+                params.extend(sub_params)
+            neg_clauses, neg_params = absence_clauses(excluded)
+            clauses.extend(neg_clauses)
+            params.extend(neg_params)
+            where = " AND ".join(clauses) if clauses else "1 = 1"
+            use_cover = True
+            if terms and covered_terms and fts_ready:
+                estimate_started = time.monotonic()
+                sample = self._cover_sample_matches(
+                    conn, where, params)
+                diag["sample_matches"] = sample
+                if sample >= self._COVER_SAMPLE_COMMON:
+                    use_cover = True
+                else:
+                    estimate = self._fts_candidate_estimate(
+                        conn, self._fts_match_expr(
+                            covered_terms, columns))
+                    diag["candidates_estimate"] = estimate
+                    use_cover = estimate > TOP_SEARCH_LIMIT
+                diag["cand_seconds"] += \
+                    time.monotonic() - estimate_started
+            if use_cover:
+                if case_filter:
+                    ensure_filter()
+                    where += (" AND m.case_id IN "
+                              "(SELECT id FROM case_filt)")
+                diag["path"] = "カバー索引走査"
+                rows = conn.execute(
+                    "SELECT m.id, m.case_id FROM messages m "
+                    "INDEXED BY idx_messages_cover "
+                    f"WHERE {where} "
+                    "ORDER BY m.date_iso DESC, m.id DESC "
+                    "LIMIT ?",
+                    params + [fetch_limit]).fetchall()
+                return capped(rows, False)
 
         if not terms:
             # Exclusion only: newest mail not containing the
@@ -16337,26 +16925,32 @@ pollScan();
             if date_order == "desc":
                 messages = list(reversed(messages))
 
-            def attachment_save_html(action, button_label, note):
+            save_fallback = params.get("save_fallback", "")
+
+            def attachment_save_html(action, button_label,
+                                     fallback_key):
                 # The button asks the server to open the OS
                 # folder dialog on this PC and save into the
-                # chosen folder.  The folded manual form is
-                # the fallback for when no dialog can be
-                # shown; it posts a typed directory instead.
+                # chosen folder.  No explanation or manual
+                # form is shown normally; only when the dialog
+                # could not be opened does the redirect come
+                # back with save_fallback naming this button,
+                # and then the typed-directory form appears
+                # under it as the way through.
+                fallback_html = ""
+                if save_fallback == fallback_key:
+                    fallback_html = f"""
+ <div class="small" style="margin-top:4px">ダイアログが開けなかったため、保存先を直接入力してください。同名ファイルは上書きせず、名前の後ろに (1)、(2) を付けます。このPCから開いているときだけ使えます。</div>
+ <form method="post" action="{action}" style="margin-top:4px">
+  <input type="hidden" name="csrf" value="{app.csrf}">
+  <label>保存先ディレクトリ <input name="directory" size="50" placeholder="例: C:\\Users\\名前\\Downloads\\案件添付"></label>
+  <button type="submit" class="sub">入力した保存先へ保存</button>
+ </form>"""
                 return f"""
  <form method="post" action="{action}" class="save-attachments-form" style="margin-top:8px">
   <input type="hidden" name="csrf" value="{app.csrf}">
   <button type="submit" class="sub">{esc(button_label)}</button>
-  <span class="small">{note}</span>
- </form>
- <details>
-  <summary class="small">ダイアログが開けない場合は保存先を直接入力</summary>
-  <form method="post" action="{action}" style="margin-top:4px">
-   <input type="hidden" name="csrf" value="{app.csrf}">
-   <label>保存先ディレクトリ <input name="directory" size="50" placeholder="例: C:\\Users\\名前\\Downloads\\案件添付"></label>
-   <button type="submit" class="sub">入力した保存先へ保存</button>
-  </form>
- </details>"""
+ </form>{fallback_html}"""
 
             blocks = []
             for message in messages:
@@ -16429,11 +17023,7 @@ pollScan();
                     attachment_links += attachment_save_html(
                         f"/message/{message['id']}/save-attachments",
                         "このメールの添付ファイルを保存",
-                        f"このメールの添付 {fmt_num(len(attachments))} 件を"
-                        "保存します。ボタンを押すと、このPCで保存先を"
-                        "選ぶダイアログが開きます。同名ファイルは"
-                        "上書きせず、名前の後ろに (1)、(2) を付けます。"
-                        "このPCから開いているときだけ使えます。")
+                        f"message-{message['id']}")
                 raw_link = (f" <a href='/message/{message['id']}/raw'>.emlで保存</a>"
                             if original["status"] == "matched"
                             and original["raw"] else "")
@@ -16604,22 +17194,9 @@ pollScan();
                     "このまま保存すると現在の保存内容を"
                     "上書きします。不要ならページを"
                     "再読み込みしてください。</div>")
-            last_save_dir = store.get_setting(
-                "attachment_save_dir", "")
             case_attachment_save_html = attachment_save_html(
                 f"/case/{case_id}/save-attachments",
-                "すべての添付ファイルを保存",
-                f"この案件の全メールの添付 "
-                f"{fmt_num(store.case_attachment_count(case_id))} 件を"
-                "保存します。表示中のメールだけではありません。"
-                "ボタンを押すと、このPCで保存先を選ぶダイアログが"
-                "開きます。"
-                + (f"前回の保存先 {esc(last_save_dir)} から開きます。"
-                   if last_save_dir else "")
-                + "同名ファイルは上書きせず、名前の後ろに "
-                "(1)、(2) を付けます。原本が見つからない添付は"
-                "飛ばして、終わったときに知らせます。"
-                "このPCから開いているときだけ使えます。")
+                "すべての添付ファイルを保存", "case")
             content = f"""
 {notice}
 <div class="card">
@@ -17290,6 +17867,24 @@ document.querySelectorAll(
                         for name, size in info["breakdown"])
                     + " <a href='/sources?breakdown=1'>"
                       "内訳を更新</a>")
+                diag = info.get("diagnostics") or {}
+                if diag.get("total_bytes"):
+                    def share(size):
+                        return (f"{size * 100 / diag['total_bytes']:.1f}%")
+                    breakdown_html += (
+                        f"<br>索引合計 {fmt_bytes(diag['index_bytes'])}"
+                        f" (DBの{share(diag['index_bytes'])}) / "
+                        f"全文索引 {fmt_bytes(diag['fts_bytes'])}"
+                        f" (DBの{share(diag['fts_bytes'])}) / "
+                        f"件名・差出人索引 "
+                        f"{fmt_bytes(diag['cover_bytes'])} / "
+                        f"メール表 {fmt_bytes(diag['messages_bytes'])}"
+                        f"<br>案件 {fmt_num(diag.get('cases', 0))} 件 / "
+                        f"メール {fmt_num(diag.get('messages', 0))} 通 / "
+                        f"件名の種類 "
+                        f"{fmt_num(diag.get('distinct_subjects', 0))} / "
+                        f"差出人の種類 "
+                        f"{fmt_num(diag.get('distinct_senders', 0))}")
             else:
                 breakdown_html = (
                     "<br><a href='/sources?breakdown=1'>"
@@ -17703,22 +18298,30 @@ pollBulk();
             return message
 
         def save_attachments_redirect(self, case_id, form,
-                                      save, empty_message):
+                                      save, empty_message,
+                                      fallback_key="case"):
             """Choose a folder, save attachments, report.
 
             save(directory, progress) does the saving for a
             whole case or for one mail.  A typed directory
-            (the folded fallback form) is used as given;
+            (the fallback form shown after a dialog failure)
+            is used as given;
             otherwise the OS folder dialog opens on this PC
             and this request waits for the choice.  The
             dialog and the file writing both happen on the
             PC running the app, so an allowed device may
             not start this: only a browser on this PC can.
             """
-            def back(message):
-                self.redirect(
-                    f"/case/{case_id}?msg="
-                    + urllib.parse.quote(message))
+            def back(message, fallback=False):
+                target = (f"/case/{case_id}?msg="
+                          + urllib.parse.quote(message))
+                if fallback:
+                    # The dialog could not be opened: come
+                    # back with the typed-directory form
+                    # shown under the button that was pressed.
+                    target += ("&save_fallback="
+                               + urllib.parse.quote(fallback_key))
+                self.redirect(target)
 
             if not self.is_loopback_client():
                 back("添付ファイルの保存は、このPCから"
@@ -17731,7 +18334,8 @@ pollBulk();
                         store.get_setting(
                             "attachment_save_dir", ""))
                 except ValueError as exc:
-                    back(f"保存できませんでした: {exc}")
+                    back(f"保存できませんでした: {exc}",
+                         fallback=True)
                     return
                 if directory is None:
                     back("添付ファイルの保存を"
@@ -18046,7 +18650,8 @@ pollBulk();
                         store.save_message_attachments(
                             message_id, directory,
                             progress=progress),
-                    "このメールに添付ファイルはありません")
+                    "このメールに添付ファイルはありません",
+                    fallback_key=f"message-{message_id}")
             elif path == "/settings/auto-quick-scan":
                 try:
                     minutes = int(form.get("minutes") or "")
