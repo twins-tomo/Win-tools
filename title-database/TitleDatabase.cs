@@ -152,6 +152,8 @@ namespace TitleDatabaseApp
                     "\"sort_order\" INTEGER NOT NULL DEFAULT 0, " +
                     "\"edited_at\" TEXT, " +
                     "\"deleted\" INTEGER NOT NULL DEFAULT 0)", null);
+            Execute("CREATE TABLE IF NOT EXISTS \"_title_settings\" (" +
+                    "\"key\" TEXT PRIMARY KEY, \"value\" TEXT)", null);
             EnsureColumn("_title_databases", "folder_path",
                 "TEXT NOT NULL DEFAULT ''");
             EnsureColumn("_title_databases", "sort_order",
@@ -729,6 +731,10 @@ namespace TitleDatabaseApp
         private string linkParentUuid; // filter: _parent_uuid equals this
         private string linkParentLabel;
         private Button clearLinkButton;
+        private SplitContainer splitContainer;
+        private bool populatingGrid;
+        private string cellFilterColumn;
+        private string cellFilterValue;
         private System.Windows.Forms.Timer searchTimer;
 
         private DatabaseInfo current;
@@ -814,10 +820,22 @@ namespace TitleDatabaseApp
             Controls.Add(statusLabel);
 
             SplitContainer split = new SplitContainer();
+            splitContainer = split;
             split.Size = new Size(1100, 640);
             split.Dock = DockStyle.Fill;
             split.Orientation = Orientation.Vertical;
             split.SplitterDistance = 270;
+            int savedSplitter;
+            if (int.TryParse(GetSetting("splitter"), out savedSplitter) &&
+                savedSplitter >= 180 && savedSplitter <= 900)
+                split.SplitterDistance = savedSplitter;
+            split.SplitterMoved += delegate
+            {
+                SetSetting("splitter",
+                    splitContainer.SplitterDistance.ToString(
+                        CultureInfo.InvariantCulture));
+            };
+            split.MouseDoubleClick += delegate { FitTreeWidth(); };
             split.Panel1MinSize = 180;
             split.Panel2MinSize = 420;
             Controls.Add(split);
@@ -966,6 +984,8 @@ namespace TitleDatabaseApp
             {
                 linkParentUuid = null;
                 linkParentLabel = null;
+                cellFilterColumn = null;
+                cellFilterValue = null;
                 SearchAndDisplay();
             });
             clearLinkButton.Enabled = false;
@@ -992,6 +1012,26 @@ namespace TitleDatabaseApp
                 if (!OpenLinkedDatabase()) EditRow();
             };
             grid.ColumnHeaderMouseClick += OnColumnHeaderClick;
+            grid.ColumnDividerDoubleClick +=
+                delegate(object sender, DataGridViewColumnDividerDoubleClickEventArgs e)
+                {
+                    if (e.ColumnIndex >= 0 &&
+                        e.ColumnIndex < displayedColumns.Count)
+                        grid.Columns[e.ColumnIndex].Width =
+                            FitColumnWidth(displayedColumns[e.ColumnIndex]);
+                    e.Handled = true;
+                };
+            grid.ColumnWidthChanged +=
+                delegate(object sender, DataGridViewColumnEventArgs e)
+                {
+                    if (populatingGrid) return;
+                    int index = e.Column.Index;
+                    if (index >= 0 && index < displayedColumns.Count)
+                        SetSetting(ColumnWidthKey(displayedColumns[index]),
+                            e.Column.Width.ToString(
+                                CultureInfo.InvariantCulture));
+                };
+            grid.CellMouseDown += OnGridCellMouseDown;
             grid.KeyDown += OnGridKeyDown;
             grid.AllowDrop = true;
             grid.DragEnter += OnDragEnter;
@@ -1084,6 +1124,9 @@ namespace TitleDatabaseApp
                 crossSearchCheck.Checked);
             targetCombo.Enabled = hasDatabase;
             if (addColumnButton != null) addColumnButton.Enabled = hasDatabase;
+            if (clearLinkButton != null)
+                clearLinkButton.Enabled = linkParentUuid != null ||
+                    cellFilterColumn != null;
             if (crossTargetButton != null)
                 crossTargetButton.Enabled = crossSearchCheck != null &&
                     crossSearchCheck.Checked;
@@ -2215,7 +2258,10 @@ namespace TitleDatabaseApp
                             ? row[columns.Count + 1] : "";
                         data.Uuid = row.Length > columns.Count + 2
                             ? row[columns.Count + 2] : "";
-                        if (MatchesSearch(data, terms, regex, targetName))
+                        if (MatchesSearch(data, terms, regex, targetName) &&
+                            (cellFilterColumn == null ||
+                             string.Equals(DisplayValue(data, cellFilterColumn),
+                                 cellFilterValue, StringComparison.Ordinal)))
                             displayedRows.Add(data);
                     }
                 }
@@ -2249,9 +2295,14 @@ namespace TitleDatabaseApp
             countLabel.Text = "表示 " + displayedRows.Count.ToString("N0", CultureInfo.CurrentCulture) +
                 "件 / 全" + totalCount.ToString("N0", CultureInfo.CurrentCulture) + "件" +
                 (linkParentUuid != null
-                    ? "（" + (linkParentLabel ?? "") + "で絞り込み中）" : "");
+                    ? "（" + (linkParentLabel ?? "") + "で絞り込み中）" : "") +
+                (cellFilterColumn != null
+                    ? "（" + cellFilterColumn + " = " +
+                      (cellFilterValue.Length == 0 ? "空" : cellFilterValue) +
+                      " で絞り込み中）" : "");
             if (clearLinkButton != null)
-                clearLinkButton.Enabled = linkParentUuid != null;
+                clearLinkButton.Enabled = linkParentUuid != null ||
+                    cellFilterColumn != null;
             statusLabel.Text = cross
                 ? "横断検索: " + scope.Count.ToString(CultureInfo.InvariantCulture) +
                     "データベース / " + dbPath
@@ -2352,8 +2403,134 @@ namespace TitleDatabaseApp
                 CompareOptions.IgnoreCase);
         }
 
+        // When no saved widths are in play and the fitted columns are
+        // wider than the grid, shrink them proportionally so no
+        // horizontal scrollbar is needed.
+        private void ShrinkColumnsToFit()
+        {
+            if (grid.Columns.Count == 0 || grid.ClientSize.Width <= 0)
+                return;
+            foreach (DataGridViewColumn column in grid.Columns)
+            {
+                int index = column.Index;
+                if (index < displayedColumns.Count &&
+                    GetSetting(ColumnWidthKey(displayedColumns[index])) != null)
+                    return; // user-set widths win
+            }
+            int total = 0;
+            foreach (DataGridViewColumn column in grid.Columns)
+                total += column.Width;
+            int available = grid.ClientSize.Width - 4;
+            if (total <= available) return;
+            foreach (DataGridViewColumn column in grid.Columns)
+            {
+                int shrunk = column.Width * available / total;
+                column.Width = shrunk < 50 ? 50 : shrunk;
+            }
+        }
+
+        private string GetSetting(string key)
+        {
+            try
+            {
+                List<string[]> rows = db.Query(
+                    "SELECT \"value\" FROM \"_title_settings\" " +
+                    "WHERE \"key\" = ?", new string[] { key });
+                return rows.Count > 0 ? rows[0][0] : null;
+            }
+            catch { return null; }
+        }
+
+        private void SetSetting(string key, string value)
+        {
+            try
+            {
+                db.Execute("INSERT OR REPLACE INTO \"_title_settings\" " +
+                    "(\"key\", \"value\") VALUES (?, ?)",
+                    new string[] { key, value });
+            }
+            catch (Exception ex) { Logger.Write("Save setting failed: " + ex); }
+        }
+
+        private string ColumnWidthKey(string columnName)
+        {
+            string scope = CrossSearchEnabled() || current == null
+                ? "横断" : current.Name;
+            return "colwidth|" + scope + "|" + columnName;
+        }
+
+        // Width that fits the longest displayed value (and the header).
+        private int FitColumnWidth(string columnName)
+        {
+            string longest = columnName;
+            foreach (RowData row in displayedRows)
+            {
+                string value = DisplayValue(row, columnName);
+                if (value.Length > longest.Length) longest = value;
+            }
+            int width = TextRenderer.MeasureText(longest, grid.Font).Width + 18;
+            if (width < 50) width = 50;
+            return width;
+        }
+
+        private void FitTreeWidth()
+        {
+            int widest = 180;
+            Stack<TreeNode> stack = new Stack<TreeNode>();
+            foreach (TreeNode node in databaseTree.Nodes) stack.Push(node);
+            while (stack.Count > 0)
+            {
+                TreeNode node = stack.Pop();
+                int width = TextRenderer.MeasureText(node.Text,
+                    databaseTree.Font).Width + node.Level * 20 + 60;
+                if (width > widest) widest = width;
+                foreach (TreeNode child in node.Nodes) stack.Push(child);
+            }
+            if (widest > 900) widest = 900;
+            splitContainer.SplitterDistance = widest;
+        }
+
+        private void OnGridCellMouseDown(object sender,
+            DataGridViewCellMouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Right || e.RowIndex < 0 ||
+                e.ColumnIndex < 0) return;
+            grid.ClearSelection();
+            grid.Rows[e.RowIndex].Selected = true;
+            grid.CurrentCell = grid.Rows[e.RowIndex].Cells[e.ColumnIndex];
+            string columnName = displayedColumns[e.ColumnIndex];
+            string value = Convert.ToString(
+                grid.Rows[e.RowIndex].Cells[e.ColumnIndex].Value) ?? "";
+            ContextMenuStrip menu = new ContextMenuStrip();
+            string label = value.Length == 0
+                ? "「" + columnName + "」が空の行で絞り込む"
+                : "「" + columnName + "」が「" + value + "」の行で絞り込む";
+            ToolStripMenuItem filterItem = new ToolStripMenuItem(label);
+            filterItem.Click += delegate
+            {
+                cellFilterColumn = columnName;
+                cellFilterValue = value;
+                SearchAndDisplay();
+            };
+            menu.Items.Add(filterItem);
+            if (cellFilterColumn != null)
+            {
+                ToolStripMenuItem clearItem =
+                    new ToolStripMenuItem("絞り込みを解除する");
+                clearItem.Click += delegate
+                {
+                    cellFilterColumn = null;
+                    cellFilterValue = null;
+                    SearchAndDisplay();
+                };
+                menu.Items.Add(clearItem);
+            }
+            menu.Show(grid, grid.PointToClient(Cursor.Position));
+        }
+
         private void PopulateGrid()
         {
+            populatingGrid = true;
             grid.SuspendLayout();
             grid.Columns.Clear();
             grid.Rows.Clear();
@@ -2363,7 +2540,11 @@ namespace TitleDatabaseApp
                 column.HeaderText = displayedColumns[i];
                 column.Name = "col" + i.ToString(CultureInfo.InvariantCulture);
                 column.SortMode = DataGridViewColumnSortMode.Programmatic;
-                column.Width = EstimateColumnWidth(displayedColumns[i]);
+                int savedWidth;
+                column.Width = int.TryParse(
+                    GetSetting(ColumnWidthKey(displayedColumns[i])),
+                    out savedWidth) && savedWidth >= 30
+                    ? savedWidth : FitColumnWidth(displayedColumns[i]);
                 grid.Columns.Add(column);
                 if (i == sortColumn)
                 {
@@ -2379,7 +2560,9 @@ namespace TitleDatabaseApp
                 int index = grid.Rows.Add(cells);
                 grid.Rows[index].Tag = row;
             }
+            ShrinkColumnsToFit();
             grid.ResumeLayout();
+            populatingGrid = false;
             grid.SelectionChanged -= OnGridSelectionChanged;
             grid.SelectionChanged += OnGridSelectionChanged;
             UpdateButtons();
@@ -2522,15 +2705,46 @@ namespace TitleDatabaseApp
             }
         }
 
+        // Explorer-style folder picker (the modern file dialog in
+        // folder mode), falling back to the classic dialog.
+        private string PickFolderExplorerStyle()
+        {
+            try
+            {
+                using (OpenFileDialog dialog = new OpenFileDialog())
+                {
+                    dialog.Title = "取り込むフォルダを選んでください";
+                    dialog.ValidateNames = false;
+                    dialog.CheckFileExists = false;
+                    dialog.CheckPathExists = true;
+                    dialog.FileName = "このフォルダを取り込む";
+                    dialog.Filter = "フォルダ|*.none";
+                    if (dialog.ShowDialog(this) != DialogResult.OK)
+                        return null;
+                    string folder = Path.GetDirectoryName(dialog.FileName);
+                    return string.IsNullOrEmpty(folder) ? null : folder;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Write("Explorer folder picker failed: " + ex);
+                using (FolderBrowserDialog dialog = new FolderBrowserDialog())
+                {
+                    dialog.Description = "取り込むフォルダを選んでください。" +
+                        "サブフォルダはアプリ内のフォルダになります。";
+                    dialog.ShowNewFolderButton = false;
+                    return dialog.ShowDialog(this) == DialogResult.OK
+                        ? dialog.SelectedPath : null;
+                }
+            }
+        }
+
         private void ImportFolder()
         {
-            using (FolderBrowserDialog dialog = new FolderBrowserDialog())
+            string picked = PickFolderExplorerStyle();
+            if (picked == null) return;
             {
-                dialog.Description = "取り込むフォルダを選んでください。" +
-                    "サブフォルダはアプリ内のフォルダになります。";
-                dialog.ShowNewFolderButton = false;
-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
-                string root = dialog.SelectedPath.TrimEnd(
+                string root = picked.TrimEnd(
                     Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
                 string rootName = Path.GetFileName(root);
                 if (rootName.Length == 0) rootName = "取り込み";
