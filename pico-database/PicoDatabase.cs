@@ -17,14 +17,14 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("pico Database")]
 [assembly: AssemblyCompany("Win-tools")]
 [assembly: AssemblyDescription("Episode and title lists in SQLite, with import, search and display.")]
-[assembly: AssemblyVersion("0.10.0.0")]
-[assembly: AssemblyFileVersion("0.10.0.0")]
+[assembly: AssemblyVersion("0.10.1.0")]
+[assembly: AssemblyFileVersion("0.10.1.0")]
 
 namespace PicoDatabaseApp
 {
     internal static class Program
     {
-        public const string Version = "0.10.0";
+        public const string Version = "0.10.1";
         private static Mutex singleInstance;
 
         [STAThread]
@@ -3229,12 +3229,20 @@ namespace PicoDatabaseApp
         {
             string fallback = Path.Combine(
                 AppDomain.CurrentDomain.BaseDirectory,
-                "title-database.sqlite3");
+                "pico-database.sqlite3");
             try
             {
-                if (File.Exists(IniPath()))
+                string iniPath = IniPath();
+                if (!File.Exists(iniPath))
                 {
-                    foreach (string line in File.ReadAllLines(IniPath()))
+                    string oldIniPath = Path.Combine(
+                        AppDomain.CurrentDomain.BaseDirectory,
+                        "title-database.ini");
+                    if (File.Exists(oldIniPath)) iniPath = oldIniPath;
+                }
+                if (File.Exists(iniPath))
+                {
+                    foreach (string line in File.ReadAllLines(iniPath))
                     {
                         if (line.StartsWith("dbPath=") &&
                             line.Length > 7)
@@ -3302,7 +3310,7 @@ namespace PicoDatabaseApp
             {
                 dialog.Title = "新規データベースファイル";
                 dialog.Filter = "SQLiteデータベース (*.sqlite3)|*.sqlite3";
-                dialog.FileName = "title-database.sqlite3";
+                dialog.FileName = "pico-database.sqlite3";
                 if (dialog.ShowDialog(this) == DialogResult.OK)
                     SwitchDbFile(dialog.FileName);
             }
@@ -3814,7 +3822,7 @@ namespace PicoDatabaseApp
         {
             foreach (char c in Path.GetInvalidFileNameChars())
                 name = name.Replace(c, '_');
-            return name.Trim().Length == 0 ? "title-database" : name.Trim();
+            return name.Trim().Length == 0 ? "pico-database" : name.Trim();
         }
 
         private void ShowHelp()
@@ -3847,7 +3855,7 @@ namespace PicoDatabaseApp
                 "各レコードの編集日時は自動で保存され、「編集日時を表示」で" +
                 "見られます。削除したレコードは「最適化」するまで保持されます。\n\n" +
                 "列見出しのクリックで並べ替え、行のダブルクリックで編集できます。\n\n" +
-                "データは title-database.sqlite3 に保存されます。" +
+                "データは pico-database.sqlite3 に保存されます。" +
                 "バックアップは、アプリを閉じてこのファイルをコピーしてください。",
                 "使い方", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }

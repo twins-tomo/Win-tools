@@ -2,7 +2,7 @@
 rem pico Database launcher.
 rem Builds PicoDatabase.exe from PicoDatabase.cs on first run and after
 rem a version change, using the C# compiler that ships with Windows.
-rem No downloads and no PowerShell. Data stays in title-database.sqlite3.
+rem No downloads and no PowerShell. Data stays in pico-database.sqlite3.
 setlocal
 cd /d "%~dp0"
 
