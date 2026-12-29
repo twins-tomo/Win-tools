@@ -1,0 +1,4 @@
+data/
+python/
+chat-mapping.json
+__pycache__/
