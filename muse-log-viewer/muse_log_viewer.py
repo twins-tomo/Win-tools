@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Muse log viewer v0.1.0
+"""Muse log viewer v0.2.0
 
 ダウンロードした Muse のチャットログ (エクスポート zip 内の manifest.json) を
 ブログ風の時系列で表示し、検索、チャット選択表示、メッセージの移動と
@@ -7,6 +7,7 @@
 待ち受けは 127.0.0.1 のみ。元のエクスポートファイルは書き換えない。
 """
 import argparse
+import calendar as calendar_module
 import hashlib
 import html
 import json
@@ -26,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 APP_NAME = "Muse log viewer"
 DEFAULT_PORT = 39189
 MAIN_CHAT_ID = "main"
@@ -49,9 +50,10 @@ def setup_logging(data_dir):
     fh = logging.FileHandler(data_dir / "app.log", encoding="utf-8")
     fh.setFormatter(fmt)
     log.addHandler(fh)
-    sh = logging.StreamHandler(sys.stdout)
-    sh.setFormatter(fmt)
-    log.addHandler(sh)
+    if sys.stdout is not None:
+        sh = logging.StreamHandler(sys.stdout)
+        sh.setFormatter(fmt)
+        log.addHandler(sh)
 
 
 def parse_time(value):
@@ -92,6 +94,20 @@ def is_safe_zip_path(name):
     return ".." not in parts
 
 
+GROUP_ORDER = ["開発", "監視", "毎朝", "その他"]
+
+
+def default_group_name(name, kind="side"):
+    """チャット名の接頭辞から初期グループを決める。メインは単独表示。"""
+    if kind == "main":
+        return ""
+    text = (name or "").strip()
+    for prefix in ("開発", "監視", "毎朝"):
+        if text.startswith(prefix + ":") or text.startswith(prefix + "："):
+            return prefix
+    return "その他"
+
+
 class Store:
     def __init__(self, data_dir, app_dir=None):
         self.data_dir = Path(data_dir)
@@ -119,7 +135,8 @@ class Store:
                     kind TEXT NOT NULL DEFAULT 'side',
                     color TEXT NOT NULL DEFAULT '#2563eb',
                     visible INTEGER NOT NULL DEFAULT 1,
-                    sort_order INTEGER NOT NULL DEFAULT 0
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    group_name TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS messages (
                     turn_id TEXT PRIMARY KEY,
@@ -168,9 +185,24 @@ class Store:
                 );
                 """
             )
+            # v0.1.0 のDBへの移行: グループ列を足し、接頭辞から初期値を入れる
+            columns = [r["name"] for r in self.conn.execute(
+                "PRAGMA table_info(chats)").fetchall()]
+            if "group_name" not in columns:
+                self.conn.execute(
+                    "ALTER TABLE chats ADD COLUMN group_name"
+                    " TEXT NOT NULL DEFAULT ''")
+            for row in self.conn.execute(
+                    "SELECT id, name, kind FROM chats WHERE group_name=''"
+            ).fetchall():
+                group = default_group_name(row["name"], row["kind"])
+                if group:
+                    self.conn.execute(
+                        "UPDATE chats SET group_name=? WHERE id=?",
+                        (group, row["id"]))
             self.conn.execute(
-                "INSERT OR IGNORE INTO chats(id, name, kind, color, visible, sort_order)"
-                " VALUES (?, ?, 'main', ?, 1, 0)",
+                "INSERT OR IGNORE INTO chats(id, name, kind, color, visible,"
+                " sort_order, group_name) VALUES (?, ?, 'main', ?, 1, 0, '')",
                 (MAIN_CHAT_ID, "メインチャット", PALETTE[0]),
             )
 
@@ -204,7 +236,7 @@ class Store:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def ensure_chat(self, chat_id, name, kind="side"):
+    def ensure_chat(self, chat_id, name, kind="side", group_name=None):
         with self.lock:
             row = self.conn.execute(
                 "SELECT * FROM chats WHERE id=?", (chat_id,)
@@ -213,11 +245,13 @@ class Store:
                 return dict(row)
             count = self.conn.execute("SELECT COUNT(*) AS n FROM chats").fetchone()["n"]
             color = PALETTE[count % len(PALETTE)]
+            if group_name is None:
+                group_name = default_group_name(name or chat_id, kind)
             with self.conn:
                 self.conn.execute(
-                    "INSERT INTO chats(id, name, kind, color, visible, sort_order)"
-                    " VALUES (?, ?, ?, ?, 1, ?)",
-                    (chat_id, name or chat_id, kind, color, count),
+                    "INSERT INTO chats(id, name, kind, color, visible,"
+                    " sort_order, group_name) VALUES (?, ?, ?, ?, 1, ?, ?)",
+                    (chat_id, name or chat_id, kind, color, count, group_name),
                 )
             return dict(
                 self.conn.execute("SELECT * FROM chats WHERE id=?", (chat_id,)).fetchone()
@@ -233,18 +267,55 @@ class Store:
             for cid in visible_ids:
                 self.conn.execute("UPDATE chats SET visible=1 WHERE id=?", (cid,))
 
-    def update_chat(self, chat_id, name, color):
+    def update_chat(self, chat_id, name, color, group_name=None):
         if not re.fullmatch(r"#[0-9a-fA-F]{6}", color or ""):
             color = PALETTE[0]
         with self.lock, self.conn:
-            if name:
-                self.conn.execute(
-                    "UPDATE chats SET name=?, color=? WHERE id=?", (name, color, chat_id)
-                )
-            else:
-                self.conn.execute(
-                    "UPDATE chats SET color=? WHERE id=?", (color, chat_id)
-                )
+            row = self.conn.execute(
+                "SELECT name, kind FROM chats WHERE id=?", (chat_id,)
+            ).fetchone()
+            if row is None:
+                return
+            new_name = name or row["name"]
+            if group_name is None:
+                group_name = default_group_name(new_name, row["kind"]) \
+                    if row["kind"] != "main" else ""
+                # 既存グループを勝手に変えない: 空欄で送られたときだけ初期値
+                current = self.conn.execute(
+                    "SELECT group_name FROM chats WHERE id=?", (chat_id,)
+                ).fetchone()["group_name"]
+                group_name = current or group_name
+            elif row["kind"] == "main":
+                group_name = ""
+            elif not group_name.strip():
+                group_name = default_group_name(new_name, row["kind"])
+            self.conn.execute(
+                "UPDATE chats SET name=?, color=?, group_name=? WHERE id=?",
+                (new_name, color, group_name.strip(), chat_id),
+            )
+
+    def set_group_visibility(self, group_name, visible):
+        with self.lock, self.conn:
+            self.conn.execute(
+                "UPDATE chats SET visible=? WHERE group_name=? AND kind<>'main'",
+                (1 if visible else 0, group_name),
+            )
+
+    def collapsed_groups(self):
+        try:
+            value = json.loads(self.get_setting("collapsed_groups", "[]"))
+            return set(value) if isinstance(value, list) else set()
+        except ValueError:
+            return set()
+
+    def set_group_collapsed(self, group_name, collapsed):
+        groups = self.collapsed_groups()
+        if collapsed:
+            groups.add(group_name)
+        else:
+            groups.discard(group_name)
+        self.set_setting("collapsed_groups",
+                         json.dumps(sorted(groups), ensure_ascii=False))
 
     # --- import ---
     def _auto_import_mapping(self):
@@ -285,7 +356,8 @@ class Store:
                 "SELECT COUNT(*) AS n FROM chats WHERE id=?", (cid,)
             ).fetchone()["n"]
             self.ensure_chat(cid, entry.get("title") or entry.get("name") or cid,
-                             entry.get("kind") or "side")
+                             entry.get("kind") or "side",
+                             group_name=entry.get("group") or entry.get("group_name"))
             if not before:
                 created += 1
         applied = 0
@@ -711,6 +783,25 @@ class Store:
             counts[key] = counts.get(key, 0) + 1
         return sorted(counts.items(), reverse=True)
 
+    def day_counts(self, chat_ids, year, month):
+        """表示中チャットの、その月の日ごとの件数。"""
+        if not chat_ids:
+            return {}
+        start = datetime(year, month, 1, tzinfo=JST)
+        end = datetime(year + (month == 12), month % 12 + 1, 1, tzinfo=JST)
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT created_ts FROM messages WHERE chat_id IN (%s)"
+                " AND created_ts >= ? AND created_ts < ?"
+                % ",".join("?" * len(chat_ids)),
+                list(chat_ids) + [start.timestamp(), end.timestamp()],
+            ).fetchall()
+        counts = {}
+        for r in rows:
+            day = datetime.fromtimestamp(r["created_ts"], JST).day
+            counts[day] = counts.get(day, 0) + 1
+        return counts
+
     def stats(self):
         with self.lock:
             total = self.conn.execute(
@@ -775,7 +866,10 @@ def render_markdown(content):
             out.append("</%s>" % list_tag)
             list_tag = None
 
-    for line in lines:
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
         stripped = line.strip()
         if stripped.startswith("```"):
             if in_code:
@@ -799,6 +893,24 @@ def render_markdown(content):
             level = min(len(heading.group(1)) + 2, 6)
             out.append("<h%d>%s</h%d>"
                        % (level, _inline(html.escape(heading.group(2))), level))
+            continue
+        if stripped.startswith("|") and index < len(lines) \
+                and re.fullmatch(r"\|?[\s:|-]+\|?", lines[index].strip()) \
+                and "-" in lines[index]:
+            close_list()
+            header = [c.strip() for c in stripped.strip("|").split("|")]
+            index += 1  # 区切り行を飛ばす
+            rows_html = []
+            while index < len(lines) and lines[index].strip().startswith("|"):
+                cells = [c.strip() for c in lines[index].strip().strip("|").split("|")]
+                index += 1
+                rows_html.append("<tr>" + "".join(
+                    "<td>%s</td>" % _inline(html.escape(c)) for c in cells) + "</tr>")
+            out.append(
+                '<div class="table-wrap"><table><thead><tr>%s</tr></thead>'
+                '<tbody>%s</tbody></table></div>'
+                % ("".join("<th>%s</th>" % _inline(html.escape(c)) for c in header),
+                   "".join(rows_html)))
             continue
         bullet = re.match(r"^[-*・]\s+(.*)$", stripped)
         numbered = re.match(r"^\d+[.)]\s+(.*)$", stripped)
@@ -853,46 +965,82 @@ def render_message_body(content, terms=None):
 
 
 CSS = """
-body{font-family:"Yu Gothic UI","Hiragino Sans",sans-serif;margin:0;background:#f6f7f9;color:#1f2430}
-header{background:#1f2430;color:#fff;padding:10px 16px;display:flex;gap:16px;align-items:center;flex-wrap:wrap}
-header h1{font-size:18px;margin:0}
-header .status{font-size:13px;color:#cbd5e1}
+*{box-sizing:border-box}
+body{font-family:"Yu Gothic UI","Hiragino Sans",sans-serif;margin:0;background:#f6f7f9;color:#1f2430;overflow-x:hidden}
+header{background:#1f2430;color:#fff;padding:10px 16px;display:flex;gap:10px 16px;align-items:center;flex-wrap:wrap}
+header h1{font-size:18px;margin:0;overflow-wrap:anywhere}
+header .status{font-size:13px;color:#cbd5e1;overflow-wrap:anywhere}
 header form{margin-left:auto}
-.layout{display:flex;align-items:flex-start}
-aside{width:300px;flex:0 0 300px;padding:12px;position:sticky;top:0;max-height:100vh;overflow:auto;box-sizing:border-box}
-main{flex:1;padding:12px 20px 90px;min-width:0;box-sizing:border-box}
-.panel{background:#fff;border:1px solid #dde1e8;border-radius:8px;padding:12px;margin-bottom:12px}
-.panel h2{font-size:15px;margin:0 0 8px}
-.chat-row{display:flex;gap:6px;align-items:flex-start;padding:5px 0;border-bottom:1px solid #eef0f4}
+.layout{display:flex;align-items:flex-start;width:100%}
+aside{width:320px;flex:0 1 320px;min-width:0;padding:12px;position:sticky;top:0;max-height:100vh;overflow:auto}
+main{flex:1 1 auto;padding:12px 20px 110px;min-width:0}
+.panel{background:#fff;border:1px solid #dde1e8;border-radius:8px;padding:12px;margin-bottom:12px;min-width:0}
+.panel h2{font-size:15px;margin:0 0 8px;overflow-wrap:anywhere}
+.chat-group{margin:10px 0 4px}
+.group-head{display:flex;gap:6px;align-items:center;background:#eef2f7;border:1px solid #dde1e8;border-radius:6px;padding:6px 8px;min-width:0}
+.group-head .gname{font-weight:700;overflow-wrap:anywhere;min-width:0}
+.group-head .meta{font-size:12px;color:#667085;white-space:nowrap}
+.group-head form{margin-left:auto;flex:0 0 auto}
+.group-head button{padding:2px 8px;font-size:12px;white-space:nowrap}
+.chat-row{display:flex;gap:6px;align-items:flex-start;padding:5px 0 5px 10px;border-bottom:1px solid #eef0f4;min-width:0}
+.chat-row.main-row{padding-left:0}
 .chat-row .dot{width:14px;height:14px;border-radius:3px;margin-top:3px;flex:0 0 14px}
-.chat-row .meta{font-size:12px;color:#667085}
-.chat-row details{font-size:12px}
-.day-head{display:flex;gap:12px;align-items:center;margin:22px 0 8px}
+.chat-row .chat-main{min-width:0;flex:1 1 auto}
+.chat-row .chat-title{overflow-wrap:anywhere;line-height:1.4}
+.chat-row .meta{font-size:12px;color:#667085;overflow-wrap:anywhere}
+.chat-row details{font-size:12px;min-width:0}
+.chat-row details input[type=text]{width:100%;max-width:100%;margin:2px 0}
+.preset-row{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.day-head{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:22px 0 8px}
 .day-head h2{font-size:17px;margin:0}
-.msg{background:#fff;border:1px solid #dde1e8;border-left:5px solid #999;border-radius:8px;padding:10px 14px;margin:8px 0}
+.msg{background:#fff;border:1px solid #dde1e8;border-left:5px solid #999;border-radius:8px;padding:10px 14px;margin:8px 0;min-width:0;overflow-wrap:anywhere}
 .msg.focus{outline:3px solid #f59e0b}
-.msg-head{display:flex;gap:10px;align-items:center;font-size:13px;color:#475467;flex-wrap:wrap}
+.msg-head{display:flex;gap:8px 10px;align-items:center;font-size:13px;color:#475467;flex-wrap:wrap;min-width:0}
 .msg-head .who{font-weight:700;color:#1f2430}
-.msg-head .chat-name{font-weight:700}
-.msg p{margin:6px 0;line-height:1.65;word-break:break-word}
-.msg pre{background:#f1f3f6;padding:10px;overflow:auto;border-radius:6px}
-.msg code{background:#f1f3f6;padding:1px 4px;border-radius:4px}
-.msg pre code{background:none;padding:0}
+.msg-head .chat-name{font-weight:700;overflow-wrap:anywhere;min-width:0}
+.msg p,.msg li,.msg blockquote{margin:6px 0;line-height:1.65;overflow-wrap:anywhere;word-break:break-word}
+.msg ul,.msg ol{padding-left:24px;margin:6px 0}
+.msg a{overflow-wrap:anywhere;word-break:break-all}
+.msg pre{background:#f1f3f6;padding:10px;overflow-x:auto;max-width:100%;border-radius:6px}
+.msg code{background:#f1f3f6;padding:1px 4px;border-radius:4px;overflow-wrap:anywhere}
+.msg pre code{background:none;padding:0;overflow-wrap:normal}
 .msg blockquote{border-left:3px solid #cbd5e1;margin:6px 0;padding-left:10px;color:#475467}
-.msg img.att{max-width:480px;max-height:480px;display:block;margin:8px 0;border:1px solid #dde1e8;border-radius:6px}
+.msg img.att{max-width:min(480px,100%);max-height:480px;width:auto;height:auto;display:block;margin:8px 0;border:1px solid #dde1e8;border-radius:6px}
+.table-wrap{overflow-x:auto;max-width:100%;margin:8px 0}
+.msg table{border-collapse:collapse;max-width:100%}
+.msg th,.msg td{border:1px solid #dde1e8;padding:5px 8px;text-align:left;overflow-wrap:anywhere;vertical-align:top}
 mark{background:#fde68a;padding:0 1px}
 .widget-note{display:inline-block;font-size:12px;color:#667085;border:1px solid #dde1e8;border-radius:999px;padding:2px 10px;margin-top:6px}
-.refs{font-size:13px;margin-top:8px}
-.refs li{margin:2px 0}
-.move-bar{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:2px solid #1f2430;padding:10px 16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;z-index:10}
-.move-bar .count{font-weight:700}
-button,input,select{font:inherit;padding:5px 8px}
-button{cursor:pointer}
-.flash{background:#ecfdf5;border:1px solid #6ee7b7;border-radius:8px;padding:10px 14px;margin:12px 0}
-.error{background:#fef2f2;border:1px solid #fca5a5;border-radius:8px;padding:10px 14px;margin:12px 0}
-.small{font-size:12px;color:#667085}
-.months a{margin-right:8px;white-space:nowrap}
-@media(max-width:800px){.layout{flex-direction:column}aside{width:auto;flex:none;position:static;max-height:none}}
+.refs{font-size:13px;margin-top:8px;overflow-wrap:anywhere}
+.refs ul{padding-left:20px}
+.refs li{margin:2px 0;overflow-wrap:anywhere}
+.move-bar{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:2px solid #1f2430;padding:10px 16px;display:flex;gap:8px 10px;align-items:center;flex-wrap:wrap;z-index:10;max-height:45vh;overflow:auto}
+.move-bar .count{font-weight:700;white-space:nowrap}
+.move-bar label{display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-width:0}
+.move-bar select,.move-bar input{max-width:min(260px,80vw)}
+button,input,select{font:inherit;padding:5px 8px;max-width:100%}
+button{cursor:pointer;white-space:normal;overflow-wrap:anywhere}
+.flash{background:#ecfdf5;border:1px solid #6ee7b7;border-radius:8px;padding:10px 14px;margin:12px 0;overflow-wrap:anywhere}
+.error{background:#fef2f2;border:1px solid #fca5a5;border-radius:8px;padding:10px 14px;margin:12px 0;overflow-wrap:anywhere}
+.small{font-size:12px;color:#667085;overflow-wrap:anywhere}
+.months a{display:inline-block;margin:0 8px 4px 0;white-space:nowrap}
+.search-panel{position:sticky;top:0;z-index:5;box-shadow:0 2px 8px rgba(31,36,48,.08)}
+.search-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.search-row input[type=text]{flex:1 1 220px;min-width:0}
+.search-row select{flex:0 1 auto;min-width:0}
+.calendar{width:100%;border-collapse:collapse;table-layout:fixed}
+.calendar th,.calendar td{border:1px solid #e4e7ec;text-align:center;padding:4px 2px;font-size:13px;vertical-align:top}
+.calendar th{background:#eef2f7}
+.calendar td.empty{background:#f9fafb}
+.calendar td.today{outline:2px solid #2563eb;outline-offset:-2px}
+.calendar td.selected{background:#dbeafe}
+.calendar .dnum{display:block;font-weight:700}
+.calendar .dcount{display:block;font-size:11px;color:#475467}
+.calendar a{color:inherit;text-decoration:none;display:block;overflow-wrap:anywhere}
+.calendar a:hover{text-decoration:underline}
+.cal-nav{display:flex;gap:8px;align-items:center;justify-content:space-between;margin-bottom:8px;flex-wrap:wrap}
+.cal-nav .cal-title{font-weight:700}
+@media(max-width:900px){.layout{flex-direction:column}aside{width:100%;flex:none;position:static;max-height:none}main{width:100%;padding:12px 12px 130px}.search-panel{position:static}}
 """
 
 JS = """
@@ -933,6 +1081,16 @@ function clearSelection(){
   document.querySelectorAll('input.sel').forEach(function(b){b.checked=false;});
   updateCount();
 }
+function toggleGroup(box){
+  const body=new URLSearchParams();
+  body.append('group',box.dataset.group);
+  body.append('visible',box.checked?'1':'0');
+  fetch('/group-visibility',{method:'POST',body:body}).then(function(){location.reload();});
+}
+document.addEventListener('DOMContentLoaded',function(){
+  document.querySelectorAll('input.group-check[data-state="partial"]').forEach(function(b){b.indeterminate=true;});
+  updateCount();
+});
 """
 
 
@@ -1001,6 +1159,143 @@ def render_messages(messages, terms=None, focus_id=None):
     return "\n".join(out)
 
 
+def _chat_row(c, group_names):
+    period = ""
+    if c["min_ts"]:
+        period = "%s から %s" % (fmt_jst(c["min_ts"]), fmt_jst(c["max_ts"]))
+    datalist = "".join('<option value="%s">' % esc(g) for g in group_names)
+    main_cls = " main-row" if c["kind"] == "main" else ""
+    group_field = ""
+    if c["kind"] != "main":
+        group_field = (
+            '<label>グループ <input type="text" name="group_name" value="%s"'
+            ' list="group-names" placeholder="例: 開発"></label>'
+            % esc(c.get("group_name") or ""))
+    return (
+        '<div class="chat-row%s">'
+        '<input type="checkbox" name="visible" value="%s"%s onchange="toggleVisible()">'
+        '<span class="dot" style="background:%s"></span>'
+        '<div class="chat-main"><div class="chat-title">%s</div>'
+        '<div class="meta">%d件 %s</div>'
+        '<details><summary>名前・色・グループを変更</summary>'
+        '<form method="post" action="/chat-update">'
+        '<input type="hidden" name="chat_id" value="%s">'
+        '<label>名前 <input type="text" name="name" value="%s"></label>'
+        '%s'
+        '<label>色 <input type="color" name="color" value="%s"></label> '
+        '<button type="submit">保存</button></form></details>'
+        '</div></div>'
+        % (main_cls, esc(c["id"]), " checked" if c["visible"] else "",
+           esc(c["color"]), esc(c["name"]), c["n"], esc(period),
+           esc(c["id"]), esc(c["name"]), group_field, esc(c["color"])))
+
+
+def render_chat_groups(store, chats):
+    group_names = sorted({c.get("group_name") or "その他" for c in chats
+                          if c["kind"] != "main"},
+                         key=lambda g: (GROUP_ORDER.index(g)
+                                        if g in GROUP_ORDER else len(GROUP_ORDER), g))
+    collapsed = store.collapsed_groups()
+    out = []
+    main_chats = [c for c in chats if c["kind"] == "main"]
+    for c in main_chats:
+        out.append(_chat_row(c, group_names))
+    for group in group_names:
+        members = [c for c in chats
+                   if c["kind"] != "main"
+                   and (c.get("group_name") or "その他") == group]
+        if not members:
+            continue
+        visible_count = sum(1 for c in members if c["visible"])
+        if visible_count == 0:
+            state, checked = "none", ""
+        elif visible_count == len(members):
+            state, checked = "all", " checked"
+        else:
+            state, checked = "partial", " checked"
+        total_msgs = sum(c["n"] for c in members)
+        is_collapsed = group in collapsed
+        out.append(
+            '<div class="chat-group">'
+            '<div class="group-head">'
+            '<input type="checkbox" class="group-check" data-group="%s"'
+            ' data-state="%s"%s onchange="toggleGroup(this)"'
+            ' title="グループ内を一気に表示・非表示">'
+            '<span class="gname">%s</span>'
+            '<span class="meta">%dチャット・%d件</span>'
+            '<form method="post" action="/group-collapse">'
+            '<input type="hidden" name="group" value="%s">'
+            '<input type="hidden" name="collapsed" value="%s">'
+            '<button type="submit">%s</button></form>'
+            '</div>%s</div>'
+            % (esc(group), state, checked, esc(group), len(members),
+               total_msgs, esc(group), "0" if is_collapsed else "1",
+               "開く" if is_collapsed else "閉じる",
+               "" if is_collapsed else "".join(
+                   _chat_row(c, group_names) for c in members)))
+    datalist = ('<datalist id="group-names">%s</datalist>'
+                % "".join('<option value="%s">' % esc(g) for g in group_names))
+    return "\n".join(out) + datalist
+
+
+def render_calendar(store, visible_ids, cal_value, selected_date):
+    months = store.month_counts(visible_ids)
+    if re.fullmatch(r"\d{4}-\d{2}", cal_value or ""):
+        year, month = int(cal_value[:4]), int(cal_value[5:7])
+        if not 1 <= month <= 12:
+            year, month = datetime.now(JST).year, datetime.now(JST).month
+    elif selected_date and re.fullmatch(r"\d{4}-\d{2}-\d{2}", selected_date):
+        year, month = int(selected_date[:4]), int(selected_date[5:7])
+    elif months:
+        latest = months[0][0]
+        year, month = int(latest[:4]), int(latest[5:7])
+    else:
+        now = datetime.now(JST)
+        year, month = now.year, now.month
+    counts = store.day_counts(visible_ids, year, month)
+    prev_year, prev_month = (year - 1, 12) if month == 1 else (year, month - 1)
+    next_year, next_month = (year + 1, 1) if month == 12 else (year, month + 1)
+    today = datetime.now(JST).strftime("%Y-%m-%d")
+    weeks = calendar_module.Calendar(firstweekday=6).monthdayscalendar(year, month)
+    rows = []
+    for week in weeks:
+        cells = []
+        for day in week:
+            if day == 0:
+                cells.append('<td class="empty"></td>')
+                continue
+            date_key = "%04d-%02d-%02d" % (year, month, day)
+            count = counts.get(day, 0)
+            cls = []
+            if date_key == today:
+                cls.append("today")
+            if date_key == selected_date:
+                cls.append("selected")
+            inner = ('<span class="dnum">%d</span>'
+                     '<span class="dcount">%s</span>'
+                     % (day, ("%d件" % count) if count else ""))
+            if count:
+                inner = ('<a href="/?date=%s&cal=%04d-%02d&order=asc"'
+                         ' title="%s の %d件を表示">%s</a>'
+                         % (date_key, year, month, date_key, count, inner))
+            cells.append('<td class="%s">%s</td>' % (" ".join(cls), inner))
+        rows.append("<tr>" + "".join(cells) + "</tr>")
+    clear = ""
+    if selected_date:
+        clear = '<p><a href="/">日付の絞り込みを解除する</a></p>'
+    return (
+        '<div class="cal-nav">'
+        '<a href="/?cal=%04d-%02d">前の月</a>'
+        '<span class="cal-title">%d年%d月</span>'
+        '<a href="/?cal=%04d-%02d">次の月</a></div>'
+        '<table class="calendar"><thead><tr>'
+        '<th>日</th><th>月</th><th>火</th><th>水</th><th>木</th><th>金</th><th>土</th>'
+        '</tr></thead><tbody>%s</tbody></table>'
+        '<p class="small">件数は表示中のチャットで数えています。件数がある日を押すと、その日だけ表示します。</p>%s'
+        % (prev_year, prev_month, year, month, next_year, next_month,
+           "".join(rows), clear))
+
+
 def render_page(store, params, flash="", error=""):
     chats = store.list_chats()
     visible_ids = [c["id"] for c in chats if c["visible"]]
@@ -1015,6 +1310,9 @@ def render_page(store, params, flash="", error=""):
     query = params.get("q", [""])[0].strip()
     focus_id = params.get("focus", [""])[0]
     month = params.get("month", [""])[0]
+    selected_date = params.get("date", [""])[0]
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", selected_date or ""):
+        selected_date = ""
 
     terms = []
     heading = "時系列"
@@ -1039,7 +1337,11 @@ def render_page(store, params, flash="", error=""):
         heading = "検索結果"
     else:
         date_from = date_to = None
-        if re.fullmatch(r"\d{4}-\d{2}", month or ""):
+        if selected_date:
+            date_from = date_param_to_ts(selected_date)
+            date_to = date_param_to_ts(selected_date, end=True)
+            heading = "%s の時系列" % selected_date
+        elif re.fullmatch(r"\d{4}-\d{2}", month or ""):
             year, mon = int(month[:4]), int(month[5:7])
             start = datetime(year, mon, 1, tzinfo=JST)
             end = datetime(year + (mon == 12), mon % 12 + 1, 1, tzinfo=JST)
@@ -1049,40 +1351,29 @@ def render_page(store, params, flash="", error=""):
             chat_ids=visible_ids, order=order, limit=limit,
             date_from=date_from, date_to=date_to)
 
-    # 左側: チャット選択
-    chat_rows = []
-    for c in chats:
-        period = ""
-        if c["min_ts"]:
-            period = "%s から %s" % (fmt_jst(c["min_ts"]), fmt_jst(c["max_ts"]))
-        chat_rows.append(
-            '<div class="chat-row">'
-            '<input type="checkbox" name="visible" value="%s"%s onchange="toggleVisible()">'
-            '<span class="dot" style="background:%s"></span>'
-            '<div><div>%s</div><div class="meta">%d件 %s</div>'
-            '<details><summary>名前と色を変更</summary>'
-            '<form method="post" action="/chat-update">'
-            '<input type="hidden" name="chat_id" value="%s">'
-            '<input type="text" name="name" value="%s" size="18">'
-            '<input type="color" name="color" value="%s">'
-            '<button type="submit">保存</button></form></details>'
-            '</div></div>'
-            % (esc(c["id"]), " checked" if c["visible"] else "",
-               esc(c["color"]), esc(c["name"]), c["n"], esc(period),
-               esc(c["id"]), esc(c["name"]), esc(c["color"])))
-
     months = store.month_counts(visible_ids)
     month_links = " ".join(
         '<a href="/?month=%s&order=asc">%s (%d件)</a>' % (m, m, n)
         for m, n in months)
+    calendar_html = render_calendar(
+        store, visible_ids, params.get("cal", [""])[0], selected_date)
 
     dest_options = "".join(
         '<option value="%s">%s</option>' % (esc(c["id"]), esc(c["name"]))
         for c in chats)
-    scope_options = ('<option value="visible">表示中のチャット</option>'
-                     '<option value="all">全チャット</option>'
-                     + "".join('<option value="chat:%s">%s</option>'
-                               % (esc(c["id"]), esc(c["name"])) for c in chats))
+    scope_value = params.get("scope", ["visible"])[0]
+    role_value = params.get("role", [""])[0]
+
+    def sel_attr(value, current):
+        return " selected" if value == current else ""
+
+    scope_options = (
+        '<option value="visible"%s>表示中のチャット</option>'
+        '<option value="all"%s>全チャット</option>'
+        % (sel_attr("visible", scope_value), sel_attr("all", scope_value))
+        + "".join('<option value="chat:%s"%s>%s</option>'
+                  % (esc(c["id"]), sel_attr("chat:" + c["id"], scope_value),
+                     esc(c["name"])) for c in chats))
 
     moves = store.list_moves(5)
     move_rows = "".join(
@@ -1106,40 +1397,52 @@ def render_page(store, params, flash="", error=""):
         empty_note = ('<div class="panel"><h2>まだ取り込まれていません</h2>'
                       '<p>左側の取り込みから、エクスポートzipか manifest.json を指定してください。</p></div>')
 
+    search_panel = """
+<div class="panel search-panel"><h2>検索</h2>
+<form method="get" action="/">
+<input type="hidden" name="search" value="1">
+<div class="search-row">
+<input type="text" name="q" value="%s" placeholder="キーワード">
+<select name="scope">%s</select>
+<select name="role"><option value=""%s>発言者: 両方</option>
+<option value="user"%s>あなた</option><option value="assistant"%s>Muse</option></select>
+<label class="small">期間 <input type="date" name="from" value="%s"> から
+<input type="date" name="to" value="%s"> まで</label>
+<button type="submit">検索する</button> <a href="/">時系列へ戻る</a>
+</div>
+<p class="small">空白で区切ると両方を含むものだけ出ます。マイナスを付けた語は除外します。例: honto セール -ガチャ</p>
+</form></div>
+""" % (esc(query), scope_options,
+       sel_attr("", role_value), sel_attr("user", role_value),
+       sel_attr("assistant", role_value),
+       esc(params.get("from", [""])[0]), esc(params.get("to", [""])[0]))
+
     return """<!DOCTYPE html>
 <html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>%s v%s</title><style>%s</style></head><body>
-<header><h1>%s</h1><span class="status">起動中 v%s / メッセージ %d件 / チャット %d件 / このPCの中だけで表示しています</span>
+<header><h1>%s</h1><span class="status">起動中 v%s / ポート %d / メッセージ %d件 / チャット %d件 / このPCの中だけで表示しています</span>
 <form method="post" action="/exit" onsubmit="return confirm('終了しますか')"><button type="submit">終了</button></form></header>
 <div class="layout">
 <aside>
 <div class="panel"><h2>表示するチャット</h2>
+<p class="small">グループ見出しのチェックで、グループ内を一気に表示・非表示できます。</p>
 %s
-<form method="post" action="/visibility-preset">
+<form method="post" action="/visibility-preset" class="preset-row">
 <button name="preset" value="all">すべて表示</button>
 <button name="preset" value="none">すべて隠す</button>
 <button name="preset" value="main">メインチャットだけ</button>
 </form></div>
-<div class="panel"><h2>検索</h2>
-<form method="get" action="/">
-<input type="hidden" name="search" value="1">
-<p><input type="text" name="q" value="%s" placeholder="キーワード" style="width:92%%"></p>
-<p class="small">空白で区切ると両方を含むものだけ出ます。マイナスを付けた語は除外します。例: honto セール -ガチャ</p>
-<p><select name="scope">%s</select></p>
-<p><select name="role"><option value="">発言者: 両方</option>
-<option value="user">あなた</option><option value="assistant">Muse</option></select></p>
-<p class="small">期間 <input type="date" name="from" value="%s"> から <input type="date" name="to" value="%s"> まで</p>
-<button type="submit">検索する</button> <a href="/">時系列へ戻る</a>
-</form></div>
-<div class="panel"><h2>年月へ移動</h2><div class="months">%s</div></div>
+<div class="panel"><h2>カレンダー</h2>
+%s
+<h2 style="margin-top:14px">年月へ移動</h2><div class="months">%s</div></div>
 <div class="panel"><h2>取り込み</h2>
 <form method="post" action="/import-upload" enctype="multipart/form-data">
 <p class="small">エクスポートzip、manifest.json、対応表 chat-mapping.json のどれでも指定できます。</p>
 <input type="file" name="file"><br><button type="submit">ファイルを取り込む</button></form>
 <form method="post" action="/import-path">
 <p class="small">大きなzipは、PC上のパスを貼る方が速いです。</p>
-<input type="text" name="path" placeholder="C:\\Users\\...\\export.zip" style="width:92%%"><br>
+<input type="text" name="path" placeholder="C:\\Users\\...\\export.zip" style="width:100%%"><br>
 <button type="submit">パスのファイルを取り込む</button></form>
 <p class="small">再取り込みでは重複を除き、新しい分だけ足します。移動済みの所属は保たれます。zip内のワークスペースファイルは無視し、件数を表示します。</p>
 </div>
@@ -1147,6 +1450,7 @@ def render_page(store, params, flash="", error=""):
 <form method="post" action="/undo"><button type="submit">直前の移動を取り消す</button></form></div>
 </aside>
 <main>
+%s
 %s%s%s
 <h2>%s (%d件)</h2>
 <p><a href="/?order=desc">新しい順</a> / <a href="/?order=asc">古い順</a>
@@ -1166,12 +1470,13 @@ def render_page(store, params, flash="", error=""):
 <script>%s</script>
 </body></html>""" % (
         APP_NAME, VERSION, CSS, APP_NAME, VERSION,
+        getattr(store, "server_port", DEFAULT_PORT),
         stats["messages"], stats["chats"],
-        "\n".join(chat_rows),
-        esc(query), scope_options,
-        esc(params.get("from", [""])[0]), esc(params.get("to", [""])[0]),
+        render_chat_groups(store, chats),
+        calendar_html,
         month_links or "まだありません",
         move_rows,
+        search_panel,
         flash_html, error_html, empty_note,
         esc(heading), total,
         render_messages(messages, terms, focus_id) or "<p>表示するメッセージがありません。</p>",
@@ -1304,13 +1609,26 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.store.set_visibility([])
                 self.redirect("/")
+            elif parsed.path == "/group-visibility":
+                form = self.read_form()
+                self.store.set_group_visibility(
+                    form.get("group", [""])[0],
+                    form.get("visible", ["0"])[0] == "1")
+                self.redirect("/")
+            elif parsed.path == "/group-collapse":
+                form = self.read_form()
+                self.store.set_group_collapsed(
+                    form.get("group", [""])[0],
+                    form.get("collapsed", ["0"])[0] == "1")
+                self.redirect("/")
             elif parsed.path == "/chat-update":
                 form = self.read_form()
                 self.store.update_chat(
                     form.get("chat_id", [""])[0],
                     form.get("name", [""])[0].strip(),
-                    form.get("color", [""])[0])
-                self.redirect("/?msg=" + quote("チャットの名前と色を保存しました。"))
+                    form.get("color", [""])[0],
+                    group_name=form.get("group_name", [None])[0])
+                self.redirect("/?msg=" + quote("チャットの名前・色・グループを保存しました。"))
             elif parsed.path == "/move":
                 form = self.read_form()
                 selected = form.get("sel", [])
@@ -1453,53 +1771,482 @@ def _extract_multipart_large(raw_path, boundary, tmp_dir):
         return out
 
 
+# --- Windows システムトレイ (ctypes のみ。Mail Case Manager と同じ仕様) ---
+_tray_balloon = {"show": None, "pending": [], "shown_at": 0.0}
+_tray_balloon_lock = threading.Lock()
+_tray_state = {"set_ready": None, "ready": False, "stop": None}
+TRAY_BALLOON_GAP_SECONDS = 5.0
+
+
+def _show_tray_balloon_now(show, title, text):
+    with _tray_balloon_lock:
+        _tray_balloon["shown_at"] = time.monotonic()
+    try:
+        show(title, text)
+    except Exception:
+        pass
+
+
+def tray_balloon(title, text, wait_for_gap=False):
+    with _tray_balloon_lock:
+        show = _tray_balloon.get("show")
+        if show is None:
+            _tray_balloon["pending"].append((title, text))
+            return
+        gap = TRAY_BALLOON_GAP_SECONDS - (
+            time.monotonic() - _tray_balloon["shown_at"])
+    if wait_for_gap and gap > 0:
+        timer = threading.Timer(
+            gap, _show_tray_balloon_now, args=(show, title, text))
+        timer.daemon = True
+        timer.start()
+        return
+    _show_tray_balloon_now(show, title, text)
+
+
+def _register_tray_balloon(show):
+    with _tray_balloon_lock:
+        _tray_balloon["show"] = show
+        pending = _tray_balloon["pending"]
+        _tray_balloon["pending"] = []
+        return pending
+
+
+def tray_set_ready():
+    _tray_state["ready"] = True
+    set_ready = _tray_state.get("set_ready")
+    if set_ready is not None:
+        try:
+            set_ready()
+        except Exception:
+            pass
+
+
+def tray_stop():
+    stop = _tray_state.get("stop")
+    if stop is not None:
+        try:
+            stop()
+        except Exception:
+            pass
+
+
+def run_tray_icon(url, on_exit, initial_message=None):
+    """トレイアイコンを表示する。使えない環境では False を返す。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except Exception:
+        return False
+    user32 = ctypes.windll.user32
+    shell32 = ctypes.windll.shell32
+    kernel32 = ctypes.windll.kernel32
+
+    WM_USER = 0x0400
+    WM_TRAY = WM_USER + 1
+    WM_RBUTTONUP = 0x0205
+    WM_LBUTTONDBLCLK = 0x0203
+    WM_LBUTTONUP = 0x0202
+    NIN_BALLOONUSERCLICK = 0x0405
+    NIM_MODIFY = 1
+    NIF_INFO = 0x10
+    WM_COMMAND = 0x0111
+    WM_DESTROY = 0x0002
+    WM_CLOSE = 0x0010
+    NIM_ADD, NIM_DELETE = 0, 2
+    NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x01, 0x02, 0x04
+    ID_OPEN, ID_EXIT, ID_COPY = 1001, 1002, 1003
+
+    class NOTIFYICONDATA(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD), ("hWnd", wintypes.HWND),
+            ("uID", wintypes.UINT), ("uFlags", wintypes.UINT),
+            ("uCallbackMessage", wintypes.UINT), ("hIcon", wintypes.HICON),
+            ("szTip", wintypes.WCHAR * 128),
+            ("dwState", wintypes.DWORD), ("dwStateMask", wintypes.DWORD),
+            ("szInfo", wintypes.WCHAR * 256),
+            ("uTimeoutOrVersion", wintypes.UINT),
+            ("szInfoTitle", wintypes.WCHAR * 64),
+            ("dwInfoFlags", wintypes.DWORD),
+            ("guidItem", ctypes.c_byte * 16),
+            ("hBalloonIcon", wintypes.HICON),
+        ]
+
+    class WNDCLASS(ctypes.Structure):
+        _fields_ = [
+            ("style", wintypes.UINT), ("lpfnWndProc", ctypes.c_void_p),
+            ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wintypes.HINSTANCE), ("hIcon", wintypes.HICON),
+            ("hCursor", wintypes.HANDLE), ("hbrBackground", wintypes.HANDLE),
+            ("lpszMenuName", wintypes.LPCWSTR),
+            ("lpszClassName", wintypes.LPCWSTR),
+        ]
+
+    user32.CreatePopupMenu.restype = wintypes.HMENU
+    user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT,
+                                   ctypes.c_size_t, wintypes.LPCWSTR]
+    user32.TrackPopupMenu.argtypes = [wintypes.HMENU, wintypes.UINT,
+                                      ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                      wintypes.HWND, ctypes.c_void_p]
+    user32.DestroyMenu.argtypes = [wintypes.HMENU]
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.LoadIconW.restype = wintypes.HICON
+    user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p]
+    user32.RegisterClassW.argtypes = [ctypes.c_void_p]
+    user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                      wintypes.WPARAM, wintypes.LPARAM]
+    user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG),
+                                   wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                    wintypes.WPARAM, wintypes.LPARAM]
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.c_void_p]
+
+    WNDPROC = ctypes.WINFUNCTYPE(
+        ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
+        wintypes.WPARAM, wintypes.LPARAM)
+    state = {"hwnd": None, "nid": None}
+    IDI_APPLICATION, IDI_EXCLAMATION = 32512, 32515
+
+    def load_icon(icon_id):
+        return user32.LoadIconW(None, ctypes.cast(icon_id, wintypes.LPCWSTR))
+
+    def set_ready():
+        nid = state.get("nid")
+        if nid is None or state.get("ready"):
+            return
+        state["ready"] = True
+        nid.hIcon = load_icon(IDI_APPLICATION)
+        nid.szTip = "%s %s 起動済み" % (APP_NAME, VERSION)
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+
+    def show_balloon(title, text):
+        nid = state.get("nid")
+        if nid is None:
+            return
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO
+        nid.szInfoTitle = title
+        nid.szInfo = text
+        nid.dwInfoFlags = 0x01
+        shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+
+    def copy_url_to_clipboard():
+        CF_UNICODETEXT = 13
+        GMEM_MOVEABLE = 0x0002
+        if not user32.OpenClipboard(state["hwnd"]):
+            return False
+        try:
+            user32.EmptyClipboard()
+            data = (url + "\0").encode("utf-16-le")
+            handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+            if not handle:
+                return False
+            ptr = kernel32.GlobalLock(handle)
+            ctypes.memmove(ptr, data, len(data))
+            kernel32.GlobalUnlock(handle)
+            return bool(user32.SetClipboardData(CF_UNICODETEXT, handle))
+        finally:
+            user32.CloseClipboard()
+
+    def cleanup():
+        if state["nid"] is not None:
+            shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(state["nid"]))
+            state["nid"] = None
+        if _tray_state.get("set_ready") is set_ready:
+            _tray_state["set_ready"] = None
+        if _tray_state.get("stop") is stop:
+            _tray_state["stop"] = None
+        with _tray_balloon_lock:
+            if _tray_balloon.get("show") is show_balloon:
+                _tray_balloon["show"] = None
+
+    def stop():
+        if state.get("hwnd"):
+            user32.PostMessageW(state["hwnd"], WM_CLOSE, 0, 0)
+
+    def wnd_proc(hwnd, msg, wparam, lparam):
+        if msg == WM_TRAY:
+            if lparam in (NIN_BALLOONUSERCLICK, WM_LBUTTONDBLCLK):
+                webbrowser.open(url)
+            elif lparam == WM_LBUTTONUP:
+                if copy_url_to_clipboard():
+                    show_balloon(APP_NAME, "URLをコピーしました: %s" % url)
+            elif lparam == WM_RBUTTONUP:
+                menu = user32.CreatePopupMenu()
+                user32.AppendMenuW(menu, 0, ID_OPEN, "画面を開く")
+                user32.AppendMenuW(menu, 0, ID_COPY, "URLをコピー")
+                user32.AppendMenuW(menu, 0, ID_EXIT, "終了")
+                point = wintypes.POINT()
+                user32.GetCursorPos(ctypes.byref(point))
+                user32.SetForegroundWindow(hwnd)
+                user32.TrackPopupMenu(menu, 0x0002, point.x, point.y,
+                                      0, hwnd, None)
+                user32.DestroyMenu(menu)
+            return 0
+        if msg == WM_COMMAND:
+            if wparam == ID_OPEN:
+                webbrowser.open(url)
+            elif wparam == ID_COPY:
+                if copy_url_to_clipboard():
+                    show_balloon(APP_NAME, "URLをコピーしました: %s" % url)
+            elif wparam == ID_EXIT:
+                cleanup()
+                user32.PostQuitMessage(0)
+                threading.Thread(target=on_exit, daemon=True).start()
+            return 0
+        if msg in (WM_DESTROY, WM_CLOSE):
+            cleanup()
+            user32.PostQuitMessage(0)
+            return 0
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    proc = WNDPROC(wnd_proc)
+    hinstance = kernel32.GetModuleHandleW(None)
+    wnd_class = WNDCLASS()
+    wnd_class.lpfnWndProc = ctypes.cast(proc, ctypes.c_void_p)
+    wnd_class.hInstance = hinstance
+    wnd_class.lpszClassName = "MuseLogViewerTray"
+    if not user32.RegisterClassW(ctypes.byref(wnd_class)):
+        return False
+    hwnd = user32.CreateWindowExW(
+        0, "MuseLogViewerTray", APP_NAME, 0, 0, 0, 0, 0,
+        None, None, hinstance, None)
+    if not hwnd:
+        return False
+    state["hwnd"] = hwnd
+    starting = initial_message is not None and not _tray_state["ready"]
+    state["ready"] = not starting
+    nid = NOTIFYICONDATA()
+    nid.cbSize = ctypes.sizeof(NOTIFYICONDATA)
+    nid.hWnd = hwnd
+    nid.uID = 1
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+    nid.uCallbackMessage = WM_TRAY
+    nid.hIcon = load_icon(IDI_EXCLAMATION if starting else IDI_APPLICATION)
+    nid.szTip = ("%s %s 起動中…" % (APP_NAME, VERSION) if starting
+                 else "%s %s 起動済み" % (APP_NAME, VERSION))
+    state["nid"] = nid
+    if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
+        return False
+    log.info("システムトレイにアイコンを表示しました")
+    pending = _register_tray_balloon(show_balloon)
+    _tray_state["set_ready"] = set_ready
+    _tray_state["stop"] = stop
+    if _tray_state["ready"]:
+        set_ready()
+    if pending:
+        for title, text in pending:
+            _show_tray_balloon_now(show_balloon, title, text)
+    elif _tray_state["ready"] or initial_message is None:
+        _show_tray_balloon_now(
+            show_balloon, APP_NAME,
+            "起動しました。クリックで画面を開きます: %s" % url)
+    else:
+        _show_tray_balloon_now(show_balloon, APP_NAME, initial_message)
+    msg = wintypes.MSG()
+    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+        user32.TranslateMessage(ctypes.byref(msg))
+        user32.DispatchMessageW(ctypes.byref(msg))
+    cleanup()
+    return True
+
+
+class DataDirLock:
+    """データフォルダごとに一つのプロセスだけ起動する。"""
+
+    def __init__(self, data_dir):
+        self.path = Path(data_dir) / ".lock"
+        self._fh = None
+
+    def acquire(self):
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(self.path, "a+b")
+        except OSError:
+            return False
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            return False
+        self._fh = fh
+        try:
+            fh.seek(0)
+            fh.truncate()
+            fh.write(str(os.getpid()).encode("ascii"))
+            fh.flush()
+        except OSError:
+            pass
+        return True
+
+    def release(self):
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except OSError:
+                pass
+            self._fh = None
+
+
 def make_server(store, port=DEFAULT_PORT):
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.store = store
+    store.server_port = server.server_address[1]
     server.daemon_threads = True
     return server
+
+
+def _health_check(port):
+    """既に起動しているのがこのアプリかを確認する。"""
+    try:
+        import urllib.request
+        with urllib.request.urlopen(
+                "http://127.0.0.1:%d/health" % port, timeout=2) as resp:
+            return APP_NAME.encode() in resp.read(4096)
+    except Exception:
+        return False
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=APP_NAME)
     parser.add_argument("command", nargs="?", default="serve")
     parser.add_argument("--port", type=int,
-                        default=int(os.environ.get("MLV_PORT", DEFAULT_PORT)))
+                        default=int(os.environ.get("MLV_PORT", DEFAULT_PORT)),
+                        help="ポート番号 (既定: %d。Mail Case Manager の"
+                             " 39187 とは別です)" % DEFAULT_PORT)
     parser.add_argument("--data-dir",
                         default=os.environ.get("MLV_DATA_DIR", ""))
-    parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--no-browser", action="store_true",
+                        help="起動時にブラウザを開かない")
+    parser.add_argument("--no-tray", action="store_true",
+                        help="システムトレイアイコンを表示しない")
     args = parser.parse_args(argv)
     app_dir = Path(__file__).resolve().parent
     data_dir = Path(args.data_dir) if args.data_dir else app_dir / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    if sys.stdout is None or sys.stderr is None:
+        # pythonw.exe (コンソールなし): 出力をログへ送り、起動失敗が
+        # 無言で消えないようにする
+        log_file = open(data_dir / "app.log", "a", encoding="utf-8",
+                        buffering=1)
+        sys.stdout = sys.stderr = log_file
     setup_logging(data_dir)
-    store = Store(data_dir, app_dir=app_dir)
+    url = "http://127.0.0.1:%d/" % args.port
+
+    data_lock = DataDirLock(data_dir)
+    if not data_lock.acquire():
+        message = ("%s はすでに起動しています。二重起動のため終了します。"
+                   "画面を開きます: %s" % (APP_NAME, url))
+        log.warning(message)
+        print(message, flush=True)
+        if not args.no_browser:
+            webbrowser.open(url)
+        return 2
+
+    server_holder = {}
+    tray_started = False
+
+    def tray_exit():
+        server = server_holder.get("server")
+        if server is not None:
+            server.shutdown()
+        else:
+            os._exit(0)
+
     try:
-        server = make_server(store, args.port)
-    except OSError as exc:
-        log.error("起動できませんでした。ポート %d が使用中かもしれません: %s",
-                  args.port, exc)
-        print("起動できませんでした。既に起動しているか、ポート %d が"
-              "使用中かもしれません。" % args.port)
-        return 1
-    actual_port = server.server_address[1]
-    url = "http://127.0.0.1:%d/" % actual_port
-    stats = store.stats()
-    log.info("%s v%s 起動中 %s メッセージ%d件 チャット%d件",
-             APP_NAME, VERSION, url, stats["messages"], stats["chats"])
-    print("%s v%s 起動中" % (APP_NAME, VERSION))
-    print("ブラウザで開くアドレス: %s" % url)
-    print("終了は画面の終了ボタンか、この画面で Ctrl+C です。")
-    if not args.no_browser:
-        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
+        if not args.no_tray and sys.platform == "win32":
+            # DB初期化の前にトレイアイコンを出し、起動中と分かるようにする
+            threading.Thread(
+                target=run_tray_icon,
+                args=(url, tray_exit,
+                      "起動中です。準備ができたらお知らせします。"),
+                daemon=True).start()
+            tray_started = True
+        try:
+            store = Store(data_dir, app_dir=app_dir)
+        except Exception:
+            log.exception("起動に失敗しました")
+            tray_balloon(APP_NAME,
+                         "起動に失敗しました。data/app.log を確認してください。")
+            time.sleep(1.5 if tray_started else 0)
+            return 1
+        try:
+            server = make_server(store, args.port)
+        except OSError as exc:
+            if _health_check(args.port):
+                message = ("すでに起動しています: %s 二重起動のため"
+                           "終了します。" % url)
+                log.warning(message)
+                print(message, flush=True)
+                tray_balloon(APP_NAME, message)
+                if not args.no_browser:
+                    webbrowser.open(url)
+                time.sleep(1.5 if tray_started else 0)
+                store.close()
+                return 0
+            log.error("起動できませんでした。ポート %d が使用中かもしれません: %s",
+                      args.port, exc)
+            tray_balloon(
+                APP_NAME,
+                "ポート %d が使用中のため起動できませんでした。"
+                "data/app.log を確認してください。" % args.port)
+            time.sleep(1.5 if tray_started else 0)
+            store.close()
+            return 1
+        server_holder["server"] = server
+        actual_port = server.server_address[1]
+        url = "http://127.0.0.1:%d/" % actual_port
+        stats = store.stats()
+        log.info("%s v%s 起動中 %s メッセージ%d件 チャット%d件",
+                 APP_NAME, VERSION, url, stats["messages"], stats["chats"])
+        print("%s v%s 起動済み" % (APP_NAME, VERSION), flush=True)
+        print("ブラウザで開くアドレス: %s" % url, flush=True)
+        print("終了はトレイメニューか画面の終了ボタンです。", flush=True)
+        if tray_started:
+            tray_set_ready()
+            tray_balloon(
+                APP_NAME,
+                "起動しました。クリックで画面を開きます: %s" % url,
+                wait_for_gap=True)
+        if not args.no_browser:
+            threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            tray_stop()
+            server.server_close()
+            store.close()
+            log.info("終了しました")
+        return 0
     finally:
-        server.server_close()
-        store.close()
-        log.info("終了しました")
-    return 0
+        data_lock.release()
 
 
 if __name__ == "__main__":

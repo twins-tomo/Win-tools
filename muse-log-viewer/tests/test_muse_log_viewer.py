@@ -1,5 +1,6 @@
 import io
 import json
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -144,6 +145,103 @@ class StoreTest(unittest.TestCase):
         self.assertIn("選択肢カード", body)
         self.assertNotIn("hatch_widget", body)
 
+    def test_group_defaults_and_bulk_visibility(self):
+        self.store.import_mapping_data({
+            "chats": [
+                {"chat_id": "dev-1", "title": "開発: 何か", "kind": "side"},
+                {"chat_id": "watch-1", "title": "監視: セール", "kind": "side"},
+                {"chat_id": "misc-1", "title": "年賀状", "kind": "side"},
+            ],
+            "assignments": {},
+        })
+        groups = {c["id"]: c["group_name"] for c in self.store.list_chats()}
+        self.assertEqual(groups["dev-1"], "開発")
+        self.assertEqual(groups["watch-1"], "監視")
+        self.assertEqual(groups["misc-1"], "その他")
+        self.assertEqual(groups[mlv.MAIN_CHAT_ID], "")
+        # グループ一括オフ・オン
+        self.store.set_group_visibility("開発", False)
+        visible = {c["id"]: c["visible"] for c in self.store.list_chats()}
+        self.assertEqual(visible["dev-1"], 0)
+        self.assertEqual(visible["watch-1"], 1)
+        self.store.set_group_visibility("開発", True)
+        visible = {c["id"]: c["visible"] for c in self.store.list_chats()}
+        self.assertEqual(visible["dev-1"], 1)
+        # グループ名の変更と折りたたみ状態の保存
+        self.store.update_chat("misc-1", "年賀状", "#123456", group_name="行事")
+        groups = {c["id"]: c["group_name"] for c in self.store.list_chats()}
+        self.assertEqual(groups["misc-1"], "行事")
+        self.store.set_group_collapsed("開発", True)
+        self.assertIn("開発", self.store.collapsed_groups())
+        self.store.set_group_collapsed("開発", False)
+        self.assertNotIn("開発", self.store.collapsed_groups())
+
+    def test_old_db_migration_adds_group(self):
+        root = Path(self.tmp.name) / "old"
+        data_dir = root / "data"
+        data_dir.mkdir(parents=True)
+        conn = sqlite3.connect(str(data_dir / "muse-log-viewer.sqlite3"))
+        conn.executescript(
+            """
+            CREATE TABLE chats (id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'side',
+                color TEXT NOT NULL DEFAULT '#2563eb',
+                visible INTEGER NOT NULL DEFAULT 1,
+                sort_order INTEGER NOT NULL DEFAULT 0);
+            INSERT INTO chats VALUES ('main','メインチャット','main','#2563eb',1,0);
+            INSERT INTO chats VALUES ('s1','毎朝: honto','side','#dc2626',0,1);
+            INSERT INTO chats VALUES ('s2','転院先選び','side','#059669',1,2);
+            """)
+        conn.commit()
+        conn.close()
+        store = mlv.Store(data_dir, app_dir=root)
+        try:
+            chats = {c["id"]: c for c in store.list_chats()}
+            self.assertEqual(chats["s1"]["group_name"], "毎朝")
+            self.assertEqual(chats["s1"]["visible"], 0)
+            self.assertEqual(chats["s2"]["group_name"], "その他")
+            self.assertEqual(chats["main"]["group_name"], "")
+        finally:
+            store.close()
+
+    def test_calendar_day_counts_and_date_filter(self):
+        self.store.import_manifest_data(MANIFEST)
+        counts = self.store.day_counts([mlv.MAIN_CHAT_ID], 2026, 12)
+        # UTC 12/1 01:00-02:01 は日本時間 12/1 10:00-11:01
+        self.assertEqual(counts.get(1), 4)
+        page = mlv.render_page(self.store, {"cal": ["2026-12"]})
+        self.assertIn("カレンダー", page)
+        self.assertIn("2026年12月", page)
+        self.assertIn("/?date=2026-12-01", page)
+        self.assertIn("4件", page)
+        page = mlv.render_page(self.store, {"date": ["2026-12-01"],
+                                            "order": ["asc"]})
+        self.assertIn("2026-12-01 の時系列 (4件)", page)
+        self.assertIn("日付の絞り込みを解除する", page)
+
+    def test_search_panel_on_top_and_table_render(self):
+        self.store.import_manifest_data(MANIFEST)
+        page = mlv.render_page(self.store, {})
+        self.assertLess(page.index("search-panel"), page.index("時系列 ("))
+        self.assertIn("グループ見出しのチェック", page)
+        body = mlv.render_message_body(
+            "| 名前 | 値 |\n|---|---|\n| 長い名前の項目 | "
+            "https://example.com/" + "a" * 120 + " |")
+        self.assertIn("table-wrap", body)
+        self.assertIn("<th>名前</th>", body)
+        self.assertIn("<td>", body)
+
+    def test_data_dir_lock(self):
+        lock1 = mlv.DataDirLock(Path(self.tmp.name) / "lockdata")
+        lock2 = mlv.DataDirLock(Path(self.tmp.name) / "lockdata")
+        self.assertTrue(lock1.acquire())
+        try:
+            self.assertFalse(lock2.acquire())
+        finally:
+            lock1.release()
+        self.assertTrue(lock2.acquire())
+        lock2.release()
+
     def test_server_smoke(self):
         self.store.import_manifest_data(MANIFEST)
         server = mlv.make_server(self.store, port=0)
@@ -160,6 +258,14 @@ class StoreTest(unittest.TestCase):
                     "http://127.0.0.1:%d/?search=1&q=honto" % port, timeout=5) as r:
                 page = r.read().decode("utf-8")
             self.assertIn("<mark>honto</mark>", page)
+            with urllib.request.urlopen(
+                    "http://127.0.0.1:%d/?cal=2026-12" % port, timeout=5) as r:
+                page = r.read().decode("utf-8")
+            self.assertIn("カレンダー", page)
+            self.assertIn("2026年12月", page)
+            with urllib.request.urlopen(
+                    "http://127.0.0.1:%d/health" % port, timeout=5) as r:
+                self.assertIn("v0.2.0", r.read().decode("utf-8"))
         finally:
             server.shutdown()
             server.server_close()
