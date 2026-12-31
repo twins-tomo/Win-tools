@@ -17,14 +17,14 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("pico Database")]
 [assembly: AssemblyCompany("Win-tools")]
 [assembly: AssemblyDescription("Episode and title lists in SQLite, with import, search and display.")]
-[assembly: AssemblyVersion("0.10.1.0")]
-[assembly: AssemblyFileVersion("0.10.1.0")]
+[assembly: AssemblyVersion("0.11.0.0")]
+[assembly: AssemblyFileVersion("0.11.0.0")]
 
 namespace PicoDatabaseApp
 {
     internal static class Program
     {
-        public const string Version = "0.10.1";
+        public const string Version = "0.11.0";
         private static Mutex singleInstance;
 
         [STAThread]
@@ -741,6 +741,10 @@ namespace PicoDatabaseApp
         private bool suppressCrossCheck;
         private bool crossTargetsChosen;
         private string preserveSelectionUuid;
+        private int anchorRow = -1;
+        private int anchorCol = -1;
+        private int activeRow = -1;
+        private int activeCol = -1;
         private System.Windows.Forms.Timer searchTimer;
 
         private DatabaseInfo current;
@@ -1024,8 +1028,8 @@ namespace PicoDatabaseApp
             grid.AllowUserToAddRows = false;
             grid.AllowUserToDeleteRows = false;
             grid.AllowUserToResizeRows = false;
-            grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
-            grid.MultiSelect = false;
+            grid.SelectionMode = DataGridViewSelectionMode.CellSelect;
+            grid.MultiSelect = true;
             grid.RowHeadersVisible = false;
             grid.AutoGenerateColumns = false;
             grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize;
@@ -1100,16 +1104,81 @@ namespace PicoDatabaseApp
 
         private void OnGridKeyDown(object sender, KeyEventArgs e)
         {
+            if (e.Control && e.KeyCode == Keys.C)
+            {
+                CopySelectionToClipboard();
+                e.SuppressKeyPress = true;
+                e.Handled = true;
+                return;
+            }
             if (e.KeyCode == Keys.Delete)
             {
                 DeleteRow();
                 e.SuppressKeyPress = true;
+                return;
             }
-            else if (e.KeyCode == Keys.Enter)
+            if (e.KeyCode == Keys.Enter)
             {
                 EditRow();
                 e.SuppressKeyPress = true;
+                return;
             }
+            if (e.KeyCode == Keys.Space)
+            {
+                if (activeRow < 0 && grid.CurrentCell != null)
+                {
+                    activeRow = grid.CurrentCell.RowIndex;
+                    activeCol = grid.CurrentCell.ColumnIndex;
+                }
+                ToggleWholeRow(activeRow);
+                anchorRow = activeRow;
+                anchorCol = activeCol;
+                e.SuppressKeyPress = true;
+                e.Handled = true;
+                return;
+            }
+            int dRow = 0, dCol = 0;
+            if (e.KeyCode == Keys.Up) dRow = -1;
+            else if (e.KeyCode == Keys.Down) dRow = 1;
+            else if (e.KeyCode == Keys.Left) dCol = -1;
+            else if (e.KeyCode == Keys.Right) dCol = 1;
+            else return;
+            if (grid.Rows.Count == 0 || grid.Columns.Count == 0) return;
+            if (activeRow < 0)
+            {
+                activeRow = grid.CurrentCell != null
+                    ? grid.CurrentCell.RowIndex : 0;
+                activeCol = grid.CurrentCell != null
+                    ? grid.CurrentCell.ColumnIndex : 0;
+                anchorRow = activeRow;
+                anchorCol = activeCol;
+            }
+            int targetRow = activeRow + dRow;
+            int targetCol = activeCol + dCol;
+            MoveActiveCell(targetRow, targetCol);
+            if (e.Alt)
+            {
+                if (anchorRow < 0) { anchorRow = activeRow; anchorCol = activeCol; }
+                SelectCellRange(anchorRow, anchorCol, activeRow, activeCol,
+                    false);
+            }
+            else if (e.Shift)
+            {
+                if (anchorRow < 0) anchorRow = activeRow;
+                SelectWholeRows(anchorRow, activeRow, false);
+            }
+            else if (e.Control)
+            {
+                // Move only; selection stays. Space toggles the row.
+            }
+            else
+            {
+                anchorRow = activeRow;
+                anchorCol = activeCol;
+                SelectWholeRows(activeRow, activeRow, false);
+            }
+            e.SuppressKeyPress = true;
+            e.Handled = true;
         }
 
         private void OnDragEnter(object sender, DragEventArgs e)
@@ -1131,7 +1200,7 @@ namespace PicoDatabaseApp
         private void UpdateButtons()
         {
             bool hasDatabase = current != null;
-            bool hasRow = hasDatabase && grid.SelectedRows.Count > 0;
+            bool hasRow = hasDatabase && grid.SelectedCells.Count > 0;
             addRowButton.Enabled = hasDatabase;
             editRowButton.Enabled = hasRow;
             deleteRowButton.Enabled = hasRow;
@@ -2520,11 +2589,53 @@ namespace PicoDatabaseApp
         private void OnGridCellMouseDown(object sender,
             DataGridViewCellMouseEventArgs e)
         {
-            if (e.Button != MouseButtons.Right || e.RowIndex < 0 ||
-                e.ColumnIndex < 0) return;
-            grid.ClearSelection();
-            grid.Rows[e.RowIndex].Selected = true;
-            grid.CurrentCell = grid.Rows[e.RowIndex].Cells[e.ColumnIndex];
+            if (e.RowIndex < 0 || e.ColumnIndex < 0) return;
+            if (e.Button == MouseButtons.Left)
+            {
+                Keys modifiers = Control.ModifierKeys;
+                int rowIndex = e.RowIndex;
+                int colIndex = e.ColumnIndex;
+                BeginInvoke(new MethodInvoker(delegate
+                {
+                    MoveActiveCell(rowIndex, colIndex);
+                    if ((modifiers & Keys.Alt) != 0)
+                    {
+                        if (anchorRow < 0)
+                        {
+                            anchorRow = rowIndex;
+                            anchorCol = colIndex;
+                        }
+                        SelectCellRange(anchorRow, anchorCol, rowIndex,
+                            colIndex, false);
+                    }
+                    else if ((modifiers & Keys.Shift) != 0)
+                    {
+                        if (anchorRow < 0) anchorRow = rowIndex;
+                        SelectWholeRows(anchorRow, rowIndex, false);
+                    }
+                    else if ((modifiers & Keys.Control) != 0)
+                    {
+                        ToggleWholeRow(rowIndex);
+                        anchorRow = rowIndex;
+                        anchorCol = colIndex;
+                    }
+                    else
+                    {
+                        anchorRow = rowIndex;
+                        anchorCol = colIndex;
+                        SelectWholeRows(rowIndex, rowIndex, false);
+                    }
+                    UpdateButtons();
+                }));
+                return;
+            }
+            if (e.Button != MouseButtons.Right) return;
+            if (!grid.Rows[e.RowIndex].Cells[e.ColumnIndex].Selected)
+            {
+                SelectWholeRows(e.RowIndex, e.RowIndex, false);
+                anchorRow = activeRow = e.RowIndex;
+                anchorCol = activeCol = e.ColumnIndex;
+            }
             string columnName = displayedColumns[e.ColumnIndex];
             string value = Convert.ToString(
                 grid.Rows[e.RowIndex].Cells[e.ColumnIndex].Value) ?? "";
@@ -2599,8 +2710,10 @@ namespace PicoDatabaseApp
                     if (rowData != null && string.Equals(rowData.Uuid,
                             preserveSelectionUuid, StringComparison.Ordinal))
                     {
-                        grid.ClearSelection();
-                        gridRow.Selected = true;
+                        SelectWholeRows(gridRow.Index, gridRow.Index,
+                            false);
+                        anchorRow = activeRow = gridRow.Index;
+                        anchorCol = activeCol = 0;
                         if (gridRow.Cells.Count > 0)
                             grid.CurrentCell = gridRow.Cells[0];
                         break;
@@ -2717,8 +2830,126 @@ namespace PicoDatabaseApp
 
         private RowData SelectedRow()
         {
-            if (grid.SelectedRows.Count == 0) return null;
-            return grid.SelectedRows[0].Tag as RowData;
+            int rowIndex = activeRow;
+            if (rowIndex < 0 || rowIndex >= grid.Rows.Count)
+            {
+                if (grid.CurrentCell != null)
+                    rowIndex = grid.CurrentCell.RowIndex;
+            }
+            if (rowIndex < 0 || rowIndex >= grid.Rows.Count) return null;
+            return grid.Rows[rowIndex].Tag as RowData;
+        }
+
+        private void SelectCellRange(int row1, int col1, int row2, int col2,
+            bool addToSelection)
+        {
+            if (!addToSelection) grid.ClearSelection();
+            int rMin = Math.Min(row1, row2), rMax = Math.Max(row1, row2);
+            int cMin = Math.Min(col1, col2), cMax = Math.Max(col1, col2);
+            for (int r = rMin; r <= rMax; r++)
+            {
+                if (r < 0 || r >= grid.Rows.Count) continue;
+                for (int c = cMin; c <= cMax; c++)
+                {
+                    if (c < 0 || c >= grid.Columns.Count) continue;
+                    grid.Rows[r].Cells[c].Selected = true;
+                }
+            }
+        }
+
+        private void SelectWholeRows(int row1, int row2, bool addToSelection)
+        {
+            if (grid.Columns.Count == 0) return;
+            SelectCellRange(row1, 0, row2, grid.Columns.Count - 1,
+                addToSelection);
+        }
+
+        private void ToggleWholeRow(int rowIndex)
+        {
+            if (rowIndex < 0 || rowIndex >= grid.Rows.Count) return;
+            bool allSelected = grid.Columns.Count > 0;
+            for (int c = 0; c < grid.Columns.Count; c++)
+            {
+                if (!grid.Rows[rowIndex].Cells[c].Selected)
+                    allSelected = false;
+            }
+            for (int c = 0; c < grid.Columns.Count; c++)
+                grid.Rows[rowIndex].Cells[c].Selected = !allSelected;
+        }
+
+        private void MoveActiveCell(int rowIndex, int colIndex)
+        {
+            activeRow = Math.Max(0, Math.Min(rowIndex, grid.Rows.Count - 1));
+            activeCol = Math.Max(0,
+                Math.Min(colIndex, grid.Columns.Count - 1));
+            if (activeRow >= 0 && grid.Rows.Count > 0)
+            {
+                try
+                {
+                    if (activeRow < grid.FirstDisplayedScrollingRowIndex)
+                        grid.FirstDisplayedScrollingRowIndex = activeRow;
+                    else if (activeRow >= grid.FirstDisplayedScrollingRowIndex +
+                        grid.DisplayedRowCount(false))
+                        grid.FirstDisplayedScrollingRowIndex = activeRow -
+                            grid.DisplayedRowCount(false) + 1;
+                }
+                catch { }
+            }
+        }
+
+        private List<RowData> SelectedRowDatas()
+        {
+            List<RowData> result = new List<RowData>();
+            HashSet<int> seen = new HashSet<int>();
+            foreach (DataGridViewCell cell in grid.SelectedCells)
+            {
+                if (!seen.Add(cell.RowIndex)) continue;
+                RowData rowData = grid.Rows[cell.RowIndex].Tag as RowData;
+                if (rowData != null) result.Add(rowData);
+            }
+            result.Sort(delegate(RowData a, RowData b)
+            {
+                return displayedRows.IndexOf(a).CompareTo(
+                    displayedRows.IndexOf(b));
+            });
+            return result;
+        }
+
+        private void CopySelectionToClipboard()
+        {
+            if (grid.SelectedCells.Count == 0) return;
+            SortedDictionary<int, SortedDictionary<int, string>> rows =
+                new SortedDictionary<int, SortedDictionary<int, string>>();
+            foreach (DataGridViewCell cell in grid.SelectedCells)
+            {
+                SortedDictionary<int, string> cols;
+                if (!rows.TryGetValue(cell.RowIndex, out cols))
+                {
+                    cols = new SortedDictionary<int, string>();
+                    rows[cell.RowIndex] = cols;
+                }
+                cols[cell.ColumnIndex] =
+                    Convert.ToString(cell.Value) ?? "";
+            }
+            StringBuilder sb = new StringBuilder();
+            foreach (KeyValuePair<int, SortedDictionary<int, string>> row
+                in rows)
+            {
+                bool first = true;
+                foreach (KeyValuePair<int, string> col in row.Value)
+                {
+                    if (!first) sb.Append('\t');
+                    sb.Append(col.Value.Replace("\r", " ")
+                        .Replace("\n", " ").Replace("\t", " "));
+                    first = false;
+                }
+                sb.Append("\r\n");
+            }
+            try { Clipboard.SetText(sb.ToString()); }
+            catch (Exception ex)
+            {
+                Logger.Write("Copy failed: " + ex);
+            }
         }
 
         private void ImportFromFiles()
@@ -3735,23 +3966,36 @@ namespace PicoDatabaseApp
 
         private void DeleteRow()
         {
-            RowData row = SelectedRow();
-            if (row == null) return;
-            string tableName = row.TableName ??
-                (current != null ? current.TableName : null);
-            if (tableName == null) return;
-            DialogResult answer = MessageBox.Show(
-                "選択した行を削除します。最適化するまでは保持されます。" +
-                "よろしいですか。\n\n" +
-                string.Join(" / ", row.Values),
+            List<RowData> rows = SelectedRowDatas();
+            if (rows.Count == 0)
+            {
+                RowData single = SelectedRow();
+                if (single != null) rows.Add(single);
+            }
+            if (rows.Count == 0) return;
+            string message = rows.Count == 1
+                ? "選択した行を削除します。最適化するまでは保持されます。" +
+                    "よろしいですか。\n\n" +
+                    string.Join(" / ", rows[0].Values)
+                : "選択した" + rows.Count.ToString(
+                    CultureInfo.InvariantCulture) +
+                    "行を削除します。最適化するまでは保持されます。" +
+                    "よろしいですか。";
+            DialogResult answer = MessageBox.Show(message,
                 "行の削除", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
             if (answer != DialogResult.Yes) return;
             try
             {
-                db.Execute("UPDATE " + SqliteDb.QuoteIdent(tableName) +
-                    " SET \"_deleted\" = 1, \"_edited_at\" = ? WHERE rowid = ?",
-                    new string[] { NowText(),
-                        row.Id.ToString(CultureInfo.InvariantCulture) });
+                foreach (RowData row in rows)
+                {
+                    string tableName = row.TableName ??
+                        (current != null ? current.TableName : null);
+                    if (tableName == null) continue;
+                    db.Execute("UPDATE " + SqliteDb.QuoteIdent(tableName) +
+                        " SET \"_deleted\" = 1, \"_edited_at\" = ? WHERE rowid = ?",
+                        new string[] { NowText(),
+                            row.Id.ToString(CultureInfo.InvariantCulture) });
+                }
                 TouchCurrent();
             }
             catch (Exception ex)
@@ -3761,7 +4005,8 @@ namespace PicoDatabaseApp
                     "pico Database", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
-            RefreshDatabases(current != null ? current.Name : row.DatabaseName);
+            RefreshDatabases(current != null ? current.Name
+                : rows[0].DatabaseName);
         }
 
         private void TouchCurrent()
@@ -3854,7 +4099,11 @@ namespace PicoDatabaseApp
                 "列見出しの並べ替えは自然順です (2の次が10など)。\n\n" +
                 "各レコードの編集日時は自動で保存され、「編集日時を表示」で" +
                 "見られます。削除したレコードは「最適化」するまで保持されます。\n\n" +
-                "列見出しのクリックで並べ替え、行のダブルクリックで編集できます。\n\n" +
+                "列見出しのクリックで並べ替え、行のダブルクリックで編集できます。" +
+                "Shift+クリックやShift+上下で間の行をまとめて選択、" +
+                "Ctrl+クリックやCtrl+上下とスペースで複数行選択、" +
+                "Alt+クリックやAlt+上下左右で矩形選択ができます。" +
+                "選択範囲はDeleteでまとめて削除、Ctrl+Cでコピーできます。\n\n" +
                 "データは pico-database.sqlite3 に保存されます。" +
                 "バックアップは、アプリを閉じてこのファイルをコピーしてください。",
                 "使い方", MessageBoxButtons.OK, MessageBoxIcon.Information);
